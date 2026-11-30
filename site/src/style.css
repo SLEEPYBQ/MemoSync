@@ -382,19 +382,26 @@ mark { background: linear-gradient(to right, rgba(224, 163, 58, 0.38), rgba(224,
 .steps li { counter-increment: s; position: relative; padding-left: 52px; color: var(--ink-2); font-size: 17px; }
 .steps li::before { content: counter(s); position: absolute; left: 0; top: -2px; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--lavender); color: var(--ink); font: 600 16px var(--hand); }
 .steps b { color: var(--ink); }
-.terminal { position: relative; background: #1f1e1b; color: #ece7da; border-radius: 18px; box-shadow: 0 30px 70px -30px rgba(29, 28, 26, 0.5); }
+.terminal { position: relative; background: #1f1e1b; color: #ece7da; color-scheme: dark; border-radius: 18px; box-shadow: 0 30px 70px -30px rgba(29, 28, 26, 0.5); }
 .terminal-bar { display: flex; gap: 7px; align-items: center; padding: 14px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
 .terminal-bar span { width: 11px; height: 11px; border-radius: 50%; background: #4a4740; }
 .terminal-bar button { margin-left: auto; background: rgba(255, 255, 255, 0.08); color: #ece7da; border: 0; border-radius: 8px; padding: 5px 12px; font: 600 13px var(--sans); cursor: pointer; }
 .terminal-bar button:hover { background: rgba(255, 255, 255, 0.16); }
-.terminal pre { margin: 0; padding: 22px 24px 26px; overflow-x: auto; }
+.terminal pre {
+  margin: 0; padding: 22px 24px 26px; overflow-x: auto; border-radius: 0 0 18px 18px;
+  scrollbar-width: thin; scrollbar-color: #4a4740 #1f1e1b;
+}
+.terminal pre::-webkit-scrollbar { height: 12px; }
+.terminal pre::-webkit-scrollbar-track { background: #1f1e1b; border-radius: 0 0 18px 18px; }
+.terminal pre::-webkit-scrollbar-thumb { background: #4a4740; border: 3px solid #1f1e1b; border-radius: 999px; }
+.terminal pre::-webkit-scrollbar-thumb:hover { background: #646057; }
 .terminal code { background: none; padding: 0; font: 400 15.5px/1.85 var(--mono); color: inherit; }
 
 
-/* ───────── cite ───────── */
-.cite { max-width: 920px; margin: 0 auto; padding: clamp(32px, 5svh, 56px) 28px clamp(112px, 14svh, 160px); }
-.cite .lede { font-size: 16.5px; max-width: 44em; }
-.cite .lede a { color: var(--ink); font-weight: 500; text-underline-offset: 3px; }
+/* ───────── citation ───────── */
+.citation { max-width: 920px; margin: 0 auto; padding: clamp(32px, 5svh, 56px) 28px clamp(112px, 14svh, 160px); }
+.citation .lede { font-size: 16.5px; max-width: 44em; }
+.citation .lede a { color: var(--ink); font-weight: 500; text-underline-offset: 3px; }
 .cite-box pre { padding: 20px 24px 24px; }
 .cite-box code { font-size: 14px; line-height: 1.7; }
 
@@ -424,7 +431,7 @@ mark { background: linear-gradient(to right, rgba(224, 163, 58, 0.38), rgba(224,
   .lede { font-size: 17px; }
   .film, .engines { padding: 88px 18px; }
   .start { padding: 88px 18px 56px; }
-  .cite { padding: 24px 18px 124px; }
+  .citation { padding: 24px 18px 124px; }
   .cite-box code { font-size: 12.5px; }
   .engine-grid { grid-template-columns: 1fr; }
       .film .section-head { margin-bottom: 72px; }
