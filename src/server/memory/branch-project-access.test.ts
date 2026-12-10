@@ -100,7 +100,15 @@ describe('memory branch project read boundary', () => {
   test('Antigravity memory branch enforces maxToolCalls even when toolCallId is empty', async () => {
     const f = fixture('branch-agy-budget-')
     let onPermission!: (req: Record<string, unknown>, tool?: { name: string; input: Record<string, unknown> }) => Promise<boolean>
-    const branch = createMemoryBranch({ provider: 'antigravity', model: 'fake', localPath: f.project, parentSessionToken: null }, {
+    const runtime = {
+      engine: 'antigravity' as const,
+      executable: { state: 'ready' as const, path: '/fake/agy', version: '1.5.28' },
+      env: {},
+      args: ['acp'],
+      model: 'fake',
+      isolated: false,
+    }
+    const branch = createMemoryBranch({ provider: 'antigravity', model: 'fake', localPath: f.project, parentSessionToken: null, runtime }, {
       antigravityManager: {
         async closeChat() {},
         async startTurn(args) {
