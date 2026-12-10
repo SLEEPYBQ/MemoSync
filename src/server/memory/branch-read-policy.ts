@@ -52,58 +52,6 @@ export function isOpencodeBranchRead(name: string, input: Record<string, unknown
   return true
 }
 
-function singleValidatedString(values: unknown[]): { ok: boolean; value?: string } {
-  const present = values.filter(value => value !== undefined)
-  if (!present.length) return { ok: true, value: undefined }
-  if (present.some(value => typeof value !== "string" || value.length === 0)) return { ok: false }
-  const first = present[0] as string
-  // Ambiguous duplicate spellings fail closed; only one may execute.
-  if (present.some(value => value !== first)) return { ok: false }
-  return { ok: true, value: first }
-}
-
-export function isAntigravityBranchRead(name: string, input: Record<string, unknown>, projectRoot: string): boolean {
-  if (name === "view_file" || name === "read_file" || name === "Read") {
-    const filePath = singleValidatedString([
-      input.Path, input.AbsolutePath, input.absolute_path, input.path,
-      input.file_path, input.filePath, input.TargetFile, input.target_file,
-    ])
-    return Boolean(filePath.ok && filePath.value && isProjectBranchPath(filePath.value, projectRoot))
-  }
-  if (name === "grep_search" || name === "find_by_name" || name === "list_dir" || name === "Grep" || name === "Glob") {
-    const dir = singleValidatedString([
-      input.Path, input.DirectoryPath, input.directory_path,
-      input.SearchDirectory, input.search_directory,
-      input.SearchPath, input.search_path,
-      input.Directory, input.directory,
-      input.Root, input.root, input.path,
-    ])
-    if (!dir.ok) return false
-    const searchPath = dir.value ?? "."
-    if (!isProjectBranchPath(searchPath, projectRoot)) return false
-    const cwd = isAbsolute(searchPath) ? searchPath : `${projectRoot}${sep}${searchPath}`
-    const pattern = singleValidatedString([input.Pattern, input.pattern])
-    if (!pattern.ok) return false
-    if ((name === "find_by_name" || name === "Glob") && pattern.value && !isProjectBranchPath(pattern.value, projectRoot, cwd)) return false
-    return true
-  }
-  if (name === "run_command" || name === "Bash") {
-    const command = singleValidatedString([input.CommandLine, input.command_line, input.commandLine, input.command])
-    if (!command.ok || !command.value) return false
-    const requestedCwd = singleValidatedString([input.Cwd, input.cwd, input.workdir, input.workingDirectory, input.working_directory])
-    if (!requestedCwd.ok) return false
-    // Validate the model-supplied spelling before anchoring so ~/drive-relative
-    // forms cannot masquerade as project-relative paths after concatenation.
-    if (requestedCwd.value !== undefined && !isProjectBranchPath(requestedCwd.value, projectRoot)) return false
-    // Preserve .. segments while anchoring a relative cwd: path resolution would
-    // normalize them away before the symlink-aware project boundary check.
-    const cwd = typeof requestedCwd.value === "string" && !isAbsolute(requestedCwd.value)
-      ? `${projectRoot}${sep}${requestedCwd.value}`
-      : requestedCwd.value ?? projectRoot
-    return isReadOnlyBranchCommand(command.value, projectRoot, cwd)
-  }
-  return false
-}
 
 /** Match Pi's path normalization and read-tool filename fallbacks before checking
  * realpath. Otherwise a missing ASCII name could select an outside curly/NFD link.

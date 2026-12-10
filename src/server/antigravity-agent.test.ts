@@ -328,22 +328,18 @@ if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{c
 
   it("rejects fork atomically, reports harnessNativeRuntime present, and completes default memory preparation with per-turn context", async () => {
     const root = mkdtempSync(join(tmpdir(), "memosync-agy-coord-")); roots.push(root)
-    const promptsFile = join(root, "prompts.json")
+    const promptsFile = join(root, "prompts.jsonl")
+    const branchMetaFile = join(root, "branch-meta.jsonl")
     const runtime = writeAcpFixture(root, `
 const fs = require('node:fs')
+const path = require('node:path')
 process.stdin.setEncoding('utf8')
 let b='', n=0
-const prompts=[]
 const send=o=>process.stdout.write(JSON.stringify(o)+'\\n')
-process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line); if(!m.method)continue
-if(m.method==='initialize') send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
-if(m.method==='session/new') send({jsonrpc:'2.0',id:m.id,result:{sessionId:'agy-ses-'+(++n)}})
-if(m.method==='session/resume') send({jsonrpc:'2.0',id:m.id,result:{sessionId:m.params.sessionId}})
-if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{configOptions:[{id:m.params.configId,currentValue:m.params.value}]}})
-if(m.method==='session/prompt'){
-  const text = m.params.prompt.map(p => p.text).join('\\n')
-  prompts.push({ sessionId: m.params.sessionId, text })
-  fs.writeFileSync(${JSON.stringify(promptsFile)}, JSON.stringify(prompts))
+const recordPrompt = entry => {
+  fs.appendFileSync(${JSON.stringify(promptsFile)}, JSON.stringify(entry) + '\\n')
+}
+const computeReply = text => {
   let reply = 'Main turn reply [M-01]'
   if(text.includes('REVIEW DECISION:')) {
     reply = text.includes('upsert.suggestions')
@@ -354,9 +350,43 @@ if(m.method==='session/prompt'){
   else if(text.includes('MEMORY CHANGES')) reply = JSON.stringify({ conflicts: [], redundancy: [], staleness: [] })
   else if(text.includes('POST-TURN AUDIT')) reply = JSON.stringify({ labels: [{ id: 'M-01', label: 'operational', note: 'Followed rule', quote: 'Main turn reply', toolId: null, cause: null, missing: null, impact: null }], summary: 'Followed [M-01].' })
   else if(text.includes('"selected"')) reply = JSON.stringify({ selected: [{ id: 'M-01', why: 'Project rule', expectedUse: 'Follow the integer cents rule.' }], reply: 'Selected project rule.' })
+  return reply
+}
+if (process.argv.includes('stream-json')) {
+  const settingsIdx = process.argv.indexOf('--settings')
+  const settings = settingsIdx >= 0 ? JSON.parse(fs.readFileSync(process.argv[settingsIdx + 1], 'utf8')) : null
+  const hasHook = fs.existsSync(path.join(process.cwd(), '.agents', 'hooks.json'))
+  fs.appendFileSync(${JSON.stringify(branchMetaFile)}, JSON.stringify({ cwd: process.cwd(), settings, hasHook }) + '\\n')
+  const convId = 'agy-branch-' + Math.random().toString(36).slice(2)
+  send({ event: 'init', conversation_id: convId, init: { cwd: process.cwd(), permission_mode: 'strict' } })
+  process.stdin.on('data', c => {
+    b += c
+    for (let i = b.indexOf('\\n'); i >= 0; i = b.indexOf('\\n')) {
+      const line = b.slice(0, i); b = b.slice(i + 1)
+      if (!line.trim()) continue
+      const m = JSON.parse(line)
+      if (m.event === 'user') {
+        const text = typeof m.message?.content === 'string' ? m.message.content : ''
+        recordPrompt({ sessionId: convId, text })
+        const reply = computeReply(text)
+        send({ event: 'result', result: { conversation_id: convId, status: 'SUCCESS', response: reply } })
+      }
+    }
+  })
+} else {
+process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line); if(!m.method)continue
+if(m.method==='initialize') send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
+if(m.method==='session/new') send({jsonrpc:'2.0',id:m.id,result:{sessionId:'agy-ses-'+(++n)}})
+if(m.method==='session/resume') send({jsonrpc:'2.0',id:m.id,result:{sessionId:m.params.sessionId}})
+if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{configOptions:[{id:m.params.configId,currentValue:m.params.value}]}})
+if(m.method==='session/prompt'){
+  const text = m.params.prompt.map(p => p.text).join('\\n')
+  recordPrompt({ sessionId: m.params.sessionId, text })
+  const reply = computeReply(text)
   send({jsonrpc:'2.0',method:'session/update',params:{sessionId:m.params.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:reply}}}})
   send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})
-}}})`)
+}}})
+}`)
     const store = new EventStore(join(root, "events"))
     await store.initialize()
     const project = await store.openProject(root, "Agy Project")
@@ -380,7 +410,7 @@ if(m.method==='session/prompt'){
       capture: createCaptureService({ memory, callJson: failSidecar }),
       memoryCheckup: createCheckupService({ memory, callJson: failSidecar, listRecentSessions: () => [] }),
       memoryTransferDetect: createTransferDetectService({ memory, callJson: failSidecar, transfer: createTransferService({ callJson: failSidecar }), listRecentSessions: () => [], listProjects: () => [] }),
-      createMemoryBranch: input => createMemoryBranch({ ...input, runtime }, { antigravityManager }),
+      createMemoryBranch: input => createMemoryBranch({ ...input, runtime }),
       generateTitle: async () => ({ title: "Agy Chat", usedFallback: true, failureMessage: null }),
       onStateChange: () => {},
     })
@@ -414,7 +444,14 @@ if(m.method==='session/prompt'){
       await expect(coordinator.forkChat(chat.id)).rejects.toThrow("Antigravity chats cannot be forked")
       await expect(store.forkChat(chat.id)).rejects.toThrow("Chat cannot be forked")
       expect(store.listChats()).toHaveLength(1)
-      const prompts = JSON.parse(readFileSync(promptsFile, "utf8")) as Array<{ sessionId: string; text: string }>
+      const branchMetas = readFileSync(branchMetaFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) as Array<{ cwd: string; settings: { toolPermission: string }; hasHook: boolean }>
+      expect(branchMetas.length).toBeGreaterThan(0)
+      for (const meta of branchMetas) {
+        expect(meta.cwd).not.toBe(root)
+        expect(meta.settings.toolPermission).toBe("strict")
+        expect(meta.hasHook).toBe(true)
+      }
+      const prompts = readFileSync(promptsFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) as Array<{ sessionId: string; text: string }>
       const mainPrompt = prompts.find(p => p.text.includes("Compute order total"))
       expect(mainPrompt?.text).toContain("Use integer cents for currency")
       expect(mainPrompt?.text).toContain("Never store currency values as IEEE-754 floats")

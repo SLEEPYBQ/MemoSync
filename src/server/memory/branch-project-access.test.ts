@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { query, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import type { StartPiTurnArgs } from '../pi-agent'
 import { createMemoryBranch, isReadOnlyBranchCommand } from './branch-runtime'
-import { isAntigravityBranchRead } from './branch-read-policy'
+import { ANTIGRAVITY_BRANCH_SETTINGS, antigravityBranchDenyHookCommand } from './antigravity-branch'
 import { codexBranchGuardCommand } from './codex-branch-command'
 import { spawnSync } from 'node:child_process'
 
@@ -73,61 +73,209 @@ describe('memory branch project read boundary', () => {
     } finally { branch.dispose(); rmSync(f.root, { recursive: true, force: true }) }
   })
 
-  test('Antigravity run_command confines its requested cwd to the project', () => {
-    const f = fixture()
-    try {
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt' }, f.project)).toBe(true)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: f.project }, f.project)).toBe(true)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat ../inside.txt', Cwd: 'nested' }, f.project)).toBe(true)
-      for (const cwd of [f.root, 'escape', 'escape/../nested', '~']) {
-        expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat outside.txt', Cwd: cwd }, f.project)).toBe(false)
+  test('Antigravity PreToolUse deny hook emits valid deny JSON on native shell', () => {
+    const command = antigravityBranchDenyHookCommand()
+    if (process.platform === 'win32') {
+      const system = join(process.env.SystemRoot || 'C:\\Windows', 'System32')
+      for (const [shell, args] of [
+        [join(system, 'cmd.exe'), ['/d', '/c']],
+        [join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command']],
+      ] as const) {
+        const result = spawnSync(shell, [...args, command], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+        expect({ status: result.status, stderr: result.stderr }).toMatchObject({ status: 0 })
+        expect(JSON.parse(result.stdout.trim())).toMatchObject({ decision: 'deny' })
       }
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat outside.txt', cwd: f.root }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: 42 }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: null }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: 'nested', cwd: f.project }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('run_command', { CommandLine: 'pwd', command: 'cat /etc/passwd' }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('view_file', { AbsolutePath: join(f.project, 'inside.txt') }, f.project)).toBe(true)
-      expect(isAntigravityBranchRead('view_file', { AbsolutePath: join(f.root, 'outside.txt') }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('view_file', { Path: 'inside.txt', AbsolutePath: join(f.root, 'outside.txt') }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: join(f.project, 'nested') }, f.project)).toBe(true)
-      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: f.root }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: null }, f.project)).toBe(false)
-      expect(isAntigravityBranchRead('grep_search', { Path: '.', SearchPath: f.root }, f.project)).toBe(false)
-    } finally { rmSync(f.root, { recursive: true, force: true }) }
+    } else {
+      const result = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', timeout: 10_000 })
+      expect({ status: result.status, stderr: result.stderr }).toMatchObject({ status: 0 })
+      expect(JSON.parse(result.stdout.trim())).toMatchObject({ decision: 'deny' })
+    }
+    expect(antigravityBranchDenyHookCommand('win32')).toMatch(/^powershell\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/)
   })
 
-  test('Antigravity memory branch enforces maxToolCalls even when toolCallId is empty', async () => {
-    const f = fixture('branch-agy-budget-')
-    let onPermission!: (req: Record<string, unknown>, tool?: { name: string; input: Record<string, unknown> }) => Promise<boolean>
+  test('Antigravity memory branch enforces strict headless isolation, reuses child session, and cleans up workspace', async () => {
+    const f = fixture('branch-agy-strict-')
+    const recordFile = join(f.root, 'calls.json')
+    const fakeAgy = join(f.root, 'fake-agy.js')
+    writeFileSync(fakeAgy, `
+const fs = require('node:fs')
+const path = require('node:path')
+const argv = process.argv.slice(2)
+const settingsIdx = argv.indexOf('--settings')
+const settings = settingsIdx >= 0 ? JSON.parse(fs.readFileSync(argv[settingsIdx + 1], 'utf8')) : null
+const hooks = JSON.parse(fs.readFileSync(path.join(process.cwd(), '.agents', 'hooks.json'), 'utf8'))
+const record = { argv, cwd: process.cwd(), settings, hooks, prompts: [] }
+fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify(record))
+const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ event: 'init', conversation_id: 'agy-branch-1', init: { cwd: process.cwd(), permission_mode: 'strict' } })
+process.stdin.setEncoding('utf8')
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk
+  let nl
+  while ((nl = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, nl).trim()
+    buf = buf.slice(nl + 1)
+    if (!line) continue
+    const msg = JSON.parse(line)
+    if (msg.event === 'user') {
+      record.prompts.push(msg.message.content)
+      fs.writeFileSync(${JSON.stringify(recordFile)}, JSON.stringify(record))
+      send({ event: 'step_update', step_update: { conversation_id: 'agy-branch-1', step_index: record.prompts.length, state: 'DONE', step_type: 'agent_response', text_delta: JSON.stringify({ turn: record.prompts.length }) } })
+      send({ event: 'result', result: { conversation_id: 'agy-branch-1', status: 'SUCCESS', response: JSON.stringify({ turn: record.prompts.length }) } })
+    }
+  }
+})
+`)
     const runtime = {
       engine: 'antigravity' as const,
-      executable: { state: 'ready' as const, path: '/fake/agy', version: '1.5.28' },
+      executable: { state: 'ready' as const, path: fakeAgy, version: '1.5.28' },
       env: {},
       args: ['acp'],
-      model: 'fake',
+      model: 'gemini-4-neon-high',
       isolated: false,
     }
-    const branch = createMemoryBranch({ provider: 'antigravity', model: 'fake', localPath: f.project, parentSessionToken: null, runtime }, {
-      antigravityManager: {
-        async closeChat() {},
-        async startTurn(args) {
-          onPermission = args.onPermissionRequest!
-          async function* stream() {
-            yield { type: 'session_token' as const, sessionToken: 'child-1' }
-            yield { type: 'transcript' as const, entry: { _id: '1', createdAt: 1, kind: 'assistant_text' as const, text: '{"ok":true}' } }
-            yield { type: 'transcript' as const, entry: { _id: '2', createdAt: 2, kind: 'result' as const, subtype: 'success' as const, isError: false, durationMs: 1, result: '' } }
-          }
-          return { provider: 'antigravity' as const, stream: stream(), interrupt: async () => {}, close() {} }
-        },
-      },
-    })
+    const branch = createMemoryBranch({ provider: 'antigravity', model: 'gemini-4-neon-high', localPath: f.project, parentSessionToken: 'main-parent', runtime })
+    let isolatedCwd = ''
     try {
-      await branch.ask('check', { budget: { maxTurns: 3, maxToolCalls: 1 } })
-      expect(await onPermission({ id: 'req-1', toolCall: { toolCallId: '' } }, { name: 'view_file', input: { Path: 'inside.txt' } })).toBe(true)
-      expect(await onPermission({ id: 'req-2', toolCall: { toolCallId: '' } }, { name: 'view_file', input: { Path: 'inside.txt' } })).toBe(false)
-    } finally { await branch.dispose(); rmSync(f.root, { recursive: true, force: true }) }
-  })
+      expect(await branch.ask('first check')).toEqual({ turn: 1 })
+      expect(branch.sessionToken).toBe('agy-branch-1')
+      expect(await branch.ask('follow-up check')).toEqual({ turn: 2 })
+      const observed = JSON.parse(readFileSync(recordFile, 'utf8'))
+      isolatedCwd = observed.cwd
+      expect(observed.argv).not.toContain('acp')
+      expect(observed.argv).toContain('--input-format')
+      expect(observed.argv).toContain('--output-format')
+      expect(observed.argv).toContain('--disable-slash-commands')
+      expect(observed.argv).toContain('--sandbox')
+      expect(observed.argv).toContain('--settings')
+      expect(observed.argv).toContain('gemini-4-neon-high')
+      expect(realpathSync(observed.cwd)).not.toBe(realpathSync(f.project))
+      expect(observed.settings).toEqual(ANTIGRAVITY_BRANCH_SETTINGS)
+      expect(observed.hooks['memosync-branch-deny-all']?.PreToolUse?.[0]?.matcher).toBe('*')
+      expect(observed.prompts).toHaveLength(2)
+    } finally {
+      await branch.dispose()
+      if (isolatedCwd) expect(existsSync(isolatedCwd)).toBe(false)
+      rmSync(f.root, { recursive: true, force: true })
+    }
+  }, 15_000)
+
+  test('Antigravity memory branch fails closed if strict isolation or workspace boundary is unconfirmed or budget overflows', async () => {
+    const f = fixture('branch-agy-failclosed-')
+    try {
+      const makeRuntime = (name: string, body: string) => {
+        const script = join(f.root, name)
+        writeFileSync(script, body)
+        return {
+          engine: 'antigravity' as const,
+          executable: { state: 'ready' as const, path: script, version: '1.5.28' },
+          env: {},
+          args: ['acp'],
+          model: 'gemini-4-neon-high',
+          isolated: false,
+        }
+      }
+
+      // 1. Non-strict permission_mode must fail BEFORE any prompt reaches stdin.
+      const promptReached = join(f.root, 'prompt-reached.txt')
+      const nonStrict = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('non-strict.js', `
+const fs = require('node:fs')
+process.stdin.on('data', () => fs.writeFileSync(${JSON.stringify(promptReached)}, 'leaked'))
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'child-1', init: { cwd: process.cwd(), permission_mode: 'request-review' } }) + '\\n')
+setInterval(() => {}, 1000)
+`),
+      })
+      try {
+        await expect(nonStrict.ask('check')).rejects.toThrow('strict tool isolation')
+        expect(existsSync(promptReached)).toBe(false)
+      } finally { await nonStrict.dispose() }
+
+      // 2. Mismatched cwd (pointing at the user's project) must fail closed.
+      const wrongCwd = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('wrong-cwd.js', `
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'child-2', init: { cwd: ${JSON.stringify(f.project)}, permission_mode: 'strict' } }) + '\\n')
+setInterval(() => {}, 1000)
+`),
+      })
+      try {
+        await expect(wrongCwd.ask('check')).rejects.toThrow('isolated workspace')
+      } finally { await wrongCwd.dispose() }
+
+      // 2b. Missing cwd or parent conversation reuse must also fail closed.
+      const missingCwd = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('missing-cwd.js', `
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'child-2b', init: { permission_mode: 'strict' } }) + '\\n')
+setInterval(() => {}, 1000)
+`),
+      })
+      try {
+        await expect(missingCwd.ask('check')).rejects.toThrow('isolated workspace')
+      } finally { await missingCwd.dispose() }
+
+      const sameParent = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('same-parent.js', `
+process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'main-parent', init: { cwd: process.cwd(), permission_mode: 'strict' } }) + '\\n')
+setInterval(() => {}, 1000)
+`),
+      })
+      try {
+        await expect(sameParent.ask('check')).rejects.toThrow('independent Antigravity session')
+      } finally { await sameParent.dispose() }
+
+      // 3. Older CLI rejecting --settings exits non-zero before init and fails closed.
+      const unsupportedFlag = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('old-cli.js', `
+process.stderr.write('Error: flags provided but not defined: -settings\\n')
+process.exit(2)
+`),
+      })
+      try {
+        await expect(unsupportedFlag.ask('check')).rejects.toThrow('flags provided but not defined: -settings')
+      } finally { await unsupportedFlag.dispose() }
+
+      // 4. Exceeding maxToolCalls aborts the branch with a budget error.
+      const overflow = createMemoryBranch({
+        provider: 'antigravity',
+        model: 'gemini-4-neon-high',
+        localPath: f.project,
+        parentSessionToken: 'main-parent',
+        runtime: makeRuntime('overflow.js', `
+const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
+send({ event: 'init', conversation_id: 'child-4', init: { cwd: process.cwd(), permission_mode: 'strict' } })
+process.stdin.on('data', () => {
+  send({ event: 'step_update', step_update: { conversation_id: 'child-4', step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file' } })
+  send({ event: 'step_update', step_update: { conversation_id: 'child-4', step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'read_file' } })
+})
+setInterval(() => {}, 1000)
+`),
+      })
+      try {
+        await expect(overflow.ask('check', { budget: { maxTurns: 4, maxToolCalls: 1 } })).rejects.toThrow('1-tool-call budget')
+      } finally { await overflow.dispose() }
+    } finally { rmSync(f.root, { recursive: true, force: true }) }
+  }, 15_000)
 
   test('Pi beforeToolCall scopes every read path, including its @ prefix', async () => {
     const f = fixture('branch-project-')

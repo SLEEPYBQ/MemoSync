@@ -1,4 +1,4 @@
-import { BRANCH_READ_DENIAL, isAntigravityBranchRead, isOpencodeBranchRead, isPiBranchPath, isProjectBranchPath, isReadOnlyBranchCommand } from './branch-read-policy'
+import { BRANCH_READ_DENIAL, isOpencodeBranchRead, isPiBranchPath, isProjectBranchPath, isReadOnlyBranchCommand } from './branch-read-policy'
 export { isReadOnlyBranchCommand } from './branch-read-policy'
 import { snapshotParentLaunch, type ParentLaunch } from './parent-launch'
 import { toClaudeMemoryMcpServer } from './claude-adapter'
@@ -8,7 +8,8 @@ import Ajv, { type ValidateFunction } from "ajv"
 import { randomUUID } from "node:crypto"
 import type { AgentProvider, CodexReasoningEffort, ServiceTier } from "../../shared/types"
 import { normalizePiReasoningEffort } from "../../shared/types"
-import { AntigravityAgentManager } from "../antigravity-agent"
+import type { spawn } from "node:child_process"
+import { AntigravityBranchProcess } from "./antigravity-branch"
 import { OpencodeAgentManager } from "../opencode-agent"
 import { CodexAppServerManager } from "../codex-app-server"
 import type { HarnessTurn } from "../harness-types"
@@ -68,6 +69,7 @@ function budgetInstruction(budget: MemoryBranchBudget, provider: AgentProvider):
         : 'Read only evidence that is genuinely missing. As soon as a tool result supplies it, submit the final structured result; do not spend extra responses narrating the analysis.',
     'Return the JSON object directly as the final response.',
     'Do not spawn subagents or delegate investigation.',
+    ...(provider === 'antigravity' ? ['Tools are disabled in this isolated Antigravity memory branch. Answer directly from the supplied conversation and memory evidence without invoking tools.'] : []),
     ...(provider !== 'claude' ? ['The runtime enforces a conservative visible-step limit: each distinct tool call and each completed assistant message counts as one step. Hidden provider rounds are not observable; do not assume you have another model round.'] : []),
   ].join('\n')
 }
@@ -86,7 +88,7 @@ export interface MemoryBranchDependencies {
   claudeQuery?: typeof query
   codexManager?: Pick<CodexAppServerManager, "startSession" | "startTurn" | "stopSession">
   opencodeManager?: Pick<OpencodeAgentManager, "startTurn" | "closeChat" | "deleteSession">
-  antigravityManager?: Pick<AntigravityAgentManager, "startTurn" | "closeChat">
+  antigravityBranchSpawn?: typeof spawn
   piManager?: Pick<PiAgentManager, "startTurn" | "closeChat">
   resolvePiConnection?: () => Promise<PiConnection | null>
 }
@@ -179,8 +181,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
   const codex = dependencies.codexManager ?? new CodexAppServerManager()
   const ownedOpencode = dependencies.opencodeManager ? undefined : new OpencodeAgentManager()
   const opencode = dependencies.opencodeManager ?? ownedOpencode!
-  const ownedAntigravity = dependencies.antigravityManager ? undefined : new AntigravityAgentManager()
-  const antigravity = dependencies.antigravityManager ?? ownedAntigravity!
+  const antigravityBranch = input.provider === "antigravity" ? new AntigravityBranchProcess(dependencies.antigravityBranchSpawn) : undefined
   const pi = dependencies.piManager ?? new PiAgentManager()
   const resolveConnection = dependencies.resolvePiConnection ?? resolvePiConnection
   const source = input.parentLaunch
@@ -210,7 +211,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     codex.stopSession(id)
     codexConnected = false
     pi.closeChat(id)
-    if (input.provider === "antigravity") void antigravity.closeChat(id).catch(() => {})
+    if (antigravityBranch) void antigravityBranch.stopProcess().catch(() => {})
   }
 
   const dispose = () => {
@@ -230,13 +231,10 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
       void asyncCleanup.catch(() => {})
       return asyncCleanup
     }
-    if (input.provider === "antigravity") {
+    if (antigravityBranch) {
       asyncCleanup = (async () => {
-        try { await activeTurn?.interrupt().catch(() => {}) }
-        finally {
-          closeTransport()
-          try { await antigravity.closeChat(id) } finally { await ownedAntigravity?.dispose() }
-        }
+        closeTransport()
+        await antigravityBranch.dispose()
       })()
       void asyncCleanup.catch(() => {})
       return asyncCleanup
@@ -549,78 +547,20 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     runtime ??= await resolveEngineRuntime({ engine: "antigravity", model: input.model, env: input.subprocessEnv })
     controller.signal.throwIfAborted()
     const branchRuntime = rememberRuntime({ ...runtime, env: { ...runtime.env, RIPGREP_CONFIG_PATH: "" } })
-    const admitted = new Set<string>()
-    requestStartedAt = performance.now()
-    activeTurn = await antigravity.startTurn({
-      chatId: id,
-      cwd: input.localPath,
-      content: prompt,
-      model: branchRuntime.model || input.model,
+    const result = await antigravityBranch!.ask({
       runtime: branchRuntime,
+      model: branchRuntime.model || input.model,
+      prompt,
+      parentSessionToken: input.parentSessionToken,
+      resumeSessionToken: sessionToken,
       signal: controller.signal,
-      systemPrompt: input.parentLaunch?.provider === "antigravity" ? input.parentLaunch.options.systemPrompt : undefined,
-      // Antigravity ACP does not expose session/fork: create an independent child
-      // session on first ask and resume only this branch's own child session.
-      sessionToken,
-      forkSession: false,
-      allowResumeFallback: false,
-      planMode: false,
-      executionPolicy: { engine: "antigravity", permission: "ask" },
-      onPermissionRequest: async (request, tool) => {
-        if (!tool || !isAntigravityBranchRead(tool.name, tool.input, input.localPath)) return false
-        const rawCallId = typeof request.toolCall === "object" && request.toolCall
-          ? (request.toolCall as Record<string, unknown>).toolCallId
-          : undefined
-        const callId = typeof rawCallId === "string" && rawCallId.trim().length > 0
-          ? rawCallId
-          : String(request.id ?? randomUUID())
-        if (admitted.has(callId)) return true
-        if (admitted.size >= budget.maxToolCalls) return false
-        admitted.add(callId)
-        return true
-      },
-      onToolRequest: async () => ({ cancelled: true, error: "Memory branches cannot request user input." }),
+      maxTurns: budget.maxTurns,
+      maxToolCalls: budget.maxToolCalls,
+      onRequestStart: () => { requestStartedAt = performance.now() },
+      onBudgetError: reason => new MemoryBranchBudgetError(reason),
     })
-    let text = "", completed = false, visibleSteps = 0, toolCalls = 0
-    const observed = new Set<string>()
-    for await (const event of activeTurn.stream) {
-      controller.signal.throwIfAborted()
-      if (event.type === "session_token" && event.sessionToken) {
-        if (input.parentSessionToken && event.sessionToken === input.parentSessionToken) {
-          throw new Error("Memory branch did not obtain an independent Antigravity session")
-        }
-        if (sessionToken && sessionToken !== event.sessionToken) {
-          throw new Error("Memory branch unexpectedly changed session identifier")
-        }
-        sessionToken = event.sessionToken
-        continue
-      }
-      if (event.type !== "transcript" || !event.entry) continue
-      if (event.entry.kind === "tool_call" && !observed.has(event.entry.tool.toolId)) {
-        observed.add(event.entry.tool.toolId)
-        visibleSteps += 1
-        if (event.entry.tool.toolName !== "StructuredOutput") toolCalls += 1
-        if (toolCalls > budget.maxToolCalls) {
-          await interruptForBudget(`Memory branch exceeded its ${budget.maxToolCalls}-tool-call budget`)
-        }
-      }
-      if (event.entry.kind === "assistant_text") {
-        text = event.entry.text
-        visibleSteps += 1
-      }
-      if (visibleSteps > budget.maxTurns) {
-        await interruptForBudget(`Memory branch exceeded its ${budget.maxTurns}-step observable Antigravity budget`)
-      }
-      if (event.entry.kind === "result") {
-        if (event.entry.isError || event.entry.subtype !== "success") {
-          throw new Error(`Memory branch failed: ${event.entry.result || event.entry.subtype}`)
-        }
-        if (!text && event.entry.result.trim()) text = event.entry.result
-        completed = true
-      }
-    }
-    if (!completed) throw new Error("Memory branch ended without a completed turn")
-    return parseMemoryBranchJson(text)
+    sessionToken = result.sessionToken
+    return parseMemoryBranchJson(result.text)
   }
 
   async function run(prompt: string, options: MemoryBranchAskOptions) {
