@@ -144,6 +144,7 @@ export class AntigravityBranchProcess {
   private stderrTail = ""
   private pendingInit: PendingInit | null = null
   private pendingTurn: PendingTurn | null = null
+  private stopPromise: Promise<void> | null = null
   private disposed = false
 
   constructor(spawnFn: typeof spawn = spawn) {
@@ -183,15 +184,38 @@ export class AntigravityBranchProcess {
 
   async stopProcess(): Promise<void> {
     const child = this.child
+    if (!child) {
+      await this.stopPromise
+      return
+    }
     this.child = null
     this.activeSessionToken = null
     this.stdoutBuffer = ""
     this.stderrTail = ""
-    if (!child) return
-    try { child.stdin?.end() } catch {}
-    if (child.exitCode === null && !child.killed) {
-      await killProcessTree(child).catch(() => {})
-    }
+    const closed = child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>(resolve => {
+          let done = false
+          const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve() } }
+          const timer = setTimeout(finish, 3000)
+          timer.unref?.()
+          child.once("close", finish)
+          child.once("exit", finish)
+        })
+    const stop = (async () => {
+      try { child.stdin?.end() } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        await killProcessTree(child).catch(() => {})
+      }
+      await closed
+    })()
+    const tracked = this.stopPromise
+      ? this.stopPromise.then(() => stop, () => stop)
+      : stop
+    this.stopPromise = tracked.finally(() => {
+      if (this.stopPromise === tracked) this.stopPromise = null
+    })
+    await this.stopPromise
   }
 
   async dispose(): Promise<void> {
@@ -206,7 +230,7 @@ export class AntigravityBranchProcess {
       this.expectedWorkspace = null
       this.settingsPath = null
       if (root) {
-        try { rmSync(root, { recursive: true, force: true }) } catch {}
+        try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
       }
     }
   }
