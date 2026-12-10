@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test"
+import type { spawn } from "node:child_process"
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -1321,6 +1322,39 @@ if(m.method==='session/prompt'){
       expect(res.problem).toBe("account-config-invalid")
       expect(res.problemDetail).toContain("SIGKILL")
       expect(res.problemDetail).not.toContain("timed out")
+    }
+  })
+
+  it("rejects Antigravity deny-all execution policy without acknowledging or spawning ACP", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-deny-")); roots.push(root)
+    let spawned = false
+    let applied = false
+    const manager = new AntigravityAgentManager((() => {
+      spawned = true
+      throw new Error("should not spawn")
+    }) as unknown as typeof spawn)
+    const runtime: EngineRuntime = {
+      engine: "antigravity",
+      executable: { state: "ready", path: "/fake/agy", version: "1.5.28" },
+      env: {},
+      args: ["acp"],
+      model: "gemini-4-neon-high",
+      isolated: false,
+    }
+    try {
+      await expect(manager.startTurn({
+        chatId: "deny-chat",
+        cwd: root,
+        content: "Blocked",
+        model: runtime.model,
+        runtime,
+        executionPolicy: { engine: "antigravity", permission: "deny" },
+        onExecutionPolicyApplied: async () => { applied = true },
+      })).rejects.toThrow("deny-all")
+      expect(spawned).toBe(false)
+      expect(applied).toBe(false)
+    } finally {
+      await manager.dispose()
     }
   })
 })

@@ -702,6 +702,9 @@ export class AntigravityAgentManager {
     }
     assertCurrent()
     if (args.forkSession) throw new Error("Antigravity ACP does not support session fork")
+    if (args.executionPolicy?.permission === "deny") {
+      throw new Error("Antigravity ACP cannot enforce a deny-all execution policy because actions allowed by Antigravity rules bypass session/request_permission")
+    }
     args = { ...args, cwd: await realpath(args.cwd) }
     assertCurrent()
     const runtime = args.runtime ?? await resolveEngineRuntime({ engine: "antigravity", model: args.model })

@@ -20,12 +20,18 @@ describe("execution policy boundaries", () => {
     for (const engine of ['claude', 'codex', 'pi', 'opencode', 'antigravity'] as const) {
       for (const version of [undefined, '999.0.0', '2.1.319', 'claude 2.1.319 (Claude Code)']) {
         const snapshot = engineCapabilities(engine, version)
-        expect(snapshot.executionPolicies.every(c => c.availability === 'available')).toBe(true)
         expect(snapshot.executionPolicies[0]!.proof.version).toBe(version ?? 'unknown')
         for (const choice of snapshot.executionPolicies) {
           const service = new HarnessPolicyService()
           service.snapshot('chat', defaultExecutionPolicy(engine), 1, undefined, version)
-          expect(service.request('chat', choice.policy, 1, false)).toMatchObject({ status: 'pending', effective: null, desired: choice.policy })
+          if (engine === 'antigravity' && choice.policy.engine === 'antigravity' && choice.policy.permission === 'deny') {
+            expect(choice.availability).toBe('unavailable')
+            expect(choice.reason).toContain('session/request_permission')
+            expect(() => service.request('chat', choice.policy, 1, false)).toThrow('deny-all')
+          } else {
+            expect(choice.availability).toBe('available')
+            expect(service.request('chat', choice.policy, 1, false)).toMatchObject({ status: 'pending', effective: null, desired: choice.policy })
+          }
         }
       }
     }

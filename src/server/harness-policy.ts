@@ -80,14 +80,18 @@ export class CapabilityRegistry {
     ]
     const executionPolicies: ExecutionPolicyChoice[] = policies.map(([label, policy]) => {
       const eligibilitySensitive = (policy.engine === "claude" && policy.permissionMode === "auto") || (policy.engine === "codex" && policy.approvalsReviewer === "auto_review")
+      const antigravityDeny = policy.engine === "antigravity" && policy.permission === "deny"
       return { id: executionPolicyKey(policy), label, policy, revision,
         executionOwner: engine === "pi" ? "host" : "native-engine",
         boundary: engine === "pi" ? "tool-gating" : engine === "codex" ? "native-sandbox" : "native-permissions",
-        availability: "available",
+        availability: antigravityDeny ? "unavailable" : "available",
         proof: { version: version ?? "unknown", source: engine === "pi" ? "Pinned @earendil-works/pi-coding-agent 1.5.0 beforeToolCall adapter" : engine === "claude" ? "Claude SDK 0.3.241 Query.setPermissionMode / canUseTool" : engine === "codex" ? "Codex f79b26cc app-server thread/turn policy API" : engine === "antigravity" ? "Antigravity ACP session/request_permission + session/set_config_option" : "OpenCode SDK 1.19.5 session.update permission rules / permission.reply", level: "versioned-api" },
-        reason: [!verified ? `Runtime version ${version ?? "unknown"} differs from the verified baseline; the native API must acknowledge or reject this policy.` : "Native acknowledgement is required before this policy is effective.",
-          eligibilitySensitive ? "Runtime/model eligibility and managed requirements are decided by the native engine." : "",
-          engine === "pi" ? "Tool gating only. Shell subprocesses have no OS sandbox." : ""].filter(Boolean).join(" "),
+        reason: antigravityDeny
+          ? "Antigravity ACP has no native deny-all override; actions already allowed by Antigravity permission rules run without sending session/request_permission."
+          : [!verified ? `Runtime version ${version ?? "unknown"} differs from the verified baseline; the native API must acknowledge or reject this policy.` : "Native acknowledgement is required before this policy is effective.",
+            eligibilitySensitive ? "Runtime/model eligibility and managed requirements are decided by the native engine." : "",
+            engine === "pi" ? "Tool gating only. Shell subprocesses have no OS sandbox." : "",
+            policy.engine === "antigravity" && policy.permission === "ask" ? "Uses Antigravity default mode; actions already allowed by Antigravity permission rules run without prompting." : ""].filter(Boolean).join(" "),
       }
     })
     const hostVerified = engine === "claude" ? ["2.1.241", "2.1.325"].includes(version ?? "")
