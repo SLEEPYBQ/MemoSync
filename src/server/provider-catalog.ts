@@ -167,7 +167,15 @@ export function normalizeServerModel(provider: AgentProvider, model?: string): s
   const catalog = deployedProviders().find((entry) => entry.id === provider) ?? getServerProviderCatalog(provider)
   // Any non-empty registry id is a valid pi model — only missing values fall
   // back to the catalog default.
-  if (provider === "opencode" || provider === "antigravity") return model?.trim() || catalog.defaultModel
+  if (provider === "opencode") return model?.trim() || catalog.defaultModel
+  if (provider === "antigravity") {
+    const requested = model?.trim()
+    if (!requested) return catalog.defaultModel
+    if (catalog.models.length && !catalog.models.some((candidate) => candidate.id === requested)) {
+      return catalog.defaultModel
+    }
+    return requested
+  }
   if (provider === "pi") return normalizePiModelId(model, catalog.defaultModel)
   // A user who chose their account runs its own models. A connection's ids stay in the catalog for
   // its picker, but launching one on the account fails, so a remembered one falls back. Without an

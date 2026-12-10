@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { homedir } from "node:os"
 import type { ConnectionModel } from "../../shared/model-access"
 import { killProcessTree } from "../process-utils"
 import { executableLauncher } from "./launcher"
@@ -29,7 +30,7 @@ export interface AntigravityAccountResult {
 export function parseAntigravityModels(stdout: string): ConnectionModel[] {
   const models: ConnectionModel[] = []
   const seen = new Set<string>()
-  for (const line of stdout.split(/\r?\n/)) {
+  for (const line of stdout.replace(ANSI_ESCAPE, "").split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed) continue
     const [id, label] = trimmed.split(/\t+/, 2).map(part => part?.trim())
@@ -54,22 +55,39 @@ export async function probeAntigravityAccount(executable: string, env: RuntimeEn
     let stdout = "", stderr = ""
     child.stdout?.setEncoding("utf8")
     child.stderr?.setEncoding("utf8")
-    child.stdout?.on("data", chunk => { stdout = `${stdout}${chunk}`.slice(-256_000) })
-    child.stderr?.on("data", chunk => { stderr = `${stderr}${chunk}`.slice(-16_000) })
-    const closed = new Promise<number | null>((resolve, reject) => {
-      child!.once("error", reject)
-      child!.once("close", code => resolve(code))
+    child.stdout?.on("data", chunk => {
+      if (stdout.length < 256_000) stdout += chunk.slice(0, 256_000 - stdout.length)
     })
-    const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), PROBE_TIMEOUT_MS) })
-    const code = await Promise.race([closed, timeout])
-    if (code === null) {
+    child.stderr?.on("data", chunk => { stderr = `${stderr}${chunk}`.slice(-16_000) })
+    type ProbeOutcome =
+      | { kind: "exit"; code: number | null; signal: NodeJS.Signals | null }
+      | { kind: "timeout" }
+      | { kind: "error"; error: Error }
+    const { promise: outcomePromise, resolve: resolveOutcome } = Promise.withResolvers<ProbeOutcome>()
+    let settled = false
+    const finish = (result: ProbeOutcome) => {
+      if (settled) return
+      settled = true
+      resolveOutcome(result)
+    }
+    child.once("error", error => finish({ kind: "error", error }))
+    child.once("close", (code, signal) => finish({ kind: "exit", code, signal }))
+    timer = setTimeout(() => finish({ kind: "timeout" }), PROBE_TIMEOUT_MS)
+    const outcome = await outcomePromise
+    if (outcome.kind === "timeout") {
       await killProcessTree(child).catch(() => {})
       return { accountModels: [], problem: "account-config-invalid", problemDetail: "Antigravity model probe timed out." }
     }
-    if (code !== 0) {
-      const detail = scrubProblemDetail(stderr, env.HOME || env.USERPROFILE)
+    if (outcome.kind === "error") {
+      return { accountModels: [], problem: "account-config-invalid", problemDetail: outcome.error.message || "Unable to load Antigravity account models." }
+    }
+    if (outcome.code !== 0) {
+      const detail = scrubProblemDetail(stderr || stdout, env.HOME || env.USERPROFILE || homedir())
       const signedOut = /sign in|authentication required|unauthorized/i.test(detail)
-      return { accountModels: [], problem: signedOut ? "account-signed-out" : "account-config-invalid", problemDetail: detail || "Unable to load Antigravity account models." }
+      const fallbackDetail = outcome.signal
+        ? `Antigravity model probe terminated by ${outcome.signal}.`
+        : "Unable to load Antigravity account models."
+      return { accountModels: [], problem: signedOut ? "account-signed-out" : "account-config-invalid", problemDetail: detail || fallbackDetail }
     }
     const accountModels = parseAntigravityModels(stdout)
     if (!accountModels.length) return { accountModels: [], problem: "account-config-invalid", problemDetail: "Antigravity returned no account models." }

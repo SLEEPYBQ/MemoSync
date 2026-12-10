@@ -137,6 +137,7 @@ export interface ClientState {
 export type ModelAccessRouterService = Pick<ModelAccessService, "getSnapshot"> & Partial<Pick<ModelAccessService, "saveConnection" | "deleteConnection" | "setEngine" | "setExecutablePath" | "testConnection" | "refreshExecutables" | "upgradeExecutable" | "onChange">>
 
 const EMPTY_MODEL_ACCESS_SNAPSHOT: ModelAccessSnapshot = {
+  hostPlatform: process.platform,
   connections: [],
   presets: [],
   engines: {

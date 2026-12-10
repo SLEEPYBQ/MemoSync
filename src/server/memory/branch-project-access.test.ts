@@ -86,7 +86,39 @@ describe('memory branch project read boundary', () => {
       expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: 42 }, f.project)).toBe(false)
       expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: null }, f.project)).toBe(false)
       expect(isAntigravityBranchRead('run_command', { CommandLine: 'cat inside.txt', Cwd: 'nested', cwd: f.project }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('run_command', { CommandLine: 'pwd', command: 'cat /etc/passwd' }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('view_file', { AbsolutePath: join(f.project, 'inside.txt') }, f.project)).toBe(true)
+      expect(isAntigravityBranchRead('view_file', { AbsolutePath: join(f.root, 'outside.txt') }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('view_file', { Path: 'inside.txt', AbsolutePath: join(f.root, 'outside.txt') }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: join(f.project, 'nested') }, f.project)).toBe(true)
+      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: f.root }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('list_dir', { DirectoryPath: null }, f.project)).toBe(false)
+      expect(isAntigravityBranchRead('grep_search', { Path: '.', SearchPath: f.root }, f.project)).toBe(false)
     } finally { rmSync(f.root, { recursive: true, force: true }) }
+  })
+
+  test('Antigravity memory branch enforces maxToolCalls even when toolCallId is empty', async () => {
+    const f = fixture('branch-agy-budget-')
+    let onPermission!: (req: Record<string, unknown>, tool?: { name: string; input: Record<string, unknown> }) => Promise<boolean>
+    const branch = createMemoryBranch({ provider: 'antigravity', model: 'fake', localPath: f.project, parentSessionToken: null }, {
+      antigravityManager: {
+        async closeChat() {},
+        async startTurn(args) {
+          onPermission = args.onPermissionRequest!
+          async function* stream() {
+            yield { type: 'session_token' as const, sessionToken: 'child-1' }
+            yield { type: 'transcript' as const, entry: { _id: '1', createdAt: 1, kind: 'assistant_text' as const, text: '{"ok":true}' } }
+            yield { type: 'transcript' as const, entry: { _id: '2', createdAt: 2, kind: 'result' as const, subtype: 'success' as const, isError: false, durationMs: 1, result: '' } }
+          }
+          return { provider: 'antigravity' as const, stream: stream(), interrupt: async () => {}, close() {} }
+        },
+      },
+    })
+    try {
+      await branch.ask('check', { budget: { maxTurns: 3, maxToolCalls: 1 } })
+      expect(await onPermission({ id: 'req-1', toolCall: { toolCallId: '' } }, { name: 'view_file', input: { Path: 'inside.txt' } })).toBe(true)
+      expect(await onPermission({ id: 'req-2', toolCall: { toolCallId: '' } }, { name: 'view_file', input: { Path: 'inside.txt' } })).toBe(false)
+    } finally { await branch.dispose(); rmSync(f.root, { recursive: true, force: true }) }
   })
 
   test('Pi beforeToolCall scopes every read path, including its @ prefix', async () => {

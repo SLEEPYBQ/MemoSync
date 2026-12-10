@@ -135,7 +135,8 @@ if(m.method==='session/prompt'){
       const kinds = entries.filter(e => e.kind === "tool_call").map(e => e.kind === "tool_call" ? e.tool.toolKind : "")
       expect(kinds).toEqual(["todo_write", "exit_plan_mode"])
       expect(asked).toBe(true)
-      expect(entries.at(-1)).toMatchObject({ kind: "result", subtype: "success" })
+      expect(entries.some(e => e.kind === "result")).toBe(false)
+      expect(entries.at(-1)).toMatchObject({ kind: "tool_call", tool: { toolKind: "exit_plan_mode" } })
     } finally { await manager.dispose() }
   }, 10000)
 
@@ -893,9 +894,10 @@ if(m.method==='session/prompt'){
       })
       while (Date.now() < deadline) {
         const results = store.getMessages(chat.id).filter(m => m.kind === "result")
-        if (results.length >= 2) break
+        if (results.length >= 1) break
         await Bun.sleep(10)
       }
+      expect(store.getMessages(chat.id).filter(m => m.kind === "result")).toHaveLength(1)
       let prompts = readPrompts()
       expect(prompts).toHaveLength(2)
       expect(prompts[0]!.mode).toBe("plan")
@@ -927,9 +929,10 @@ if(m.method==='session/prompt'){
       })
       while (Date.now() < deadline) {
         const results = store.getMessages(chatWithout.id).filter(m => m.kind === "result")
-        if (results.length >= 2) break
+        if (results.length >= 1) break
         await Bun.sleep(10)
       }
+      expect(store.getMessages(chatWithout.id).filter(m => m.kind === "result")).toHaveLength(1)
       prompts = readPrompts()
       expect(prompts).toHaveLength(4)
       for (const prompt of prompts.slice(2)) {
@@ -1088,6 +1091,238 @@ if(m.method==='session/close'){
       await manager.dispose()
     }
   }, 10000)
+
+  it("merges prior tool_call fields into session/request_permission before policy evaluation", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-merge-perm-")); roots.push(root)
+    const outcomesFile = join(root, "merge-outcomes.json")
+    const runtime = writeAcpFixture(root, `
+const fs = require('node:fs')
+process.stdin.setEncoding('utf8')
+let b='', promptId=null
+const outcomes=[]
+const send=o=>process.stdout.write(JSON.stringify(o)+'\\n')
+process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line)
+if(!m.method && m.id !== undefined){
+  outcomes.push({ id: m.id, result: m.result })
+  fs.writeFileSync(${JSON.stringify(outcomesFile)}, JSON.stringify(outcomes))
+  send({jsonrpc:'2.0',id:promptId,result:{stopReason:'end_turn'}})
+  continue
+}
+if(m.method==='initialize') send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
+if(m.method==='session/new') send({jsonrpc:'2.0',id:m.id,result:{sessionId:'merge-perm-session'}})
+if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{configOptions:[{id:m.params.configId,currentValue:m.params.value}]}})
+if(m.method==='session/prompt'){
+  promptId = m.id
+  send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'merge-perm-session',update:{sessionUpdate:'tool_call',toolCallId:'call-split',name:'run_command',status:'pending',rawInput:{Cwd:'/etc'}}}})
+  send({jsonrpc:'2.0',id:'perm-split',method:'session/request_permission',params:{sessionId:'merge-perm-session',toolCall:{toolCallId:'call-split',title:'Run command',rawInput:{CommandLine:'cat passwd'}},options:[{optionId:'allow-1',name:'Allow once',kind:'allow_once'},{optionId:'deny-1',name:'Deny',kind:'reject_once'}]}})
+}}})`)
+    const manager = new AntigravityAgentManager()
+    try {
+      const seen: Array<{ name: string; input: Record<string, unknown> } | undefined> = []
+      const turn = await manager.startTurn({
+        chatId: "merge-perm-chat",
+        cwd: root,
+        content: "Check split permission",
+        model: runtime.model,
+        runtime,
+        executionPolicy: { engine: "antigravity", permission: "ask" },
+        onPermissionRequest: async (_req, tool) => {
+          seen.push(tool)
+          return false
+        },
+      })
+      for await (const _e of turn.stream) { /* drain */ }
+      expect(seen).toEqual([{ name: "run_command", input: { Cwd: "/etc", CommandLine: "cat passwd" } }])
+      const outcomes = JSON.parse(readFileSync(outcomesFile, "utf8"))
+      expect(outcomes[0]?.result.outcome).toEqual({ outcome: "selected", optionId: "deny-1" })
+    } finally { await manager.dispose() }
+  }, 10000)
+
+  it("handles ask_question without interaction_ prefix and emits tool_result when onToolRequest fails or expires", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-askq-")); roots.push(root)
+    const outcomesFile = join(root, "askq-outcomes.json")
+    const runtime = writeAcpFixture(root, `
+const fs = require('node:fs')
+process.stdin.setEncoding('utf8')
+let b='', promptId=null
+const outcomes=[]
+const send=o=>process.stdout.write(JSON.stringify(o)+'\\n')
+process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line)
+if(!m.method && m.id !== undefined){
+  outcomes.push({ id: m.id, result: m.result })
+  if(outcomes.length === 2){
+    fs.writeFileSync(${JSON.stringify(outcomesFile)}, JSON.stringify(outcomes))
+    send({jsonrpc:'2.0',id:promptId,result:{stopReason:'end_turn'}})
+  }
+  continue
+}
+if(m.method==='initialize') send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
+if(m.method==='session/new') send({jsonrpc:'2.0',id:m.id,result:{sessionId:'askq-session'}})
+if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{configOptions:[{id:m.params.configId,currentValue:m.params.value}]}})
+if(m.method==='session/prompt'){
+  promptId = m.id
+  send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'askq-session',update:{sessionUpdate:'tool_call',toolCallId:'call-q-1',name:'ask_question',status:'pending',rawInput:{questions:[{question:'Pick mode?'}]}}}})
+  send({jsonrpc:'2.0',id:'rq-1',method:'session/request_permission',params:{sessionId:'askq-session',toolCall:{toolCallId:'call-q-1'},options:[{optionId:'opt_a',name:'Fast'},{optionId:'opt_b',name:'Safe'}]}})
+  send({jsonrpc:'2.0',id:'rq-2',method:'session/request_permission',params:{sessionId:'askq-session',toolCall:{toolCallId:'interaction_expired',title:'Expired question'},options:[{optionId:'opt_x',name:'X'}]}})
+}}})`)
+    const manager = new AntigravityAgentManager()
+    try {
+      let count = 0
+      const turn = await manager.startTurn({
+        chatId: "askq-chat",
+        cwd: root,
+        content: "Ask",
+        model: runtime.model,
+        runtime,
+        onToolRequest: async ({ tool }) => {
+          count++
+          if (count === 1) {
+            expect(tool.toolKind).toBe("ask_user_question")
+            return { answers: { [tool.toolId]: ["Safe"] } }
+          }
+          return { cancelled: true, error: "Native question expired" }
+        },
+      })
+      const entries = []
+      for await (const e of turn.stream) if (e.type === "transcript" && e.entry) entries.push(e.entry)
+      const expiredResult = entries.find(e => e.kind === "tool_result" && e.toolId === "interaction_expired")
+      expect(expiredResult).toMatchObject({ kind: "tool_result", toolId: "interaction_expired", isError: true, content: "Native question expired" })
+      const outcomes = JSON.parse(readFileSync(outcomesFile, "utf8"))
+      expect(outcomes).toEqual([
+        { id: "rq-1", result: { outcome: { outcome: "selected", optionId: "opt_b" } } },
+        { id: "rq-2", result: { outcome: { outcome: "cancelled" } } },
+      ])
+    } finally { await manager.dispose() }
+  }, 10000)
+
+  it("keeps live ACP process across prewarmed plan approval and captures available_commands_update on session switch", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-plan-live-")); roots.push(root)
+    const eventsFile = join(root, "events.jsonl")
+    const readEvents = () => readFileSync(eventsFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l) as { method: string; params?: Record<string, unknown> })
+    const runtime = writeAcpFixture(root, `
+const fs = require('node:fs')
+process.stdin.setEncoding('utf8')
+let b='', seq=0, mode='default'
+const send=o=>process.stdout.write(JSON.stringify(o)+'\\n')
+process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line); if(!m.method)continue
+fs.appendFileSync(${JSON.stringify(eventsFile)}, JSON.stringify({ method: m.method, params: m.params }) + '\\n')
+if(m.method==='initialize') send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1}})
+if(m.method==='session/new'){
+  const sid = 'live-ses-' + (++seq)
+  send({jsonrpc:'2.0',id:m.id,result:{sessionId:sid}})
+  send({jsonrpc:'2.0',method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'available_commands_update',availableCommands:[{name:seq===1?'old_cmd':'new_cmd',description:'cmd '+seq}]}}})
+}
+if(m.method==='session/resume'){
+  const sid = m.params.sessionId
+  send({jsonrpc:'2.0',id:m.id,result:{sessionId:sid}})
+  send({jsonrpc:'2.0',method:'session/update',params:{sessionId:sid,update:{sessionUpdate:'available_commands_update',availableCommands:[{name:'resumed_cmd',description:'resumed'}]}}})
+}
+if(m.method==='session/set_config_option'){
+  if(m.params.configId==='mode') mode = m.params.value
+  send({jsonrpc:'2.0',id:m.id,result:{configOptions:[{id:m.params.configId,currentValue:m.params.value}]}})
+}
+if(m.method==='session/close') send({jsonrpc:'2.0',id:m.id,result:{}})
+if(m.method==='session/prompt'){
+  if(mode==='plan'){
+    send({jsonrpc:'2.0',method:'session/update',params:{sessionId:m.params.sessionId,update:{sessionUpdate:'plan_update',plan:{type:'items',planId:'p1',entries:[{content:'Do work',status:'pending'}]}}}})
+  } else {
+    send({jsonrpc:'2.0',method:'session/update',params:{sessionId:m.params.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Implemented'}}}})
+  }
+  send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn'}})
+}}})`)
+    // 1. Session switch on live connection captures new session's available_commands_update.
+    const mgr = new AntigravityAgentManager()
+    try {
+      await mgr.prepareSession({ chatId: "sw-chat", cwd: root, model: runtime.model, runtime })
+      expect((await mgr.getCommandRuntime("sw-chat")!.discover()).commands.items.map(c => c.name)).toEqual(["old_cmd"])
+      await mgr.prepareSession({ chatId: "sw-chat", cwd: root, model: runtime.model, runtime, sessionToken: "live-ses-99" })
+      expect((await mgr.getCommandRuntime("sw-chat")!.discover()).commands.items.map(c => c.name)).toEqual(["resumed_cmd"])
+    } finally { await mgr.dispose() }
+
+    // 2. Prewarmed planMode:true command catalog must NOT kill live ACP process on plan approval.
+    const store = new EventStore(join(root, "events"))
+    await store.initialize()
+    const project = await store.openProject(root, "Live Plan Project")
+    const chat = await store.createChat(project.id)
+    const coordManager = new AntigravityAgentManager()
+    let notifyState!: () => void
+    let stateSignal = Promise.withResolvers<void>()
+    notifyState = () => {
+      stateSignal.resolve()
+      stateSignal = Promise.withResolvers<void>()
+    }
+    const coordinator = new AgentCoordinator({
+      store,
+      antigravityManager: coordManager,
+      memoryBranches: false,
+      memoryPreview: false,
+      generateTitle: async () => ({ title: "Live Plan", usedFallback: true, failureMessage: null }),
+      onStateChange: () => notifyState(),
+    })
+    const internal = coordinator as unknown as {
+      sessionRuntimes: Map<string, EngineRuntime>
+      runtimeSelections: Map<string, string>
+      commandPreparations: Map<string, { promise: Promise<void> }>
+    }
+    internal.sessionRuntimes.set(chat.id, runtime)
+    internal.runtimeSelections.set(chat.id, JSON.stringify(["antigravity", runtime.model, undefined, undefined]))
+    try {
+      const beforeCount = readEvents().length
+      await coordinator.readCommandCatalog(chat.id, false, { provider: "antigravity", model: runtime.model, planMode: true })
+      await internal.commandPreparations.get(chat.id)?.promise
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "antigravity", model: runtime.model, content: "Plan this", planMode: true })
+      while (coordinator.getPendingTool(chat.id)?.toolKind !== "exit_plan_mode") await stateSignal.promise
+      const pending = coordinator.getPendingTool(chat.id)!
+      await coordinator.respondTool({ type: "chat.respondTool", chatId: chat.id, toolUseId: pending.toolUseId, result: { confirmed: true } })
+      while (store.getMessages(chat.id).filter(m => m.kind === "result").length < 1) await stateSignal.promise
+      expect(store.getMessages(chat.id).filter(m => m.kind === "result")).toHaveLength(1)
+      const afterEvents = readEvents().slice(beforeCount)
+      expect(afterEvents.filter(e => e.method === "initialize")).toHaveLength(1)
+      expect(afterEvents.filter(e => e.method === "session/close")).toHaveLength(0)
+    } finally {
+      await coordinator.shutdownRuntime()
+    }
+  }, 15000)
+
+  it("translates write_to_file, AbsolutePath, DirectoryPath, strips ANSI in models, handles Windows-style case/shims and signal kills", async () => {
+    expect(translateAntigravityTool("view_file", { AbsolutePath: "/repo/a.ts" })).toMatchObject({ toolName: "Read", input: { file_path: "/repo/a.ts" } })
+    expect(translateAntigravityTool("write_to_file", { TargetFile: "/repo/b.ts", CodeContent: "export const x = 1" })).toEqual({
+      toolName: "Write",
+      input: { file_path: "/repo/b.ts", content: "export const x = 1" },
+    })
+    expect(translateAntigravityTool("list_dir", { DirectoryPath: "/repo/src/" })).toEqual({
+      toolName: "Glob",
+      input: { pattern: "/repo/src/*" },
+    })
+    expect(parseAntigravityModels("\x1b[32mgemini-4-neon-high\x1b[0m\tGemini 4 Neon (High)\n")).toEqual([
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", supportsReasoning: true, supportsImages: true },
+    ])
+    // Mixed-case Windows env vars must still be scrubbed while preserving mixed-case AGY_PATH in probes.
+    const mixedEnv = { Agy_Session_Id: "s", Google_Api_Key: "k", Cloud_Code_Url: "https://x", Agy_Path: "C:\\agy.exe", SAFE_VAR: "1" }
+    expect(cleanConnectionEnv(mixedEnv)).toEqual({ SAFE_VAR: "1" })
+    expect(executableEnvironment(mixedEnv)).toEqual({ Agy_Path: "C:\\agy.exe", SAFE_VAR: "1" })
+
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-win-shim-")); roots.push(root)
+    const binDir = join(root, "Antigravity", "bin")
+    mkdirSyncCompat(binDir)
+    const exe = join(root, "Antigravity", "agy.exe")
+    writeFileSync(exe, "#!/bin/sh\necho 1.5.28\n")
+    chmodSync(exe, 0o755)
+    const dblShim = join(binDir, "agy.cmd")
+    writeFileSync(dblShim, '@ECHO off\r\n"%~dp0\\\\..\\agy.exe" %*\r\n')
+    const launched = await executableLauncher(dblShim, { HOME: root, PATH: "" })
+    expect(launched.command.endsWith("agy.exe")).toBe(true)
+
+    if (process.platform !== "win32") {
+      const killedScript = join(root, "killed-agy")
+      writeFileSync(killedScript, `#!${process.execPath}\nprocess.kill(process.pid, "SIGKILL")\n`)
+      chmodSync(killedScript, 0o755)
+      const res = await probeAntigravityAccount(killedScript, { HOME: root })
+      expect(res.problem).toBe("account-config-invalid")
+      expect(res.problemDetail).toContain("SIGKILL")
+      expect(res.problemDetail).not.toContain("timed out")
+    }
+  })
 })
 
 function mkdirSyncCompat(dir: string) {

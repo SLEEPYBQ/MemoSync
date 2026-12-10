@@ -129,8 +129,9 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
       const result = await candidate(expand(env.CLAUDE_EXECUTABLE.trim()), "configured")
       if (result) return result
     }
-    if (engine === "antigravity" && env.AGY_PATH?.trim()) {
-      const result = await candidate(expand(env.AGY_PATH.trim()), "configured")
+    const agyPath = env.AGY_PATH ?? (process.platform === "win32" ? Object.entries(env).find(([key]) => key.toUpperCase() === "AGY_PATH")?.[1] : undefined)
+    if (engine === "antigravity" && agyPath?.trim()) {
+      const result = await candidate(expand(agyPath.trim()), "configured")
       if (result) return result
     }
     const binary = engine === "antigravity" ? "agy" : engine

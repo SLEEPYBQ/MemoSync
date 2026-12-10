@@ -64,17 +64,24 @@ export function translateAntigravityTool(
       return {
         toolName: "Read",
         input: {
-          file_path: first(args.Path, args.absolute_path, args.path, args.file_path, locationPath) ?? "",
+          file_path: first(args.Path, args.AbsolutePath, args.absolute_path, args.path, args.file_path, locationPath) ?? "",
           offset: args.StartLine ?? args.offset ?? locationLine,
           limit: args.EndLine ?? args.limit,
         },
       }
     case "write_file":
+    case "write_to_file":
       return {
         toolName: "Write",
         input: {
           file_path: first(args.Path, args.TargetFile, args.target_file, args.path, args.file_path, diffPath, locationPath) ?? "",
-          content: (typeof args.Content === "string" ? args.Content : typeof args.content === "string" ? args.content : diffNew) ?? "",
+          content: (
+            typeof args.Content === "string" ? args.Content
+            : typeof args.CodeContent === "string" ? args.CodeContent
+            : typeof args.code_content === "string" ? args.code_content
+            : typeof args.content === "string" ? args.content
+            : diffNew
+          ) ?? "",
         },
       }
     case "edit_file":
@@ -104,7 +111,7 @@ export function translateAntigravityTool(
     case "find_by_name":
       return { toolName: "Glob", input: { ...args, pattern: first(args.Pattern, args.pattern, args.Name, args.name) ?? "" } }
     case "list_dir":
-      return { toolName: "Glob", input: { pattern: `${String(first(args.Path, args.path, locationPath) || ".").replace(/[\\/]+$/, "")}/*` } }
+      return { toolName: "Glob", input: { pattern: `${String(first(args.Path, args.DirectoryPath, args.directory_path, args.Directory, args.directory, args.path, locationPath) || ".").replace(/[\\/]+$/, "")}/*` } }
     case "search_web":
       return { toolName: "WebSearch", input: { query: first(args.Query, args.query) ?? "" } }
     case "ask_question":
@@ -142,7 +149,7 @@ export function translateAntigravityTool(
           return { toolName: "Edit", input: { file_path: diffPath ?? locationPath ?? "", old_string: diffOld ?? "", new_string: diffNew ?? "" } }
         }
         if (kind === "read") {
-          return { toolName: "Read", input: { file_path: first(args.Path, args.absolute_path, args.path, args.file_path, locationPath) ?? "", offset: args.StartLine ?? args.offset ?? locationLine, limit: args.EndLine ?? args.limit } }
+          return { toolName: "Read", input: { file_path: first(args.Path, args.AbsolutePath, args.absolute_path, args.path, args.file_path, locationPath) ?? "", offset: args.StartLine ?? args.offset ?? locationLine, limit: args.EndLine ?? args.limit } }
         }
         if (kind === "edit") {
           return { toolName: "Edit", input: { file_path: first(args.Path, args.TargetFile, args.path, args.file_path, locationPath) ?? "", old_string: first(args.Target, args.OldString, args.old_string, args.oldString, args.target) ?? "", new_string: first(args.Replacement, args.NewString, args.new_string, args.newString, args.replacement) ?? "" } }
@@ -345,6 +352,7 @@ interface ChatAcp {
   runtime: EngineRuntime
   agentCapabilities?: JsonObject
   sessionId?: string
+  initializingSessionId?: string
   systemPrompt?: string
   commands: Map<string, AdvertisedCommand>
   commandListeners: Set<() => void>
@@ -384,6 +392,9 @@ export interface StartAntigravityTurnArgs {
 }
 
 const DEFAULT_SYSTEM_PROMPT = "Use the memory context supplied with the current user message for that turn. Earlier memory blocks are historical snapshots and may have been updated."
+const MAX_TRACKED_SESSION_CWDS = 1024
+const sameCwd = (left: string, right: string) =>
+  process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right
 
 function boundedWait(promise: Promise<unknown>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -540,12 +551,20 @@ export class AntigravityAgentManager {
     await Promise.allSettled([...new Set([...this.chats.keys(), ...this.pending.keys(), ...this.interruptions.keys(), ...this.stopping.keys()])].map(id => this.closeChat(id)))
   }
 
+  private rememberSessionCwd(sessionId: string, cwd: string) {
+    if (!this.sessionCwds.has(sessionId) && this.sessionCwds.size >= MAX_TRACKED_SESSION_CWDS) {
+      const oldest = this.sessionCwds.keys().next().value
+      if (oldest !== undefined) this.sessionCwds.delete(oldest)
+    }
+    this.sessionCwds.set(sessionId, cwd)
+  }
+
   private async verifySessionCwdOwnership(chat: ChatAcp, sessionId: string, cwd: string, signal: AbortSignal) {
     const known = this.sessionCwds.get(sessionId)
-    if (known && known !== cwd) {
+    if (known && !sameCwd(known, cwd)) {
       throw new Error("Antigravity session belongs to a different project directory")
     }
-    if (known === cwd) return
+    if (known && sameCwd(known, cwd)) return
     const listCap = record(record(chat.agentCapabilities).sessionCapabilities).list
     if (listCap === undefined) return
     let listedInCwd = false
@@ -558,8 +577,8 @@ export class AntigravityAgentManager {
           const itemCwd = text(item.cwd)
           if (id && itemCwd) {
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
-            this.sessionCwds.set(id, resolvedItemCwd)
-            if (id === sessionId && resolvedItemCwd !== cwd) {
+            this.rememberSessionCwd(id, resolvedItemCwd)
+            if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
               throw new Error("Antigravity session belongs to a different project directory")
             }
           }
@@ -577,8 +596,8 @@ export class AntigravityAgentManager {
             const itemCwd = text(item.cwd)
             if (!id || !itemCwd) continue
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
-            this.sessionCwds.set(id, resolvedItemCwd)
-            if (id === sessionId && resolvedItemCwd !== cwd) {
+            this.rememberSessionCwd(id, resolvedItemCwd)
+            if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
               throw new Error("Antigravity session belongs to a different project directory")
             }
           }
@@ -626,7 +645,8 @@ export class AntigravityAgentManager {
     connection.onClose = error => { if (!chat.closed) { chat.turn?.fail(error.message); void this.retire(args.chatId, chat) } }
     connection.onProtocolError = error => { if (!chat.closed) chat.turn?.fail(error.message) }
     connection.onNotification = (method, params) => {
-      if (method === "session/update" && (!chat.sessionId || text(params.sessionId) === chat.sessionId)) {
+      const activeSessionId = chat.initializingSessionId !== undefined ? chat.initializingSessionId : chat.sessionId
+      if (method === "session/update" && (!activeSessionId || text(params.sessionId) === activeSessionId)) {
         const update = record(params.update)
         if (text(update.sessionUpdate) === "available_commands_update") {
           chat.commands.clear()
@@ -720,16 +740,29 @@ export class AntigravityAgentManager {
           await chat.connection.request("session/close", { sessionId: previousSessionId }, CLOSE_REQUEST_TIMEOUT_MS, initSignal).catch(() => {})
         }
         const createNewSession = async () => {
+          chat.initializingSessionId = ""
+          if (chat.commands.size) {
+            chat.commands.clear()
+            for (const listener of chat.commandListeners) listener()
+          }
           const created = await chat.connection.request("session/new", {
             cwd: args.cwd,
             mcpServers: [],
             ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
           }, 20_000, initSignal)
-          return text(created.sessionId)
+          const createdId = text(created.sessionId)
+          if (createdId) chat.initializingSessionId = createdId
+          return createdId
         }
         if (sessionId) {
           await this.verifySessionCwdOwnership(chat, sessionId, args.cwd, initSignal)
           if (sessionId !== chat.sessionId || chat.systemPrompt !== systemPrompt) {
+            const switchingSession = sessionId !== chat.sessionId
+            chat.initializingSessionId = sessionId
+            if (switchingSession && chat.commands.size) {
+              chat.commands.clear()
+              for (const listener of chat.commandListeners) listener()
+            }
             try {
               const resumed = await chat.connection.request("session/resume", {
                 sessionId,
@@ -740,14 +773,15 @@ export class AntigravityAgentManager {
               const resumedCwd = text(resumed.cwd) || text(record(resumed._meta).cwd)
               if (resumedCwd) {
                 const resolvedResumedCwd = await realpath(resumedCwd).catch(() => resumedCwd)
-                if (resolvedResumedCwd !== args.cwd) {
+                if (!sameCwd(resolvedResumedCwd, args.cwd)) {
                   const foreignId = text(resumed.sessionId) || sessionId
-                  this.sessionCwds.set(foreignId, resolvedResumedCwd)
+                  this.rememberSessionCwd(foreignId, resolvedResumedCwd)
                   await chat.connection.request("session/close", { sessionId: foreignId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
                   throw new Error("Antigravity session belongs to a different project directory")
                 }
               }
               sessionId = text(resumed.sessionId) || sessionId
+              chat.initializingSessionId = sessionId
             } catch (error) {
               initSignal.throwIfAborted()
               assertCurrent()
@@ -763,10 +797,11 @@ export class AntigravityAgentManager {
         initSignal.throwIfAborted()
         assertCurrent()
         if (!sessionId) throw new Error("Antigravity did not return a session identifier")
-        this.sessionCwds.set(sessionId, args.cwd)
+        this.rememberSessionCwd(sessionId, args.cwd)
         const desiredMode = args.planMode ? "plan" : "default"
-        if (args.model) {
-          await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: args.model }, 10_000, initSignal)
+        const desiredModel = args.model || runtime.model
+        if (desiredModel) {
+          await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: desiredModel }, 10_000, initSignal)
           initSignal.throwIfAborted()
           assertCurrent()
         }
@@ -786,6 +821,7 @@ export class AntigravityAgentManager {
         chat.sessionId = sessionId
         chat.systemPrompt = systemPrompt
       } finally {
+        chat.initializingSessionId = undefined
         if (chat.initializing === initialization) chat.initializing = undefined
         initialized()
       }
@@ -929,13 +965,14 @@ export class AntigravityAgentManager {
         transcript({ kind: "tool_result", toolId: id, content, isError: isFailure })
       }
     }
-    const permissionOutcome = async (id: string | number, request: JsonObject) => {
+    const permissionOutcome = async (id: string | number, request: JsonObject, tracked?: TrackedTool) => {
       const permission = args.executionPolicy?.permission ?? "ask"
       if (permission === "allow") return true
       if (permission === "deny") return false
       const call = record(request.toolCall)
-      const input = toolPayload(call)
-      const name = text(call.name) || text(record(call._meta).toolName) || text(call.title) || "permission"
+      const input = tracked ? { ...tracked.input } : toolPayload(call)
+      const rawName = text(call.name) || text(record(call._meta).toolName)
+      const name = tracked && tracked.name !== "unknown" ? tracked.name : (rawName || text(call.title) || "permission")
       return args.onPermissionRequest ? await args.onPermissionRequest({ ...request, id }, { name, input }) : false
     }
     const respondCancelled = (id: string | number) => {
@@ -945,12 +982,18 @@ export class AntigravityAgentManager {
       const options = array(request.options)
       const call = record(request.toolCall)
       const toolId = text(call.toolCallId)
+      const trackedBefore = toolId ? mergeTrackedTool(toolId, call) : undefined
+      const callName = trackedBefore && trackedBefore.name !== "unknown"
+        ? trackedBefore.name
+        : (text(call.name) || text(record(call._meta).toolName))
       try {
-        if (toolId.startsWith("interaction_")) {
-          const requestKey = `${String(id)}:${toolId}`
+        if (toolId.startsWith("interaction_") || callName === "ask_question") {
+          const effectiveToolId = toolId || `interaction_${String(id)}`
+          const requestKey = `${String(id)}:${effectiveToolId}`
           if (questions.has(requestKey)) return
           questions.add(requestKey)
-          const question = text(call.title) || "Choose an option."
+          const embeddedQuestion = text(array(trackedBefore?.input.questions)[0]?.question)
+          const question = text(call.title) || embeddedQuestion || "Choose an option."
           const selectable = options
             .map(option => {
               const optionId = text(option.optionId)
@@ -960,10 +1003,10 @@ export class AntigravityAgentManager {
             .filter((item): item is { optionId: string; label: string } => item !== null)
           const tool = normalizeToolCall({
             toolName: "AskUserQuestion",
-            toolId,
+            toolId: effectiveToolId,
             input: {
               questions: [{
-                id: toolId,
+                id: effectiveToolId,
                 question,
                 header: "Question",
                 multiSelect: false,
@@ -977,13 +1020,13 @@ export class AntigravityAgentManager {
               return
             }
             if (!selectable.length || !args.onToolRequest) {
-              if (!tools.get(toolId)?.emitted) {
+              if (!tools.get(effectiveToolId)?.emitted) {
                 flushAssistant()
-                tools.set(toolId, { name: "AskUserQuestion", input: tool.input as unknown as JsonObject, acp: {}, emitted: true, result: true })
+                tools.set(effectiveToolId, { name: "AskUserQuestion", input: tool.input as unknown as JsonObject, acp: {}, emitted: true, result: true })
                 transcript({ kind: "tool_call", tool })
                 transcript({
                   kind: "tool_result",
-                  toolId,
+                  toolId: effectiveToolId,
                   isError: true,
                   content: !selectable.length
                     ? "Interactive question dismissed: Antigravity provided no selectable options."
@@ -993,10 +1036,18 @@ export class AntigravityAgentManager {
               try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize("Antigravity permission reply failed", true) }
               return
             }
-            if (!tools.get(toolId)?.emitted) {
+            let trackedQuestion = tools.get(effectiveToolId)
+            if (!trackedQuestion?.emitted) {
               flushAssistant()
-              tools.set(toolId, { name: "AskUserQuestion", input: tool.input as unknown as JsonObject, acp: {}, emitted: true, result: true })
+              trackedQuestion = { name: "AskUserQuestion", input: tool.input as unknown as JsonObject, acp: {}, emitted: true, result: false }
+              tools.set(effectiveToolId, trackedQuestion)
               transcript({ kind: "tool_call", tool })
+            }
+            const emitQuestionError = (message: string) => {
+              if (trackedQuestion && !trackedQuestion.result && !finished) {
+                trackedQuestion.result = true
+                transcript({ kind: "tool_result", toolId: effectiveToolId, isError: true, content: message })
+              }
             }
             try {
               const response = record(await args.onToolRequest({ tool }))
@@ -1004,17 +1055,30 @@ export class AntigravityAgentManager {
                 respondCancelled(id)
                 return
               }
+              if (response.discarded === true) {
+                if (trackedQuestion) trackedQuestion.result = true
+                chat.connection.respond(id, { outcome: { outcome: "cancelled" } })
+                return
+              }
+              if (response.error || response.cancelled) {
+                emitQuestionError(text(response.error) || "Interactive question cancelled")
+                chat.connection.respond(id, { outcome: { outcome: "cancelled" } })
+                return
+              }
+              // Coordinator respondTool already persisted tool_result for answered prompts.
+              if (trackedQuestion) trackedQuestion.result = true
               const raw = record(response.answers ?? response)
               const firstEntry = Object.values(raw)[0]
-              const candidateAnswer = record(raw[toolId]).answers ?? raw[toolId] ?? record(raw[question]).answers ?? raw[question] ?? record(firstEntry).answers ?? firstEntry
+              const candidateAnswer = record(raw[effectiveToolId]).answers ?? raw[effectiveToolId] ?? record(raw[question]).answers ?? raw[question] ?? record(firstEntry).answers ?? firstEntry
               const value = Array.isArray(candidateAnswer) ? text(candidateAnswer[0]) : text(candidateAnswer)
               const chosen = selectable.find(candidate => candidate.optionId === value || candidate.label === value)
-              if (!chosen || response.error || response.cancelled || args.isPolicyCurrent?.() === false) {
+              if (!chosen || args.isPolicyCurrent?.() === false) {
                 chat.connection.respond(id, { outcome: { outcome: "cancelled" } })
                 return
               }
               chat.connection.respond(id, { outcome: { outcome: "selected", optionId: chosen.optionId } })
-            } catch {
+            } catch (error) {
+              emitQuestionError(error instanceof Error ? error.message : "Interactive question failed")
               if (!finished) {
                 try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize("Antigravity permission reply failed", true) }
               } else {
@@ -1025,13 +1089,12 @@ export class AntigravityAgentManager {
           return
         }
         flushAssistant()
-        if (toolId) {
-          const trackedBefore = mergeTrackedTool(toolId, call)
+        if (toolId && trackedBefore) {
           if (trackedBefore.name !== "ask_question" && (Object.keys(trackedBefore.input).length > 0 || trackedBefore.name !== "unknown")) {
             emitTrackedCall(toolId, trackedBefore)
           }
         }
-        const allowed = await permissionOutcome(id, request)
+        const allowed = await permissionOutcome(id, request, trackedBefore)
         if (finished) {
           respondCancelled(id)
           return
@@ -1183,12 +1246,26 @@ export class AntigravityAgentManager {
           if (!cancelled && args.planMode && latestPlanText.trim() && args.onToolRequest) {
             const tool = normalizeToolCall({
               toolName: "ExitPlanMode",
-              toolId: `${sessionId}:exit-plan`,
+              toolId: `${sessionId}:exit-plan:${crypto.randomUUID().slice(0, 8)}`,
               input: { plan: latestPlanText },
             }) as HarnessToolRequest["tool"]
             transcript({ kind: "tool_call", tool })
-            await args.onToolRequest({ tool }).catch(() => ({ cancelled: true }))
+            const response = record(await args.onToolRequest({ tool }).catch(error => ({
+              cancelled: true,
+              error: error instanceof Error ? error.message : String(error),
+            })))
             if (finished) return
+            if (!response.cancelled && !response.error && !response.discarded) {
+              // Handoff to coordinator postToolFollowUp without emitting a premature
+              // terminal result entry (matches codex-app-server.ts ExitPlanMode contract).
+              finished = true
+              args.signal?.removeEventListener("abort", onAbort)
+              if (chat.turn?.sessionId === sessionId) chat.turn = undefined
+              queue.finish()
+              return
+            }
+            finalize(text(response.error), Boolean(response.error), Boolean(response.cancelled || response.discarded))
+            return
           }
           finalize("", false, cancelled)
         })

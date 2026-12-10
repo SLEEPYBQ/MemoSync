@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ModelAccessService, setModelAccessService } from "./model-access/service"
@@ -133,6 +133,28 @@ describe("account model fallback", () => {
       expect(catalog.models.some(model => model.id === "deepseek-v4-flash")).toBe(true)
       expect(normalizeServerModel("claude", "deepseek-v4-flash")).toBe(catalog.defaultModel)
       expect(normalizeServerModel("claude", "opus")).toBe("opus")
+    } finally {
+      setModelAccessService(undefined)
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test("Antigravity falls back to the live account default when a remembered model is no longer listed", async () => {
+    const home = mkdtempSync(join(tmpdir(), "memosync-agy-model-"))
+    const fakeAgy = join(home, "agy.js")
+    writeFileSync(fakeAgy, `console.log("gemini-4-neon-high\\tGemini 4 Neon (High)\\nclaude-sonnet-5-5-medium\\tClaude Sonnet 5.5 (Medium)")\n`)
+    chmodSync(fakeAgy, 0o755)
+    const service = await new ModelAccessService({
+      dataDir: join(home, "data"), env: { HOME: home }, readLegacyPi: async () => null,
+      resolveExecutable: async engine => engine === "antigravity"
+        ? { state: "ready", path: fakeAgy, version: "1.5.28", source: "path" }
+        : { state: "missing" },
+    }).initialize()
+    setModelAccessService(service)
+    try {
+      expect(normalizeServerModel("antigravity", "gemini-3.8-flash-medium")).toBe("gemini-4-neon-high")
+      expect(normalizeServerModel("antigravity", "claude-sonnet-5-5-medium")).toBe("claude-sonnet-5-5-medium")
+      expect(normalizeServerModel("antigravity", "")).toBe("gemini-4-neon-high")
     } finally {
       setModelAccessService(undefined)
       rmSync(home, { recursive: true, force: true })

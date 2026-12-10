@@ -2084,7 +2084,8 @@ export class AgentCoordinator {
           this.branchCleanups.set(args.chatId, chatCleanups)
         }
         chatCleanups.add(cleanup)
-        void cleanup.catch(() => this.reportBackgroundError?.("OpenCode memory branch cleanup failed")).finally(() => {
+        const branchEngineLabel = args.provider === "opencode" ? "OpenCode" : args.provider === "antigravity" ? "Antigravity" : args.provider
+        void cleanup.catch(() => this.reportBackgroundError?.(`${branchEngineLabel} memory branch cleanup failed`)).finally(() => {
           chatCleanups.delete(cleanup)
           if (!chatCleanups.size) this.branchCleanups.delete(args.chatId)
         })
@@ -3715,7 +3716,7 @@ export class AgentCoordinator {
   private async settleCommandPreparation(args: StartTurnArgs) {
     const prepared = this.commandPreparations.get(args.chatId)
     if (!prepared) return
-    if (args.codexPlanThread && prepared.selection.provider === "codex" && prepared.status === "ready") {
+    if (args.codexPlanThread && (prepared.selection.provider === "codex" || prepared.selection.provider === "antigravity") && prepared.status === "ready") {
       // This thread has already run the plan. The composer's prewarm may
       // describe the requested model/plan mode rather than the live launch.
       // Let the manager compare the actual runtime, tools, policy and thread.
@@ -4434,7 +4435,7 @@ export class AgentCoordinator {
       return { connectionId, model: options.model?.trim() || normalizeServerModel(provider), effort: undefined, serviceTier: undefined, planMode: false }
     }
     if (provider === "antigravity") {
-      return { connectionId, model: options.model?.trim() || normalizeServerModel(provider), effort: undefined, serviceTier: undefined, planMode: catalog.supportsPlanMode ? Boolean(options.planMode) : false }
+      return { connectionId, model: normalizeServerModel(provider, options.model), effort: undefined, serviceTier: undefined, planMode: catalog.supportsPlanMode ? Boolean(options.planMode) : false }
     }
     if (provider === "pi") {
       const piModelOptions = normalizePiModelOptions(options.modelOptions, options.effort)
@@ -7201,8 +7202,10 @@ export class AgentCoordinator {
           model: args.engineRuntime?.model ?? args.model, runtime: args.engineRuntime,
           memoryContext: piMemoryBlock || undefined,
           nativeCommand: args.nativeCommand,
-          sessionToken: chat.sessionToken,
-          forkSession: false, planMode: args.planMode,
+          sessionToken: args.codexPlanThread === "clear" ? null : chat.sessionToken,
+          forkSession: false,
+          allowResumeFallback: args.codexPlanThread === "continue" ? false : undefined,
+          planMode: args.planMode,
           executionPolicy: !legacyExecution && executionPolicy.engine === "antigravity" ? executionPolicy : undefined,
           isPolicyCurrent, onExecutionPolicyApplied, onToolRequest,
           onPermissionRequest: (request, tool) => requestNativeApproval(tool?.name ?? "permission", tool?.input ?? request, typeof request === "object" && request && "id" in request ? String(request.id) : undefined),

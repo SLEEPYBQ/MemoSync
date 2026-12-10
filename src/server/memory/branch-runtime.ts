@@ -210,6 +210,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     codex.stopSession(id)
     codexConnected = false
     pi.closeChat(id)
+    if (input.provider === "antigravity") void antigravity.closeChat(id).catch(() => {})
   }
 
   const dispose = () => {
@@ -567,8 +568,11 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
       executionPolicy: { engine: "antigravity", permission: "ask" },
       onPermissionRequest: async (request, tool) => {
         if (!tool || !isAntigravityBranchRead(tool.name, tool.input, input.localPath)) return false
-        const callId = typeof request.toolCall === "object" && request.toolCall && "toolCallId" in request.toolCall
-          ? String((request.toolCall as Record<string, unknown>).toolCallId)
+        const rawCallId = typeof request.toolCall === "object" && request.toolCall
+          ? (request.toolCall as Record<string, unknown>).toolCallId
+          : undefined
+        const callId = typeof rawCallId === "string" && rawCallId.trim().length > 0
+          ? rawCallId
           : String(request.id ?? randomUUID())
         if (admitted.has(callId)) return true
         if (admitted.size >= budget.maxToolCalls) return false
@@ -688,7 +692,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
         closeTransport()
       } else if (controller.signal.aborted) dispose()
       else if (input.provider === "codex" && !codexConnected) closeTransport()
-      else if (input.provider === "pi" && !sessionToken) closeTransport()
+      else if ((input.provider === "pi" || input.provider === "antigravity") && !sessionToken) closeTransport()
       throw error
     } finally {
       clearTimeout(timer)
