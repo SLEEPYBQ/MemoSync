@@ -28,6 +28,7 @@ import {
   clearDequeueActive,
   clearInFlightSendActive,
   getCachedDraftState,
+  hasActiveDequeueRestore,
   isDequeueActive,
   isInFlightSendActive,
   markDequeueActive,
@@ -362,17 +363,21 @@ export async function performQueuedMessageDequeueAction(args: PerformDequeueArgs
   } = args
   if (!socket || isDequeueActive(chatId, message.id)) return
   const shouldRestore = mode === "replace" || (mode === "restore_empty" && isStaleNativeCommandRestore(message))
+  if (shouldRestore && hasActiveDequeueRestore(chatId)) return
   markDequeueActive(chatId, message.id)
-  onDequeueStart?.(message.id)
   try {
-    if (shouldRestore) {
-      const { persisted } = await updatePersistedDraftStateDurable(chatId, (live) =>
-        applyStartPendingDequeueRestore(live, {
-          queuedMessageId: message.id,
-          content: message.content,
-          mode: mode === "replace" ? "replace" : "restore_empty",
-        })
-      )
+    const recoveryWrite = shouldRestore
+      ? updatePersistedDraftStateDurable(chatId, (live) =>
+          applyStartPendingDequeueRestore(live, {
+            queuedMessageId: message.id,
+            content: message.content,
+            mode: mode === "replace" ? "replace" : "restore_empty",
+          })
+        )
+      : null
+    onDequeueStart?.(message.id)
+    if (recoveryWrite) {
+      const { persisted } = await recoveryWrite
       if (getCachedDraftState(chatId)?.pendingDequeueRestore?.queuedMessageId !== message.id) return
       if (!persisted) {
         updatePersistedDraftState(chatId, (live) => clearPendingDequeueRestore(live, message.id))

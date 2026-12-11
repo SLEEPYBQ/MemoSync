@@ -128,7 +128,7 @@ export function normalizeHostInput(hostInput: string, portInput: string): Pairin
     if (host.endsWith("/")) host = host.slice(0, -1)
   }
   if (/[^\x21-\x7e]/.test(host)) return null
-  let port = schemeMatch ? defaultSchemePort : parsePortString(portInput)
+  let port = portInput.trim() ? parsePortString(portInput) : (schemeMatch ? defaultSchemePort : NaN)
   if (host.startsWith("[")) {
     const close = host.indexOf("]")
     if (close < 0) return null

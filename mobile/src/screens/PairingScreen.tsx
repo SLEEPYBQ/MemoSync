@@ -22,8 +22,8 @@ import { Button } from "../components/ui/Button"
 import {
   createPairingRequest,
   fetchPairingStatus,
+  formatHostForUrl,
   formatPairingCode,
-  hostBaseUrl,
   normalizeHostInput,
   PairingStatusRequestError,
   parsePairingUri,
@@ -112,7 +112,7 @@ export function PairingScreen() {
   const showTarget = useCallback(({ host, port, secure }: Pick<PendingPairingAttempt, "host" | "port" | "secure">) => {
     // Keep the scheme visible so retrying a pasted or scanned HTTPS target
     // cannot silently fall back to HTTP.
-    setHostInput(secure ? hostBaseUrl(host, port, true) : host)
+    setHostInput(secure ? `https://${formatHostForUrl(host)}` : host)
     setPortInput(String(port))
   }, [])
 
@@ -122,8 +122,15 @@ export function PairingScreen() {
       showTarget(parsedUri)
       return
     }
+    if (value.length > hostInput.length + 1 && /^https?:\/\//i.test(value.trim())) {
+      const parsedUrl = normalizeHostInput(value, "")
+      if (parsedUrl) {
+        showTarget(parsedUrl)
+        return
+      }
+    }
     setHostInput(value)
-  }, [showTarget])
+  }, [hostInput, showTarget])
 
   // -- QR scanning ------------------------------------------------------------
 

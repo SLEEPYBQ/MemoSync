@@ -930,6 +930,11 @@ function formatQueuedMessageSummary(message: QueuedChatMessage): string {
   return attachmentLabel || "Queued message"
 }
 
+function hasActiveQueuedRestore(chatId: string, draftState: PersistedDraftState): boolean {
+  const pending = draftState.pendingDequeueRestore
+  return Boolean(pending && isDequeueActive(chatId, pending.queuedMessageId))
+}
+
 export function ChatScreen({ route, navigation }: Props) {
   const { chatId, title } = route.params
   const { colors, dark } = useTheme()
@@ -964,14 +969,14 @@ export function ChatScreen({ route, navigation }: Props) {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [atEnd, setAtEnd] = useState(true)
   const [inlineInputFocused, setInlineInputFocused] = useState(false)
+  const mountedRef = useRef(true)
   const [planModeOverride, setPlanModeOverrideState] = useState<boolean | null>(() => (planModeOverridesByChat.has(chatId) ? false : null))
   const setPlanModeOverride = useCallback((value: boolean | null, approval?: { toolUseId: string; respondedAt: number; queuedIds: string[] }) => {
     if (value == null) planModeOverridesByChat.delete(chatId)
     else if (value === false && approval) planModeOverridesByChat.set(chatId, approval)
-    setPlanModeOverrideState(value)
+    if (mountedRef.current) setPlanModeOverrideState(value)
   }, [chatId])
   const snapshotRef = useRef<ChatSnapshot | null>(null)
-  const mountedRef = useRef(true)
   const draftStateRef = useRef<PersistedDraftState>(draftState)
   const knownEntriesRef = useRef<TranscriptEntry[]>([])
   const windowUpdatesRef = useRef<Promise<void>>(Promise.resolve())
@@ -1375,6 +1380,7 @@ export function ChatScreen({ route, navigation }: Props) {
 
   const performDequeue = useCallback(
     (message: QueuedChatMessage, mode: "remove" | "restore_empty" | "replace") => {
+      if (mode !== "remove" && hasActiveQueuedRestore(chatId, draftStateRef.current)) return
       void performQueuedMessageDequeueAction({
         chatId,
         message,
@@ -1406,6 +1412,8 @@ export function ChatScreen({ route, navigation }: Props) {
   const dequeue = useCallback(
     (message: QueuedChatMessage) => {
       if (isDequeueActive(chatId, message.id)) return
+      const shouldRestore = isStaleNativeCommandRestore(message)
+      if (shouldRestore && hasActiveQueuedRestore(chatId, draftStateRef.current)) return
       if (shouldConfirmStaleCommandRestore(message, draftStateRef.current.draft)) {
         Alert.alert(
           "Replace current draft?",
@@ -1425,7 +1433,7 @@ export function ChatScreen({ route, navigation }: Props) {
         )
         return
       }
-      performDequeue(message, isStaleNativeCommandRestore(message) ? "restore_empty" : "remove")
+      performDequeue(message, shouldRestore ? "restore_empty" : "remove")
     },
     [chatId, performDequeue],
   )
@@ -1438,7 +1446,6 @@ export function ChatScreen({ route, navigation }: Props) {
       setSendError(null)
       try {
         await socket.command({ type: "chat.respondTool", chatId, toolUseId, result: option.result })
-        if (!mountedRef.current) return
         const toolEntry = transcriptEntries.find((entry): entry is ToolCallEntry => {
           if (entry.kind !== "tool_call") return false
           const candidate = entry as ToolCallEntry
@@ -1557,6 +1564,7 @@ export function ChatScreen({ route, navigation }: Props) {
   }, [])
 
   const queuedMessages = snapshot?.queuedMessages ?? []
+  const restoreInFlight = hasActiveQueuedRestore(chatId, draftState)
   const composerIcon: ButtonIconName =
     sendPresentation.icon === "arrow.up"
       ? "arrow-up"
@@ -1713,6 +1721,7 @@ export function ChatScreen({ route, navigation }: Props) {
                     socketStatus !== "connected" ||
                     dequeuingIds.has(message.id) ||
                     isDequeueActive(chatId, message.id)
+                  const primaryActionDisabled = rowActionDisabled || (rejected && restoreInFlight)
                   return (
                     <View
                       key={message.id}
@@ -1739,11 +1748,11 @@ export function ChatScreen({ route, navigation }: Props) {
                         <Pressable
                           accessibilityRole="button"
                           accessibilityLabel={rejected ? "Restore to draft" : "Remove queued message"}
-                          disabled={rowActionDisabled}
+                          disabled={primaryActionDisabled}
                           onPress={() => dequeue(message)}
                           hitSlop={10}
                         >
-                          <Text style={[styles.queueRemove, { color: colors.focus, opacity: rowActionDisabled ? 0.45 : 1 }]}>
+                          <Text style={[styles.queueRemove, { color: colors.focus, opacity: primaryActionDisabled ? 0.45 : 1 }]}>
                             {rejected ? "Restore" : "Remove"}
                           </Text>
                         </Pressable>

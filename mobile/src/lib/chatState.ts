@@ -1390,8 +1390,7 @@ function buildSerializedDraftV2(
   if (
     state.pendingDequeueRestore &&
     state.pendingDequeueRestore.queuedMessageId.trim() &&
-    state.pendingDequeueRestore.content.trim() &&
-    (!omitLarge || utf8ByteLength(state.pendingDequeueRestore.content) <= 400)
+    state.pendingDequeueRestore.content.trim()
   ) {
     payload.dr = {
       id: state.pendingDequeueRestore.queuedMessageId.trim(),
@@ -1435,12 +1434,16 @@ export function serializePersistedDraftStateForStorage(
   delete compact.p
   delete compact.pr
   delete compact.pa
-  delete compact.dr
   delete compact.e
   if (compact.f) {
     delete compact.f.e
     compact.f.q = compact.f.q.slice(-6)
   }
+  if (!compact.dr && !compact.f && !compact.r) return null
+  encoded = JSON.stringify(compact)
+  if (utf8ByteLength(encoded) <= maxBytes) return encoded
+  if (!compact.dr || (!compact.f && !compact.r)) return null
+  delete compact.dr
   encoded = JSON.stringify(compact)
   return utf8ByteLength(encoded) <= maxBytes ? encoded : null
 }

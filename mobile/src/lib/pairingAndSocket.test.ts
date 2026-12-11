@@ -75,9 +75,13 @@ const browserWebSocket = globalThis.WebSocket
 const token = "fixture-token"
 
 describe("pairing targets", () => {
-  test("pasted HTTP and HTTPS origins take priority over a stale port field", () => {
-    expect(normalizeHostInput("http://host.test/", "4040")).toEqual({ host: "host.test", port: 80, secure: false })
-    expect(normalizeHostInput("https://host.test", "4040")).toEqual({ host: "host.test", port: 443, secure: true })
+  test("embedded ports win, otherwise schemed hosts honor the Port field before using the default", () => {
+    expect(normalizeHostInput("http://host.test", "4040")).toEqual({ host: "host.test", port: 4040, secure: false })
+    expect(normalizeHostInput("https://host.test", "9443")).toEqual({ host: "host.test", port: 9443, secure: true })
+    expect(normalizeHostInput("http://host.test/", "")).toEqual({ host: "host.test", port: 80, secure: false })
+    expect(normalizeHostInput("https://host.test", "")).toEqual({ host: "host.test", port: 443, secure: true })
+    expect(normalizeHostInput("https://host.test", "65536")).toBeNull()
+    expect(normalizeHostInput("https://host.test:8443/", "65536")).toEqual({ host: "host.test", port: 8443, secure: true })
     expect(normalizeHostInput("https://host.test:8443/", "4040")).toEqual({ host: "host.test", port: 8443, secure: true })
     expect(normalizeHostInput("host.test", "4040")).toEqual({ host: "host.test", port: 4040, secure: false })
   })

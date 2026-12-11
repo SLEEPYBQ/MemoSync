@@ -48,10 +48,13 @@ const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
 const KEYSTROKE_DEBOUNCE_MS = 250
 const MAX_INDEXED_CHATS = 40
 
-type StoragePlan =
-  | { kind: "delete" }
+type DraftWritePlan =
   | { kind: "single"; payload: string }
   | { kind: "chunked"; chunks: string[]; length: number; checksum: string }
+
+type StoragePlan = DraftWritePlan
+  | { kind: "delete" }
+  | { kind: "preserve_draft_clear_recovery" }
 
 type ChunkMetadata = { gen: string | null; count: number }
 type ChunkManifest = ChunkMetadata & { length: number; checksum?: string }
@@ -136,15 +139,15 @@ function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false)
     return { kind: "chunked", chunks, length: full.length, checksum: hashExactString(full) }
   }
   const compact = serializePersistedDraftStateForStorage(state, MAX_SECURE_STORE_DRAFT_BYTES)
-  // Keep the last persisted draft when this edit has no representable fallback.
-  if (!compact) return null
-  if (requireRecovery) {
-    // A compact fallback can omit a large dequeue or even the whole record.
-    // Do not dispatch a command unless its recovery marker actually fits.
+  const hasActiveRecovery = state.inFlightSend || state.pendingDequeueRestore
+  if (!compact) {
+    return requireRecovery || hasActiveRecovery ? null : { kind: "preserve_draft_clear_recovery" }
+  }
+  if (hasActiveRecovery) {
+    // Keep the last durable recovery record if this compact write cannot represent it.
     const recoverable = parsePersistedDraftState(compact)
-    if (!recoverable ||
-        (state.inFlightSend && !recoverable.inFlightSend) ||
-        (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore)) return null
+    if ((state.inFlightSend && !recoverable?.inFlightSend) ||
+        (state.pendingDequeueRestore && !recoverable?.pendingDequeueRestore)) return null
   }
   return { kind: "single", payload: compact }
 }
@@ -204,6 +207,24 @@ async function detectExistingChunksUnlocked(key: string): Promise<ChunkMetadata 
   return manifest
 }
 
+async function readDraftPayloadUnlocked(key: string, invalidated: () => boolean): Promise<string | null> {
+  if (invalidated()) return null
+  const base = await storageBackend.getItemAsync(key)
+  if (invalidated()) return null
+  const manifest = parseChunkManifest(base)
+  persistedChunks.set(key, manifest)
+  if (!manifest) return base
+  const parts: string[] = []
+  for (let i = 0; i < manifest.count; i += 1) {
+    const part = await storageBackend.getItemAsync(chunkKeyForBaseKey(key, i, manifest.gen))
+    if (part === null || invalidated()) return null
+    parts.push(part)
+  }
+  const joined = parts.join("")
+  return joined.length === manifest.length &&
+    (manifest.checksum === undefined || manifest.checksum === hashExactString(joined)) ? joined : null
+}
+
 async function deleteChunkKeysUnlocked(key: string, chunks: ChunkMetadata): Promise<boolean> {
   let deleted = true
   for (let i = 0; i < chunks.count; i += 1) {
@@ -222,13 +243,49 @@ async function deleteDraftUnlocked(key: string, epoch?: number): Promise<boolean
     const chunks = await detectExistingChunksUnlocked(key)
     if (epoch !== undefined && epoch !== wipeEpoch) return false
     await storageBackend.deleteItemAsync(key)
-    const activeDeleted = !chunks?.gen || await deleteChunkKeysUnlocked(key, chunks)
-    if (activeDeleted) persistedChunks.delete(key)
-    const legacyDeleted = await deleteChunkKeysUnlocked(key, { gen: null, count: MAX_DRAFT_STORAGE_CHUNKS })
-    return activeDeleted && legacyDeleted
+    const custom = chunks?.gen && chunks.gen !== "0" && chunks.gen !== "1" ? chunks : null
+    let deleted = !custom || await deleteChunkKeysUnlocked(key, custom)
+    if (deleted) persistedChunks.delete(key)
+    // A crash can leave chunks in either slot that are not referenced by the manifest.
+    for (const gen of ["0", "1", null]) {
+      if (!await deleteChunkKeysUnlocked(key, { gen, count: MAX_DRAFT_STORAGE_CHUNKS })) deleted = false
+    }
+    return deleted
   } catch {
     // Leave the committed chunks intact if removing the base key failed.
     return false
+  }
+}
+
+async function writeDraftUnlocked(key: string, plan: DraftWritePlan, epoch: number): Promise<boolean> {
+  let pending: ChunkMetadata | null = null
+  try {
+    const previous = await detectExistingChunksUnlocked(key)
+    if (epoch !== wipeEpoch) return false
+    if (plan.kind === "single") {
+      await storageBackend.setItemAsync(key, plan.payload)
+      persistedChunks.set(key, null)
+    } else {
+      // Write to the inactive slot so the previous manifest remains readable until commit.
+      const gen = previous?.gen === "0" ? "1" : "0"
+      pending = { gen, count: 0 }
+      for (const chunk of plan.chunks) {
+        if (epoch !== wipeEpoch) return false
+        await storageBackend.setItemAsync(chunkKeyForBaseKey(key, pending.count++, gen), chunk)
+      }
+      if (epoch !== wipeEpoch) return false
+      await storageBackend.setItemAsync(key, JSON.stringify({
+        v: "chunks", g: gen, n: pending.count, l: plan.length, h: plan.checksum,
+      }))
+      persistedChunks.set(key, pending)
+      pending = null
+    }
+    if (previous) await deleteChunkKeysUnlocked(key, previous)
+    return epoch === wipeEpoch
+  } catch {
+    return false
+  } finally {
+    if (pending) await deleteChunkKeysUnlocked(key, pending)
   }
 }
 
@@ -262,10 +319,31 @@ async function enqueueDiskWrite(chatId: string, plan: StoragePlan, epoch = wipeE
   if (wipePromise) await wipePromise
   if (epoch !== wipeEpoch) return false
   const key = secureStoreKeyForDraft(chatId)
-  if (plan.kind === "delete") {
-    const deleted = enqueueKeyOp(key, () => deleteDraftUnlocked(key, epoch))
+  if (plan.kind === "delete" || plan.kind === "preserve_draft_clear_recovery") {
+    const result = enqueueKeyOp(key, async () => {
+      if (epoch !== wipeEpoch) return "failed"
+      if (plan.kind === "preserve_draft_clear_recovery") {
+        try {
+          const disk = parsePersistedDraftState(await readDraftPayloadUnlocked(key, () => epoch !== wipeEpoch))
+          if (epoch !== wipeEpoch) return "failed"
+          if (!disk || (!disk.inFlightSend && !disk.pendingRetry && !disk.pendingRestoredCommand &&
+              !disk.pendingRestoredCommandRetry && !disk.pendingDequeueRestore && !disk.sendError)) return "retained"
+          if (disk.draft) {
+            const cleaned = prepareStoragePlan({ ...EMPTY_DRAFT_STATE, draft: disk.draft })
+            if (cleaned?.kind !== "single" && cleaned?.kind !== "chunked") return "failed"
+            return await writeDraftUnlocked(key, cleaned, epoch) ? "retained" : "failed"
+          }
+        } catch {
+          return "failed"
+        }
+      }
+      return await deleteDraftUnlocked(key, epoch) ? "deleted" : "failed"
+    })
     return enqueueKeyOp(INDEX_KEY, async () => {
-      if (!(await deleted) || epoch !== wipeEpoch) return false
+      const outcome = await result
+      if (outcome === "failed" || epoch !== wipeEpoch) return false
+      if (outcome === "retained") return true
+      // Only remove the index entry when the saved draft was actually deleted.
       try {
         const list = await readIndexUnlocked()
         if (epoch !== wipeEpoch) return false
@@ -285,39 +363,7 @@ async function enqueueDiskWrite(chatId: string, plan: StoragePlan, epoch = wipeE
   const indexed = recordIndexedChat(chatId, epoch)
   return enqueueKeyOp(key, async () => {
     if (!(await indexed) || epoch !== wipeEpoch) return false
-    let pending: ChunkMetadata | null = null
-    try {
-      const previous = await detectExistingChunksUnlocked(key)
-      if (epoch !== wipeEpoch) return false
-      if (plan.kind === "single") {
-        await storageBackend.setItemAsync(key, plan.payload)
-        persistedChunks.set(key, null)
-      } else {
-        const gen = Crypto.randomUUID()
-        pending = { gen, count: 0 }
-        for (const chunk of plan.chunks) {
-          if (epoch !== wipeEpoch) {
-            await deleteChunkKeysUnlocked(key, pending)
-            return false
-          }
-          await storageBackend.setItemAsync(chunkKeyForBaseKey(key, pending.count++, gen), chunk)
-        }
-        if (epoch !== wipeEpoch) {
-          await deleteChunkKeysUnlocked(key, pending)
-          return false
-        }
-        await storageBackend.setItemAsync(key, JSON.stringify({
-          v: "chunks", g: gen, n: pending.count, l: plan.length, h: plan.checksum,
-        }))
-        persistedChunks.set(key, pending)
-        pending = null
-      }
-      if (previous) await deleteChunkKeysUnlocked(key, previous)
-      return epoch === wipeEpoch
-    } catch {
-      if (pending) await deleteChunkKeysUnlocked(key, pending)
-      return false
-    }
+    return writeDraftUnlocked(key, plan, epoch)
   })
 }
 
@@ -387,6 +433,12 @@ export function isDequeueActive(chatId: string, queuedMessageId: string): boolea
   return Boolean(activeDequeues.get(chatId)?.has(queuedMessageId))
 }
 
+/** Only one restorative dequeue can own the chat's recovery record at a time. */
+export function hasActiveDequeueRestore(chatId: string): boolean {
+  const pending = memoryDrafts.get(chatId)?.pendingDequeueRestore
+  return Boolean(pending && isDequeueActive(chatId, pending.queuedMessageId))
+}
+
 export function getCachedDraftState(chatId: string): PersistedDraftState | null {
   return memoryDrafts.get(chatId) ?? null
 }
@@ -406,23 +458,7 @@ export async function loadPersistedDraftState(chatId: string): Promise<Persisted
     if (invalidated()) return memoryDrafts.get(chatId) ?? null
     let raw: string | null = null
     try {
-      raw = await enqueueKeyOp(key, async () => {
-        if (invalidated()) return null
-        const base = await storageBackend.getItemAsync(key)
-        if (invalidated()) return null
-        const manifest = parseChunkManifest(base)
-        persistedChunks.set(key, manifest)
-        if (!manifest) return base
-        const parts: string[] = []
-        for (let i = 0; i < manifest.count; i += 1) {
-          const part = await storageBackend.getItemAsync(chunkKeyForBaseKey(key, i, manifest.gen))
-          if (part === null || invalidated()) return null
-          parts.push(part)
-        }
-        const joined = parts.join("")
-        return joined.length === manifest.length &&
-          (manifest.checksum === undefined || manifest.checksum === hashExactString(joined)) ? joined : null
-      })
+      raw = await enqueueKeyOp(key, () => readDraftPayloadUnlocked(key, invalidated))
     } catch {
       // Unavailable or corrupt Keychain entry — leave the live draft alone.
     }
