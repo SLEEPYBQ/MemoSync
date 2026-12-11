@@ -124,12 +124,10 @@ function parseChunkManifest(raw: string | null): ChunkManifest | null {
   return null
 }
 
-function prepareStoragePlan(state: PersistedDraftState): StoragePlan
-function prepareStoragePlan(state: PersistedDraftState, requireRecovery: boolean): StoragePlan | null
 function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false): StoragePlan | null {
   if (isDraftStateEmpty(state)) return { kind: "delete" }
   const full = serializePersistedDraftState(state)
-  if (!full) return { kind: "delete" }
+  if (!full) return null
   if (utf8ByteLength(full) <= MAX_SECURE_STORE_DRAFT_BYTES) {
     return { kind: "single", payload: full }
   }
@@ -138,6 +136,8 @@ function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false)
     return { kind: "chunked", chunks, length: full.length, checksum: hashExactString(full) }
   }
   const compact = serializePersistedDraftStateForStorage(state, MAX_SECURE_STORE_DRAFT_BYTES)
+  // Keep the last persisted draft when this edit has no representable fallback.
+  if (!compact) return null
   if (requireRecovery) {
     // A compact fallback can omit a large dequeue or even the whole record.
     // Do not dispatch a command unless its recovery marker actually fits.
@@ -146,7 +146,7 @@ function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false)
         (state.inFlightSend && !recoverable.inFlightSend) ||
         (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore)) return null
   }
-  return compact ? { kind: "single", payload: compact } : { kind: "delete" }
+  return { kind: "single", payload: compact }
 }
 
 function bumpMutationVersion(chatId: string): void {
@@ -476,7 +476,8 @@ export function savePersistedDraftState(
   const timer = setTimeout(() => {
     if (debounceTimers.get(chatId) !== timer || epoch !== wipeEpoch) return
     debounceTimers.delete(chatId)
-    void enqueueDiskWrite(chatId, prepareStoragePlan(state), epoch)
+    const plan = prepareStoragePlan(state)
+    if (plan !== null) void enqueueDiskWrite(chatId, plan, epoch)
   }, KEYSTROKE_DEBOUNCE_MS)
   debounceTimers.set(chatId, timer)
   notifyListeners(chatId, state)
@@ -510,7 +511,8 @@ export async function updatePersistedDraftStateDurable(
 export function flushPersistedDraftState(chatId: string): void {
   if (!debounceTimers.has(chatId)) return
   cancelDebounce(chatId)
-  void enqueueDiskWrite(chatId, prepareStoragePlan(memoryDrafts.get(chatId) ?? EMPTY_DRAFT_STATE))
+  const plan = prepareStoragePlan(memoryDrafts.get(chatId) ?? EMPTY_DRAFT_STATE)
+  if (plan !== null) void enqueueDiskWrite(chatId, plan)
 }
 
 export function clearPersistedDraftState(chatId: string): void {

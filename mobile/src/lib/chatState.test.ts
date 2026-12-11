@@ -1129,6 +1129,35 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("flushing an oversized unsent edit preserves the last saved multi-chunk draft", async () => {
+    const chatId = "chat-oversized-edit"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const original = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(MAX_SECURE_STORE_DRAFT_BYTES * 2))
+    const oversized = applyDraftEdit(original, original.draft + "b".repeat(
+      MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS,
+    ))
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, original)
+      await store.flushAllDraftWrites()
+      store.savePersistedDraftState(chatId, oversized, { immediate: false })
+      await store.flushAllDraftWrites()
+      expect(store.getCachedDraftState(chatId)).toEqual(oversized)
+
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(original)
+
+      store.savePersistedDraftState(chatId, EMPTY_DRAFT_STATE, { immediate: false })
+      await store.flushAllDraftWrites()
+      expect(disk.size).toBe(0)
+      expect(await store.loadPersistedDraftState(chatId)).toBeNull()
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
   test("an interrupted same-length three-chunk replacement leaves the previous draft readable", async () => {
     const chatId = "chat-chunks"
     const key = store.secureStoreKeyForDraft(chatId)
