@@ -501,6 +501,7 @@ export interface PairingStatusResponse {
 export interface PairingCredentials {
   host: string
   port: number
+  secure?: boolean
   token: string
   deviceName: string
 }

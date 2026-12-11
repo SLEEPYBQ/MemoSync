@@ -2116,6 +2116,65 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
     }
   })
 
+  test.each([["chat.send"], ["message.enqueue"]] as const)(
+    "concurrent steer retries upgrade the same in-flight %s only once",
+    async (originalType) => {
+      const h = await createDedupHarness()
+      let beginEnqueue!: () => void
+      const enqueueStarted = new Promise<void>((resolve) => { beginEnqueue = resolve })
+      let releaseEnqueue!: () => void
+      const enqueueGate = new Promise<void>((resolve) => { releaseEnqueue = resolve })
+      let releaseSteer!: () => void
+      const steerGate = new Promise<void>((resolve) => { releaseSteer = resolve })
+      const enqueueMessage = h.store.enqueueMessage.bind(h.store)
+      const steer = h.coordinator.steer.bind(h.coordinator)
+      const steeredIds: string[] = []
+      try {
+        await h.coordinator.send({
+          type: "chat.send",
+          chatId: h.chat.id,
+          provider: "pi",
+          content: "Running desktop turn",
+        })
+        h.store.enqueueMessage = async (...args) => {
+          beginEnqueue()
+          await enqueueGate
+          return enqueueMessage(...args)
+        }
+        h.coordinator.steer = async (command) => {
+          steeredIds.push(command.queuedMessageId)
+          await steerGate
+          if (steeredIds.length === 1) await steer(command)
+        }
+        const payload = {
+          chatId: h.chat.id,
+          provider: "pi" as const,
+          content: "Correction to steer",
+          clientRequestId: "concurrent-steer-retries",
+        }
+        const original: Promise<{ queuedMessageId?: string }> = originalType === "chat.send"
+          ? h.coordinator.send({ type: "chat.send", ...payload }) as Promise<{ queuedMessageId?: string }>
+          : h.coordinator.enqueue({ type: "message.enqueue", ...payload })
+        await enqueueStarted
+        const retry = { type: "message.enqueue" as const, ...payload, steer: true }
+        const first = h.coordinator.enqueueWithSteer(retry)
+        const second = h.coordinator.enqueueWithSteer(retry)
+        releaseEnqueue()
+        const { queuedMessageId } = await original
+        expect(queuedMessageId).toBeTruthy()
+        releaseSteer()
+        await expect(Promise.all([first, second])).resolves.toEqual([{ queuedMessageId: queuedMessageId! }, { queuedMessageId: queuedMessageId! }])
+        expect(steeredIds).toEqual([queuedMessageId!])
+        expect(h.store.getQueuedMessages(h.chat.id)).toHaveLength(0)
+        expect(h.startedPrompts[1]).toContain("Correction to steer")
+      } finally {
+        releaseEnqueue()
+        releaseSteer()
+        await h.cleanup()
+      }
+    },
+  )
+
   test("F-9: invalidateMemoryGate on a parked memory_transfer emits memory_transfer_result(done: false) before recomputation finishes", async () => {
     const memDir = mkdtempSync(join(tmpdir(), "memosync-f9-transfer-"))
     const memory = new MemoryService({ dbPath: ":memory:", dataDir: memDir })

@@ -8809,6 +8809,10 @@ export class AgentCoordinator {
       targetEntry: RecentClientRequestEntry,
       outcome: RecentClientRequestOutcome,
     ) => {
+      if (targetEntry.inFlight) {
+        await targetEntry.inFlight
+        return
+      }
       const queuedId = outcome.queuedMessageId
       if (!queuedId) return
       if (!this.store.getQueuedMessage(command.chatId, queuedId)) return

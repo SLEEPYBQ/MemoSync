@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
 import {
   ActivityIndicator,
+  Alert,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -21,17 +23,20 @@ import {
   createPairingRequest,
   fetchPairingStatus,
   formatPairingCode,
+  hostBaseUrl,
   normalizeHostInput,
   PairingStatusRequestError,
   parsePairingUri,
 } from "../lib/pairing"
 import { useHostStore } from "../lib/hostStore"
+import type { PairingStatusResponse } from "../types"
 
 interface PendingPairingAttempt {
   requestId: string
   code: string
   host: string
   port: number
+  secure: boolean
   deviceName: string
 }
 
@@ -42,6 +47,16 @@ type Phase =
   | { kind: "failed"; message: string }
 
 const POLL_INTERVAL_MS = 2_000
+const SCAN_HINT_MS = 2_000
+const SCAN_HINT_COOLDOWN_MS = 4_000
+
+function credentialSaveFailure(error: unknown): Phase {
+  const detail = error instanceof Error && error.message ? ` ${error.message}` : ""
+  return {
+    kind: "failed",
+    message: `The host approved pairing, but this device could not save the credential.${detail} Start pairing again.`,
+  }
+}
 
 function defaultDeviceName(): string {
   const os = Platform.OS === "ios" ? "iPhone" : Platform.OS === "android" ? "Android" : "Mobile"
@@ -65,115 +80,192 @@ export function PairingScreen() {
   const [phase, setPhase] = useState<Phase>({ kind: "entry" })
   const [resumableAttempt, setResumableAttempt] = useState<PendingPairingAttempt | null>(null)
   const [scanning, setScanning] = useState(false)
+  const [invalidQr, setInvalidQr] = useState(false)
   const [cameraPermission, requestCameraPermission] = useCameraPermissions()
-  const scanLock = useRef(false)
+  const scanLock = useRef(true)
+  const scanHintTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const nextScanHintAt = useRef(0)
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const connectAbortRef = useRef<AbortController | null>(null)
+  const pollAbortRef = useRef<AbortController | null>(null)
   const lastPendingAttemptRef = useRef<PendingPairingAttempt | null>(null)
+
+  const cancelRequests = useCallback(() => {
+    const seq = ++requestSeqRef.current
+    connectAbortRef.current?.abort()
+    connectAbortRef.current = null
+    pollAbortRef.current?.abort()
+    pollAbortRef.current = null
+    return seq
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      cancelRequests()
+      if (scanHintTimer.current !== null) clearTimeout(scanHintTimer.current)
+    }
+  }, [cancelRequests])
+
+  const showTarget = useCallback(({ host, port, secure }: Pick<PendingPairingAttempt, "host" | "port" | "secure">) => {
+    // Keep the scheme visible so retrying a pasted or scanned HTTPS target
+    // cannot silently fall back to HTTP.
+    setHostInput(secure ? hostBaseUrl(host, port, true) : host)
+    setPortInput(String(port))
+  }, [])
 
   const handleHostChange = useCallback((value: string) => {
     const parsedUri = parsePairingUri(value)
     if (parsedUri) {
-      setHostInput(parsedUri.host)
-      setPortInput(String(parsedUri.port))
+      showTarget(parsedUri)
       return
     }
     setHostInput(value)
-  }, [])
+  }, [showTarget])
 
   // -- QR scanning ------------------------------------------------------------
 
-  const handleScanned = useCallback(({ data }: { data: string }) => {
-    if (scanLock.current) return
-    const parsed = parsePairingUri(data)
-    if (!parsed) return
+  const closeScanner = useCallback(() => {
     scanLock.current = true
-    setHostInput(String(parsed.host))
-    setPortInput(String(parsed.port))
+    if (scanHintTimer.current !== null) {
+      clearTimeout(scanHintTimer.current)
+      scanHintTimer.current = null
+    }
+    setInvalidQr(false)
     setScanning(false)
-    // Let the user confirm and tap Connect — pairing involves comparing the
-    // code on both screens, so fully automatic submission is not desirable.
-    setTimeout(() => {
-      scanLock.current = false
-    }, 1_000)
   }, [])
 
+  const handleScanned = useCallback(({ data }: { data: string }) => {
+    if (!mountedRef.current || scanLock.current) return
+    const parsed = parsePairingUri(data)
+    if (!parsed) {
+      const now = Date.now()
+      if (now >= nextScanHintAt.current) {
+        nextScanHintAt.current = now + SCAN_HINT_COOLDOWN_MS
+        setInvalidQr(true)
+        scanHintTimer.current = setTimeout(() => {
+          scanHintTimer.current = null
+          setInvalidQr(false)
+        }, SCAN_HINT_MS)
+      }
+      return
+    }
+    showTarget(parsed)
+    closeScanner()
+    // Let the user confirm and tap Connect — pairing involves comparing the
+    // code on both screens, so fully automatic submission is not desirable.
+  }, [showTarget, closeScanner])
+
   const startScanning = useCallback(async () => {
+    const seq = cancelRequests()
+    setPhase((current) => current.kind === "connecting" || current.kind === "awaiting" ? { kind: "entry" } : current)
     if (!cameraPermission?.granted) {
       const result = await requestCameraPermission()
-      if (!result.granted) return
+      if (!mountedRef.current || seq !== requestSeqRef.current) return
+      if (!result.granted) {
+        Alert.alert("Camera access needed", "Allow camera access in Settings to scan the MemoSync pairing QR code.", [
+          { text: "Cancel", style: "cancel" },
+          { text: "Open Settings", onPress: () => void Linking.openSettings() },
+        ])
+        return
+      }
     }
+    nextScanHintAt.current = 0
     scanLock.current = false
     setScanning(true)
-  }, [cameraPermission?.granted, requestCameraPermission])
+  }, [cameraPermission?.granted, requestCameraPermission, cancelRequests])
 
   // -- Connect + poll -----------------------------------------------------------
 
   const connect = useCallback(async () => {
+    const seq = cancelRequests()
     const target = normalizeHostInput(hostInput, portInput)
     if (!target) {
       setPhase({ kind: "failed", message: "Enter a valid host and port, for example 192.168.1.20 and 4040." })
       return
     }
     const resolvedName = deviceName.trim() || defaultDeviceName()
-    setHostInput(target.host)
-    setPortInput(String(target.port))
+    showTarget(target)
     setPhase({ kind: "connecting" })
+    const controller = new AbortController()
+    connectAbortRef.current = controller
+    const isCurrent = () => mountedRef.current && seq === requestSeqRef.current
 
-    // The host enforces a 2-pending-requests-per-IP cap over a 10-minute TTL
-    // with no unauthenticated cancel endpoint. Reusing an already-pending
-    // request for the same host/port/name avoids burning slots after Cancel.
-    const previous = lastPendingAttemptRef.current
-    if (
-      previous &&
-      previous.host === target.host &&
-      previous.port === target.port &&
-      previous.deviceName === resolvedName
-    ) {
-      try {
-        const existing = await fetchPairingStatus(previous.host, previous.port, previous.requestId, previous.code)
-        if (existing.status === "pending") {
+    try {
+      // Reuse a matching pending request to avoid burning slots on the host:
+      // it caps pending requests per IP and has no unauthenticated cancel.
+      const previous = lastPendingAttemptRef.current
+      if (
+        previous &&
+        previous.host === target.host &&
+        previous.port === target.port &&
+        previous.secure === target.secure &&
+        previous.deviceName === resolvedName
+      ) {
+        let existing: PairingStatusResponse | undefined
+        try {
+          existing = await fetchPairingStatus(
+            previous.host, previous.port, previous.requestId, previous.code, previous.secure, controller.signal,
+          )
+        } catch {
+          // Stale or unreachable — fall through and request a fresh code.
+        }
+        if (!isCurrent()) return
+        if (existing?.status === "pending") {
           setResumableAttempt(previous)
           setPhase({ kind: "awaiting", ...previous })
           return
         }
-        if (existing.status === "approved" && existing.token?.trim()) {
+        if (existing) {
           lastPendingAttemptRef.current = null
           setResumableAttempt(null)
-          await pair({
-            host: previous.host,
-            port: previous.port,
-            token: existing.token,
-            deviceName: previous.deviceName,
-          })
-          return
+          if (existing.status === "approved") {
+            if (!existing.token?.trim()) {
+              setPhase({
+                kind: "failed",
+                message: "The host approved pairing without returning a device credential. Start pairing again.",
+              })
+              return
+            }
+            try {
+              await pair({ ...target, token: existing.token, deviceName: resolvedName })
+            } catch (error) {
+              if (isCurrent()) setPhase(credentialSaveFailure(error))
+            }
+            return
+          }
         }
-        lastPendingAttemptRef.current = null
-        setResumableAttempt(null)
-      } catch {
-        // Stale or unreachable — fall through and request a fresh pairing code.
       }
-    }
-
-    try {
-      const { requestId, code } = await createPairingRequest(target.host, target.port, resolvedName)
+      const { requestId, code } = await createPairingRequest(
+        target.host, target.port, resolvedName, target.secure, controller.signal,
+      )
+      if (!isCurrent()) return
       const attempt: PendingPairingAttempt = {
         requestId,
         code,
-        host: target.host,
-        port: target.port,
+        ...target,
         deviceName: resolvedName,
       }
       lastPendingAttemptRef.current = attempt
       setResumableAttempt(attempt)
       setPhase({ kind: "awaiting", ...attempt })
     } catch (error) {
+      if (!isCurrent()) return
       const message = error instanceof Error ? error.message : "Could not reach the MemoSync host."
       setPhase({ kind: "failed", message })
+    } finally {
+      if (connectAbortRef.current === controller) connectAbortRef.current = null
     }
-  }, [hostInput, portInput, deviceName, pair])
+  }, [hostInput, portInput, deviceName, pair, cancelRequests, showTarget])
 
   useEffect(() => {
     if (phase.kind !== "awaiting") return
-    let cancelled = false
+    const controller = new AbortController()
+    pollAbortRef.current = controller
+    const seq = requestSeqRef.current
+    const isCurrent = () => mountedRef.current && seq === requestSeqRef.current && !controller.signal.aborted
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const clearStoredAttemptIfSame = () => {
@@ -184,16 +276,19 @@ export function PairingScreen() {
     }
 
     const scheduleNext = () => {
-      if (cancelled) return
+      if (!isCurrent()) return
       timer = setTimeout(() => {
         void pollOnce()
       }, POLL_INTERVAL_MS)
     }
 
     const pollOnce = async () => {
+      if (!isCurrent()) return
       try {
-        const status = await fetchPairingStatus(phase.host, phase.port, phase.requestId, phase.code)
-        if (cancelled) return
+        const status = await fetchPairingStatus(
+          phase.host, phase.port, phase.requestId, phase.code, phase.secure, controller.signal,
+        )
+        if (!isCurrent()) return
         if (status.status === "approved") {
           clearStoredAttemptIfSame()
           if (!status.token?.trim()) {
@@ -207,19 +302,14 @@ export function PairingScreen() {
             await pair({
               host: phase.host,
               port: phase.port,
+              secure: phase.secure,
               token: status.token,
               deviceName: phase.deviceName,
             })
             // Navigation switches automatically: the root navigator renders
             // the project screens once credentials exist.
           } catch (error) {
-            if (!cancelled) {
-              const detail = error instanceof Error && error.message ? ` ${error.message}` : ""
-              setPhase({
-                kind: "failed",
-                message: `The host approved pairing, but this device could not save the credential.${detail} Start pairing again.`,
-              })
-            }
+            if (isCurrent()) setPhase(credentialSaveFailure(error))
           }
           return
         }
@@ -235,7 +325,7 @@ export function PairingScreen() {
         }
         scheduleNext()
       } catch (error) {
-        if (cancelled) return
+        if (!isCurrent()) return
         if (error instanceof PairingStatusRequestError) {
           if (error.status === 404) {
             clearStoredAttemptIfSame()
@@ -269,20 +359,24 @@ export function PairingScreen() {
 
     scheduleNext()
     return () => {
-      cancelled = true
+      controller.abort()
+      if (pollAbortRef.current === controller) pollAbortRef.current = null
       if (timer !== null) clearTimeout(timer)
     }
   }, [phase, pair])
 
-  const reset = useCallback(() => setPhase({ kind: "entry" }), [])
+  const reset = useCallback(() => {
+    cancelRequests()
+    setPhase({ kind: "entry" })
+  }, [cancelRequests])
   const resumePendingCode = useCallback(() => {
+    cancelRequests()
     const attempt = lastPendingAttemptRef.current
     if (!attempt) return
     setDeviceName(attempt.deviceName)
-    setHostInput(attempt.host)
-    setPortInput(String(attempt.port))
+    showTarget(attempt)
     setPhase({ kind: "awaiting", ...attempt })
-  }, [])
+  }, [cancelRequests, showTarget])
 
   // -- Render -------------------------------------------------------------------
 
@@ -296,8 +390,10 @@ export function PairingScreen() {
         />
         <View style={styles.scannerReticle} pointerEvents="none" />
         <View style={[styles.scannerOverlay, { bottom: Math.max(insets.bottom, spacing.lg) + spacing.xl }]}>
-          <Text style={styles.scannerHint}>Point at the QR code in MemoSync settings</Text>
-          <Pressable onPress={() => setScanning(false)} style={({ pressed }) => [styles.scannerButton, pressed && styles.pressed]}>
+          <Text style={styles.scannerHint} accessibilityLiveRegion="polite">
+            {invalidQr ? "This isn’t a MemoSync pairing QR code." : "Point at the QR code in MemoSync settings"}
+          </Text>
+          <Pressable onPress={closeScanner} style={({ pressed }) => [styles.scannerButton, pressed && styles.pressed]}>
             <Text style={styles.scannerButtonText}>Enter manually</Text>
           </Pressable>
         </View>
@@ -306,7 +402,7 @@ export function PairingScreen() {
   }
 
   return (
-    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : "height"}>
+    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
       <ScrollView
         style={[styles.flex, { backgroundColor: colors.background }]}
         contentContainerStyle={[
@@ -357,6 +453,7 @@ export function PairingScreen() {
                     onChangeText={handleHostChange}
                     placeholder="192.168.1.20"
                     keyboardType="url"
+                    editable={phase.kind !== "connecting"}
                     colors={colors}
                   />
                 </View>
@@ -367,6 +464,7 @@ export function PairingScreen() {
                     onChangeText={setPortInput}
                     placeholder="4040"
                     keyboardType="number-pad"
+                    editable={phase.kind !== "connecting"}
                     colors={colors}
                   />
                 </View>
@@ -379,6 +477,7 @@ export function PairingScreen() {
                   onChangeText={setDeviceName}
                   placeholder={defaultDeviceName()}
                   autoCapitalize="words"
+                  editable={phase.kind !== "connecting"}
                   colors={colors}
                 />
               </View>
@@ -405,10 +504,11 @@ export function PairingScreen() {
                     icon="key-outline"
                     tone="secondary"
                     fullWidth
+                    disabled={phase.kind === "connecting"}
                     onPress={resumePendingCode}
                   />
                 ) : null}
-                <Button label="Scan QR code" icon="scan-outline" tone="secondary" fullWidth onPress={() => void startScanning()} />
+                <Button label="Scan QR code" icon="scan-outline" tone="secondary" fullWidth disabled={phase.kind === "connecting"} onPress={() => void startScanning()} />
               </View>
             </View>
           )}
@@ -432,6 +532,7 @@ function PairingInput(props: {
   value: string
   onChangeText: (value: string) => void
   placeholder: string
+  editable: boolean
   keyboardType?: "url" | "number-pad" | "default"
   autoCapitalize?: "none" | "words"
   colors: Colors
@@ -444,6 +545,7 @@ function PairingInput(props: {
       placeholderTextColor={props.colors.mutedIcon}
       autoCapitalize={props.autoCapitalize ?? "none"}
       autoCorrect={false}
+      editable={props.editable}
       keyboardType={props.keyboardType ?? "default"}
       returnKeyType="done"
       selectionColor={props.colors.focus}

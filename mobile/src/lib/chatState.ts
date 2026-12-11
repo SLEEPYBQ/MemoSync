@@ -208,7 +208,7 @@ function parseExitPlanDecision(content: unknown): boolean | null {
  */
 export function hasUnconsumedPlanApproval(
   entries: TranscriptEntry[],
-  preApprovedQueuedContents: readonly string[] = [],
+  preApprovedQueuedIds: readonly string[] = [],
 ): boolean {
   const exitPlanToolIds = new Set<string>()
   for (const entry of entries) {
@@ -221,29 +221,22 @@ export function hasUnconsumedPlanApproval(
   if (exitPlanToolIds.size === 0) return false
 
   let approved = false
-  let remainingPreQueued: string[] = []
+  let remainingPreQueued: Set<string> | undefined
 
   for (const entry of entries) {
     if (isToolResultEntry(entry) && exitPlanToolIds.has(entry.toolId)) {
       const decision = parseExitPlanDecision(entry.content)
       if (decision === true) {
         approved = true
-        remainingPreQueued = [...preApprovedQueuedContents]
+        remainingPreQueued = preApprovedQueuedIds.length ? new Set(preApprovedQueuedIds) : undefined
       } else if (decision === false) {
         approved = false
-        remainingPreQueued = []
       }
       continue
     }
     if (approved && entry.kind === "user_prompt" && !entry.hidden) {
-      const promptText = (entry as UserPromptEntry).content
-      const queuedIndex = remainingPreQueued.indexOf(promptText)
-      if (queuedIndex >= 0) {
-        remainingPreQueued.splice(queuedIndex, 1)
-        continue
-      }
+      if (remainingPreQueued?.delete(entry._id)) continue
       approved = false
-      remainingPreQueued = []
     }
   }
 
@@ -725,6 +718,7 @@ export interface PersistedDraftState {
   inFlightSend?: InFlightSendState | null
   /** Already-dequeued expired slash command preserved across unmount/navigation until user decides. */
   pendingRestoredCommand?: string | null
+  pendingRestoredCommandRetry?: PendingRetryKey | null
   /** In-flight or ambiguous-error expired-command dequeue awaiting ack or snapshot reconciliation. */
   pendingDequeueRestore?: PendingDequeueRestore | null
 }
@@ -801,6 +795,39 @@ export function hashDraftContent(content: string): string {
   return `fnv64:${part1}${part2}`
 }
 
+/** FNV-1a 64-bit checksum over the exact UTF-8 bytes of a serialized draft. */
+export function hashExactString(value: string): string {
+  let hi = 0xcbf29ce4
+  let lo = 0x84222325
+  const addByte = (byte: number) => {
+    const low = (lo ^ byte) >>> 0
+    const product = low * 0x1b3
+    // The FNV prime is 2^40 + 0x1b3; carry the upper bits of the low product.
+    hi = (Math.imul(hi, 0x1b3) + (low << 8) + Math.floor(product / 0x100000000)) >>> 0
+    lo = product >>> 0
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.codePointAt(i)!
+    if (code < 0x80) {
+      addByte(code)
+    } else if (code < 0x800) {
+      addByte(0xc0 | (code >> 6))
+      addByte(0x80 | (code & 0x3f))
+    } else if (code < 0x10000) {
+      addByte(0xe0 | (code >> 12))
+      addByte(0x80 | ((code >> 6) & 0x3f))
+      addByte(0x80 | (code & 0x3f))
+    } else {
+      addByte(0xf0 | (code >> 18))
+      addByte(0x80 | ((code >> 12) & 0x3f))
+      addByte(0x80 | ((code >> 6) & 0x3f))
+      addByte(0x80 | (code & 0x3f))
+      i += 1
+    }
+  }
+  return hi.toString(16).padStart(8, "0") + lo.toString(16).padStart(8, "0")
+}
+
 function isValidSendRetryAction(value: unknown): value is SendRetryAction {
   return value === "send" || value === "queue" || value === "steer"
 }
@@ -816,7 +843,10 @@ function normalizePersistedDraftState(state: PersistedDraftState): PersistedDraf
     sendError: state.sendError,
   }
   if (state.inFlightSend) normalized.inFlightSend = state.inFlightSend
-  if (state.pendingRestoredCommand) normalized.pendingRestoredCommand = state.pendingRestoredCommand
+  if (state.pendingRestoredCommand) {
+    normalized.pendingRestoredCommand = state.pendingRestoredCommand
+    if (state.pendingRestoredCommandRetry) normalized.pendingRestoredCommandRetry = state.pendingRestoredCommandRetry
+  }
   if (state.pendingDequeueRestore) normalized.pendingDequeueRestore = state.pendingDequeueRestore
   return normalized
 }
@@ -830,6 +860,28 @@ export function isDraftStateEmpty(state: PersistedDraftState): boolean {
     !state.pendingRestoredCommand &&
     !state.pendingDequeueRestore
   )
+}
+
+/** Keep edits made during hydration, but recover operations not already owned by the live state. */
+export function mergeHydratedDraftState(
+  live: PersistedDraftState,
+  hydrated: PersistedDraftState,
+  options?: { inFlightActive?: boolean; dequeueActive?: boolean },
+): PersistedDraftState {
+  let merged = live
+  if (!live.inFlightSend && !options?.inFlightActive && hydrated.inFlightSend) {
+    merged = { ...merged, inFlightSend: hydrated.inFlightSend }
+  }
+  if (!live.pendingDequeueRestore && !options?.dequeueActive && hydrated.pendingDequeueRestore) {
+    if (merged === live) merged = { ...live }
+    merged.pendingDequeueRestore = hydrated.pendingDequeueRestore
+  }
+  if (!live.pendingRestoredCommand && hydrated.pendingRestoredCommand) {
+    if (merged === live) merged = { ...live }
+    merged.pendingRestoredCommand = hydrated.pendingRestoredCommand
+    if (hydrated.pendingRestoredCommandRetry) merged.pendingRestoredCommandRetry = hydrated.pendingRestoredCommandRetry
+  }
+  return merged
 }
 
 export function captureColdStartBaseline(
@@ -1029,21 +1081,16 @@ export function clearInFlightSendState(
   if (!state.inFlightSend) return state
   if (clientRequestId && state.inFlightSend.clientRequestId !== clientRequestId) return state
   return normalizePersistedDraftState({
-    draft: state.draft,
-    pendingRetry: state.pendingRetry,
-    sendError: state.sendError,
-    pendingRestoredCommand: state.pendingRestoredCommand,
-    pendingDequeueRestore: state.pendingDequeueRestore,
+    ...state,
+    inFlightSend: null,
   })
 }
 
-/** Restore an unacked or failed send into the composer. Preserves the retry key
- * ONLY when the composer was empty (so retrying sends identical content); if
- * the user already started typing another draft:
+/** Restore an unacked or failed send. Keep the retry key only when retrying
+ * the original content. If the user already started typing another draft:
  * - For slash commands (`/...`), never merge into the nonempty composer (owner
  *   decision 2B — merging would submit the user's draft as command arguments);
- *   preserve `state.draft` untouched and surface `failedContent` in
- *   `pendingRestoredCommand`.
+ *   preserve `state.draft` untouched and park the command with its retry key.
  * - For ordinary text, concatenate and clear the retry key because the merged
  *   body is new content. */
 export function applyFailedSendRestore(
@@ -1054,14 +1101,14 @@ export function applyFailedSendRestore(
   action?: SendRetryAction,
 ): PersistedDraftState {
   const trimmed = failedContent.trim()
+  const retry = clientRequestId && trimmed
+    ? { clientRequestId, content: trimmed, ...(action ? { action } : {}) }
+    : null
   if (!state.draft.trim()) {
     return normalizePersistedDraftState({
       ...state,
       draft: failedContent,
-      pendingRetry:
-        clientRequestId && trimmed
-          ? { clientRequestId, content: trimmed, ...(action ? { action } : {}) }
-          : null,
+      pendingRetry: retry,
       sendError: errorMessage,
     })
   }
@@ -1069,6 +1116,7 @@ export function applyFailedSendRestore(
     return normalizePersistedDraftState({
       ...state,
       pendingRestoredCommand: failedContent,
+      pendingRestoredCommandRetry: retry,
       sendError: errorMessage,
     })
   }
@@ -1134,38 +1182,38 @@ export function reconcileColdStartInFlightSend(
   return { state: next, reconciled: true, committed: false }
 }
 
-/** Clear a restored `pendingRetry` draft if a later ChatSnapshot proves the host
- * already committed a `user_prompt` or `queuedMessages` row carrying the exact
- * same `clientRequestId` (e.g. after an >8s offline gap past the live timeout). */
+/** Clear restored draft or parked command retries that the host has already
+ * committed, even if it rewrote the content before dispatch. */
 export function reconcilePendingRetryAgainstSnapshot(
   state: PersistedDraftState,
   entries: readonly TranscriptEntry[],
   queuedMessages: readonly QueuedChatMessage[] = [],
 ): PersistedDraftState {
-  const pendingRetry = state.pendingRetry
-  if (!pendingRetry?.clientRequestId) return state
-  const committed =
-    entries.some(
-      (entry) =>
-        entry.kind === "user_prompt" &&
-        (entry as UserPromptEntry).clientRequestId === pendingRetry.clientRequestId,
-    ) ||
-    queuedMessages.some(
-      (item) => item.clientRequestId === pendingRetry.clientRequestId,
-    )
-  if (!committed) return state
-  const trimmedDraft = state.draft.trim()
-  const draftUnedited =
-    !trimmedDraft ||
-    (pendingRetry.content
-      ? trimmedDraft === pendingRetry.content
-      : Boolean(pendingRetry.contentHash && hashDraftContent(trimmedDraft) === pendingRetry.contentHash))
-  return normalizePersistedDraftState({
-    ...state,
-    draft: draftUnedited ? "" : state.draft,
-    pendingRetry: null,
-    sendError: draftUnedited ? null : state.sendError,
-  })
+  const retry = state.pendingRetry
+  const parkedRetry = state.pendingRestoredCommandRetry
+  const isCommitted = (id: string) =>
+    entries.some((entry) =>
+      entry.kind === "user_prompt" && (entry as UserPromptEntry).clientRequestId === id
+    ) || queuedMessages.some((item) => item.clientRequestId === id)
+  const parkedCommitted = Boolean(parkedRetry && isCommitted(parkedRetry.clientRequestId))
+  let next = state
+  if (retry && isCommitted(retry.clientRequestId)) {
+    const trimmed = state.draft.trim()
+    const draftUnedited = !trimmed || (retry.content
+      ? trimmed === retry.content
+      : Boolean(retry.contentHash && hashDraftContent(trimmed) === retry.contentHash))
+    next = normalizePersistedDraftState({
+      ...state,
+      draft: draftUnedited ? "" : state.draft,
+      pendingRetry: null,
+      sendError: draftUnedited && !state.pendingRestoredCommand ? null : state.sendError,
+    })
+  }
+  if (parkedCommitted) {
+    next = clearPendingRestoredCommand(next)
+    if (!next.pendingRetry && next.sendError) next = { ...next, sendError: null }
+  }
+  return next
 }
 
 export function applyPendingRestoredCommand(
@@ -1175,17 +1223,16 @@ export function applyPendingRestoredCommand(
   return normalizePersistedDraftState({
     ...state,
     pendingRestoredCommand: commandContent,
+    pendingRestoredCommandRetry: null,
   })
 }
 
 export function clearPendingRestoredCommand(state: PersistedDraftState): PersistedDraftState {
-  if (!state.pendingRestoredCommand) return state
+  if (!state.pendingRestoredCommand && !state.pendingRestoredCommandRetry) return state
   return normalizePersistedDraftState({
-    draft: state.draft,
-    pendingRetry: state.pendingRetry,
-    sendError: state.sendError,
-    inFlightSend: state.inFlightSend,
-    pendingDequeueRestore: state.pendingDequeueRestore,
+    ...state,
+    pendingRestoredCommand: null,
+    pendingRestoredCommandRetry: null,
   })
 }
 
@@ -1206,11 +1253,8 @@ export function clearPendingDequeueRestore(
   if (!state.pendingDequeueRestore) return state
   if (queuedMessageId && state.pendingDequeueRestore.queuedMessageId !== queuedMessageId) return state
   return normalizePersistedDraftState({
-    draft: state.draft,
-    pendingRetry: state.pendingRetry,
-    sendError: state.sendError,
-    inFlightSend: state.inFlightSend,
-    pendingRestoredCommand: state.pendingRestoredCommand,
+    ...state,
+    pendingDequeueRestore: null,
   })
 }
 
@@ -1281,6 +1325,8 @@ interface SerializedDraftV2 {
   e?: string
   f?: SerializedInFlightV2
   p?: string
+  pr?: string
+  pa?: SendRetryAction
   dr?: SerializedDequeueRestoreV2
 }
 
@@ -1334,6 +1380,11 @@ function buildSerializedDraftV2(
 
   if (state.pendingRestoredCommand && (!omitLarge || utf8ByteLength(state.pendingRestoredCommand) <= 400)) {
     payload.p = state.pendingRestoredCommand
+    const retry = state.pendingRestoredCommandRetry
+    if (retry?.clientRequestId.trim() && retry.content === payload.p.trim()) {
+      payload.pr = retry.clientRequestId.trim()
+      if (retry.action) payload.pa = retry.action
+    }
   }
 
   if (
@@ -1382,6 +1433,8 @@ export function serializePersistedDraftStateForStorage(
   let encoded = JSON.stringify(compact)
   if (utf8ByteLength(encoded) <= maxBytes) return encoded
   delete compact.p
+  delete compact.pr
+  delete compact.pa
   delete compact.dr
   delete compact.e
   if (compact.f) {
@@ -1446,6 +1499,15 @@ export function parsePersistedDraftState(raw: string | null | undefined): Persis
       }
       const pendingRestoredCommand =
         typeof v2.p === "string" && v2.p.trim() ? v2.p : null
+      const parkedRetryId = typeof v2.pr === "string" ? v2.pr.trim() : ""
+      const parkedRetryAction = isValidSendRetryAction(v2.pa) ? v2.pa : undefined
+      const pendingRestoredCommandRetry = pendingRestoredCommand && parkedRetryId
+        ? {
+            clientRequestId: parkedRetryId,
+            content: pendingRestoredCommand.trim(),
+            ...(parkedRetryAction ? { action: parkedRetryAction } : {}),
+          }
+        : null
       let pendingDequeueRestore: PendingDequeueRestore | null = null
       if (v2.dr && typeof v2.dr === "object" && !Array.isArray(v2.dr)) {
         const dr = v2.dr as Partial<SerializedDequeueRestoreV2>
@@ -1469,6 +1531,7 @@ export function parsePersistedDraftState(raw: string | null | undefined): Persis
         sendError,
         inFlightSend,
         pendingRestoredCommand,
+        pendingRestoredCommandRetry,
         pendingDequeueRestore,
       })
       return isDraftStateEmpty(state) ? null : state
@@ -1517,7 +1580,9 @@ export function applyRestoredCommandReplace(
 ): PersistedDraftState {
   return normalizePersistedDraftState({
     draft: commandContent,
-    pendingRetry: null,
+    pendingRetry: existingState?.pendingRestoredCommand === commandContent
+      ? existingState.pendingRestoredCommandRetry ?? null
+      : null,
     sendError: null,
     ...(existingState?.inFlightSend ? { inFlightSend: existingState.inFlightSend } : {}),
     ...(existingState?.pendingDequeueRestore ? { pendingDequeueRestore: existingState.pendingDequeueRestore } : {}),

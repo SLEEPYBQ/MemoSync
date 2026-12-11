@@ -25,13 +25,15 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "MemoSync uses the camera to scan the pairing QR code shown on your computer."
+          "cameraPermission": "MemoSync uses the camera to scan the pairing QR code shown on your computer.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
         }
       ],
       [
         "expo-secure-store",
         {
-          "faceIDPermission": "Allow MemoSync to unlock your paired device credentials."
+          "faceIDPermission": false
         }
       ],
       [

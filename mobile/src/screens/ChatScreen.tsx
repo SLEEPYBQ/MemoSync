@@ -24,6 +24,7 @@ import { cardShadow, colorWithAlpha, radius, spacing, useTheme } from "../theme"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
 import { getSocket, type SocketStatus } from "../lib/socket"
 import { useHostStore } from "../lib/hostStore"
+import { hostBaseUrl } from "../lib/pairing"
 import {
   EMPTY_DRAFT_STATE,
   applyDraftEdit,
@@ -261,7 +262,7 @@ function splitExecutionApprovalQuestion(question: string): { prompt: string; arg
  * that transition when the next turn starts. Keep the mobile override per chat
  * across screen navigation until the authoritative transcript proves a later
  * user turn consumed it. */
-const planModeOverridesByChat = new Map<string, { toolUseId: string; respondedAt: number; queuedContents: string[] }>()
+const planModeOverridesByChat = new Map<string, { toolUseId: string; respondedAt: number; queuedIds: string[] }>()
 
 function sidebarChatIsUnread(data: SidebarData, chatId: string): boolean {
   for (const group of data.projectGroups) {
@@ -279,13 +280,13 @@ function formatAttachmentSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-function attachmentSource(attachment: ChatAttachment, host: string, port: number, token: string) {
+function attachmentSource(attachment: ChatAttachment, host: string, port: number, token: string, secure?: boolean) {
   if (/^https?:\/\//i.test(attachment.contentUrl)) {
     // Never forward the host bearer credential to an arbitrary external URL.
     return { uri: attachment.contentUrl }
   }
   const path = attachment.contentUrl.startsWith("/") ? attachment.contentUrl : `/${attachment.contentUrl}`
-  return { uri: `http://${host}:${port}${path}`, headers: { Authorization: `Bearer ${token}` } }
+  return { uri: `${hostBaseUrl(host, port, secure)}${path}`, headers: { Authorization: `Bearer ${token}` } }
 }
 
 function UserBubble({ entry }: { entry: UserPromptEntry }) {
@@ -304,7 +305,7 @@ function UserBubble({ entry }: { entry: UserPromptEntry }) {
               <View key={attachment.id} style={[styles.attachmentImageFrame, { backgroundColor: colors.muted, borderColor: colors.border }]}>
                 {credentials ? (
                   <Image
-                    source={attachmentSource(attachment, credentials.host, credentials.port, credentials.token)}
+                    source={attachmentSource(attachment, credentials.host, credentials.port, credentials.token, credentials.secure)}
                     style={styles.attachmentImage}
                     resizeMode="cover"
                     accessibilityLabel={attachment.displayName}
@@ -934,6 +935,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const { colors, dark } = useTheme()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
+  const credentials = useHostStore((s) => s.credentials)
   const [chatView, setChatView] = useState<CommittedChatView>(EMPTY_CHAT_VIEW)
   const snapshot = chatView.snapshot
   const knownEntries = chatView.knownEntries
@@ -963,7 +965,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const [atEnd, setAtEnd] = useState(true)
   const [inlineInputFocused, setInlineInputFocused] = useState(false)
   const [planModeOverride, setPlanModeOverrideState] = useState<boolean | null>(() => (planModeOverridesByChat.has(chatId) ? false : null))
-  const setPlanModeOverride = useCallback((value: boolean | null, approval?: { toolUseId: string; respondedAt: number; queuedContents: string[] }) => {
+  const setPlanModeOverride = useCallback((value: boolean | null, approval?: { toolUseId: string; respondedAt: number; queuedIds: string[] }) => {
     if (value == null) planModeOverridesByChat.delete(chatId)
     else if (value === false && approval) planModeOverridesByChat.set(chatId, approval)
     setPlanModeOverrideState(value)
@@ -1023,7 +1025,7 @@ export function ChatScreen({ route, navigation }: Props) {
     draftStateRef.current = initial
     setDraftState(initial)
     setSendError(initial.sendError)
-    if ((cached?.inFlightSend || cached?.pendingRetry || cached?.pendingDequeueRestore) && snapshotRef.current) {
+    if ((cached?.inFlightSend || cached?.pendingRetry || cached?.pendingDequeueRestore || cached?.pendingRestoredCommandRetry) && snapshotRef.current) {
       reconcilePersistedDraftAgainstSnapshot(snapshotRef.current)
     }
     if (!cached) {
@@ -1035,6 +1037,7 @@ export function ChatScreen({ route, navigation }: Props) {
         if (
           snapshotRef.current &&
           (loaded.pendingRetry ||
+            loaded.pendingRestoredCommandRetry ||
             (loaded.inFlightSend && !isInFlightSendActive(chatId, loaded.inFlightSend.clientRequestId)) ||
             (loaded.pendingDequeueRestore && !isDequeueActive(chatId, loaded.pendingDequeueRestore.queuedMessageId)))
         ) {
@@ -1044,7 +1047,7 @@ export function ChatScreen({ route, navigation }: Props) {
     }
     return () => {
       cancelled = true
-      flushPersistedDraftState(chatId)
+      if (useHostStore.getState().credentials !== null) flushPersistedDraftState(chatId)
       unsubscribeDraft()
     }
   }, [chatId, reconcilePersistedDraftAgainstSnapshot])
@@ -1188,10 +1191,11 @@ export function ChatScreen({ route, navigation }: Props) {
   }, [])
 
   useEffect(() => {
+    if (!credentials) return
     const socket = getSocket()
     if (!socket) return
     return socket.subscribe<ModelAccessSnapshot>({ type: "model-access" }, setModelAccess)
-  }, [])
+  }, [credentials])
 
   useEffect(() => {
     if (snapshot?.runtime.planMode === false) setPlanModeOverride(null)
@@ -1204,14 +1208,10 @@ export function ChatScreen({ route, navigation }: Props) {
       (entry) => isToolResultEntry(entry) && entry.toolId === override.toolUseId,
     )
     const approvedAt = result?.createdAt ?? override.respondedAt
-    const preApprovedQueue = [...override.queuedContents]
+    const preApprovedQueue = new Set(override.queuedIds)
     for (const entry of transcriptEntries) {
       if (entry.kind !== "user_prompt" || entry.createdAt <= approvedAt) continue
-      const queuedIndex = preApprovedQueue.indexOf((entry as UserPromptEntry).content)
-      if (queuedIndex >= 0) {
-        preApprovedQueue.splice(queuedIndex, 1)
-        continue
-      }
+      if (preApprovedQueue.delete(entry._id)) continue
       setPlanModeOverride(null)
       break
     }
@@ -1248,9 +1248,10 @@ export function ChatScreen({ route, navigation }: Props) {
     }
   }, [])
 
+  const preApprovedQueuedIds = planModeOverridesByChat.get(chatId)?.queuedIds
   const transcriptPlanApproved = useMemo(
-    () => hasUnconsumedPlanApproval(transcriptEntries, planModeOverridesByChat.get(chatId)?.queuedContents),
-    [chatId, transcriptEntries],
+    () => hasUnconsumedPlanApproval(transcriptEntries, preApprovedQueuedIds),
+    [transcriptEntries, preApprovedQueuedIds],
   )
 
   const effectivePlanMode = useMemo(() => {
@@ -1367,7 +1368,9 @@ export function ChatScreen({ route, navigation }: Props) {
   const interrupt = useCallback(() => {
     getSocket()
       ?.command({ type: "chat.cancel", chatId })
-      .catch((error) => setSendError(describeSendError(error)))
+      .catch((error) => {
+        if (mountedRef.current) setSendError(describeSendError(error))
+      })
   }, [chatId])
 
   const performDequeue = useCallback(
@@ -1435,6 +1438,7 @@ export function ChatScreen({ route, navigation }: Props) {
       setSendError(null)
       try {
         await socket.command({ type: "chat.respondTool", chatId, toolUseId, result: option.result })
+        if (!mountedRef.current) return
         const toolEntry = transcriptEntries.find((entry): entry is ToolCallEntry => {
           if (entry.kind !== "tool_call") return false
           const candidate = entry as ToolCallEntry
@@ -1447,13 +1451,13 @@ export function ChatScreen({ route, navigation }: Props) {
           setPlanModeOverride(false, {
             toolUseId,
             respondedAt: Date.now(),
-            queuedContents: (snapshot?.queuedMessages ?? []).map((message) => message.content),
+            queuedIds: (snapshot?.queuedMessages ?? []).map((message) => message.id),
           })
         }
       } catch (error) {
-        setSendError(describeSendError(error))
+        if (mountedRef.current) setSendError(describeSendError(error))
       } finally {
-        setRespondingKey(null)
+        if (mountedRef.current) setRespondingKey(null)
       }
     },
     [chatId, transcriptEntries, snapshot?.queuedMessages, setPlanModeOverride],
@@ -1478,9 +1482,9 @@ export function ChatScreen({ route, navigation }: Props) {
           operationId: `control:working-memory-${option.decision}:${previewId}:${generateTraceId()}`,
         })
       } catch (error) {
-        setSendError(describeSendError(error))
+        if (mountedRef.current) setSendError(describeSendError(error))
       } finally {
-        setRespondingKey(null)
+        if (mountedRef.current) setRespondingKey(null)
       }
     },
     [chatId],
@@ -1516,9 +1520,9 @@ export function ChatScreen({ route, navigation }: Props) {
           })
         }
       } catch (error) {
-        setSendError(describeSendError(error))
+        if (mountedRef.current) setSendError(describeSendError(error))
       } finally {
-        setRespondingKey(null)
+        if (mountedRef.current) setRespondingKey(null)
       }
     },
     [chatId],
@@ -1575,7 +1579,7 @@ export function ChatScreen({ route, navigation }: Props) {
     return (
       <View style={[styles.centered, { backgroundColor: colors.background }]}>
         <Text style={[styles.missingTitle, { color: colors.foreground }]}>Chat not found</Text>
-        <Text style={[styles.missingBody, { color: colors.mutedForeground }]}>It may have been deleted or archived on the host.</Text>
+        <Text style={[styles.missingBody, { color: colors.mutedForeground }]}>It may have been deleted, archived, or its project hidden on the host.</Text>
       </View>
     )
   }

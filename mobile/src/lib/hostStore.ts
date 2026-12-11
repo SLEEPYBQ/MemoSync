@@ -16,6 +16,8 @@ const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 }
 
+let forgetPromise: Promise<void> | null = null
+
 /** Drop only the exact pairing whose token was revoked. A late probe from an
  * older socket must not erase a newer pairing that happens to be in flight. */
 function forgetIfCurrentToken(token: string) {
@@ -25,7 +27,13 @@ function forgetIfCurrentToken(token: string) {
 }
 
 export function ensurePairedSocket(credentials: PairingCredentials) {
-  return ensureSocket(credentials.host, credentials.port, credentials.token, () => forgetIfCurrentToken(credentials.token))
+  return ensureSocket(
+    credentials.host,
+    credentials.port,
+    credentials.token,
+    () => forgetIfCurrentToken(credentials.token),
+    credentials.secure,
+  )
 }
 
 interface HostState {
@@ -55,7 +63,7 @@ export const useHostStore = create<HostState>((set) => ({
           // WebSocket handshake failures do not reliably expose HTTP 401 in
           // React Native, so validate a restored token once out of band. Only
           // an explicit 401 forgets it; every network failure keeps the pairing.
-          void validateDeviceToken(parsed.host, parsed.port, parsed.token).then((validation) => {
+          void validateDeviceToken(parsed.host, parsed.port, parsed.token, parsed.secure).then((validation) => {
             if (validation === "invalid") forgetIfCurrentToken(parsed.token)
           })
           return
@@ -68,6 +76,7 @@ export const useHostStore = create<HostState>((set) => ({
   },
 
   pair: async (credentials) => {
+    while (forgetPromise) await forgetPromise
     await SecureStore.setItemAsync(SECURE_STORE_KEY, JSON.stringify(credentials), SECURE_STORE_OPTIONS)
     // (Re)build the shared socket before publishing credentials so the first
     // screen's subscriptions land on an already-connecting socket.
@@ -75,18 +84,19 @@ export const useHostStore = create<HostState>((set) => ({
     set({ credentials })
   },
 
-  forget: async () => {
+  forget: () => {
+    if (forgetPromise) return forgetPromise
+    // Start the draft wipe synchronously so wipeEpoch bumps and RAM drafts
+    // clear before set({ credentials: null }) triggers unmount flushes.
+    const deleteCreds = SecureStore.deleteItemAsync(SECURE_STORE_KEY, SECURE_STORE_OPTIONS)
+    const wipeDrafts = clearAllPersistedDrafts()
+    let pending!: Promise<void>
+    pending = Promise.allSettled([deleteCreds, wipeDrafts]).then(() => undefined).finally(() => {
+      if (forgetPromise === pending) forgetPromise = null
+    })
+    forgetPromise = pending
     teardownSocket()
-    try {
-      await SecureStore.deleteItemAsync(SECURE_STORE_KEY, SECURE_STORE_OPTIONS)
-    } catch {
-      // Keychain hiccup — still drop the in-memory credentials.
-    }
-    try {
-      await clearAllPersistedDrafts()
-    } catch {
-      // Best-effort draft wipe; never block unpairing.
-    }
     set({ credentials: null })
+    return pending
   },
 }))

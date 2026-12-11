@@ -27,13 +27,13 @@ import {
 import {
   clearDequeueActive,
   clearInFlightSendActive,
-  clearPersistedDraftState,
   getCachedDraftState,
   isDequeueActive,
   isInFlightSendActive,
   markDequeueActive,
   markInFlightSendActive,
   updatePersistedDraftState,
+  updatePersistedDraftStateDurable,
 } from "./draftStore"
 import type {
   ChatHistoryPage,
@@ -102,7 +102,7 @@ export function reconcilePersistedDraftAgainstChatSnapshot(
   const canReconcileInFlight = Boolean(
     live.inFlightSend && !isInFlightSendActive(chatId, live.inFlightSend.clientRequestId),
   )
-  const hasPendingRetry = Boolean(live.pendingRetry?.clientRequestId)
+  const hasPendingRetry = live.pendingRetry?.clientRequestId || live.pendingRestoredCommandRetry?.clientRequestId
   const canReconcileDequeueRestore = Boolean(
     live.pendingDequeueRestore && !isDequeueActive(chatId, live.pendingDequeueRestore.queuedMessageId),
   )
@@ -188,19 +188,31 @@ export async function performChatSendAction(args: PerformSendArgs): Promise<void
   setSending(true)
   setSendError(null)
   markInFlightSendActive(chatId, clientRequestId)
-  updatePersistedDraftState(
-    chatId,
-    (current) =>
-      applyStartInFlightSend(current, {
-        clientRequestId,
-        content,
-        action,
-        baseline: coldStartBaseline,
-        sentAt: now(),
-      }),
-    { immediate: true },
-  )
+  const restoreFailedSend = (errorMessage: string) => {
+    updatePersistedDraftState(chatId, (live) =>
+      live.inFlightSend?.clientRequestId === clientRequestId
+        ? applyFailedSendRestore(
+            clearInFlightSendState(live, clientRequestId), content, errorMessage, clientRequestId, action,
+          )
+        : live
+    )
+  }
   try {
+    const { persisted } = await updatePersistedDraftStateDurable(chatId, (current) =>
+      applyStartInFlightSend(current, { clientRequestId, content, action, baseline: coldStartBaseline, sentAt: now() })
+    )
+    // A wipe may have removed this record while the disk operation was pending.
+    if (getCachedDraftState(chatId)?.inFlightSend?.clientRequestId !== clientRequestId) {
+      clearInFlightSendActive(chatId, clientRequestId)
+      return
+    }
+    if (!persisted) {
+      clearInFlightSendActive(chatId, clientRequestId)
+      const message = "Could not save send state on this device. Message was not sent — try again."
+      restoreFailedSend(message)
+      if (isMounted()) setSendError(message)
+      return
+    }
     if (active) {
       await socket.command({
         type: "message.enqueue",
@@ -229,6 +241,10 @@ export async function performChatSendAction(args: PerformSendArgs): Promise<void
       { immediate: true },
     )
   } catch (error) {
+    if (getCachedDraftState(chatId)?.inFlightSend?.clientRequestId !== clientRequestId) {
+      clearInFlightSendActive(chatId, clientRequestId)
+      return
+    }
     const errorMessage = describeSendError(error)
     if (!isMounted()) {
       clearInFlightSendActive(chatId, clientRequestId)
@@ -242,18 +258,7 @@ export async function performChatSendAction(args: PerformSendArgs): Promise<void
           { immediate: true },
         )
       } else {
-        updatePersistedDraftState(
-          chatId,
-          (live) =>
-            applyFailedSendRestore(
-              clearInFlightSendState(live, clientRequestId),
-              content,
-              errorMessage,
-              clientRequestId,
-              action,
-            ),
-          { immediate: true },
-        )
+        restoreFailedSend(errorMessage)
       }
       return
     }
@@ -303,18 +308,7 @@ export async function performChatSendAction(args: PerformSendArgs): Promise<void
             clientRequestId,
           )
         ) {
-          updatePersistedDraftState(
-            chatId,
-            (live) =>
-              applyFailedSendRestore(
-                clearInFlightSendState(live, clientRequestId),
-                content,
-                errorMessage,
-                clientRequestId,
-                action,
-              ),
-            { immediate: true },
-          )
+          restoreFailedSend(errorMessage)
         } else {
           updatePersistedDraftState(
             chatId,
@@ -334,18 +328,7 @@ export async function performChatSendAction(args: PerformSendArgs): Promise<void
       return
     }
     clearInFlightSendActive(chatId, clientRequestId)
-    updatePersistedDraftState(
-      chatId,
-      (live) =>
-        applyFailedSendRestore(
-          clearInFlightSendState(live, clientRequestId),
-          content,
-          errorMessage,
-          clientRequestId,
-          action,
-        ),
-      { immediate: true },
-    )
+    restoreFailedSend(errorMessage)
   } finally {
     if (isMounted()) setSending(false)
   }
@@ -381,36 +364,39 @@ export async function performQueuedMessageDequeueAction(args: PerformDequeueArgs
   const shouldRestore = mode === "replace" || (mode === "restore_empty" && isStaleNativeCommandRestore(message))
   markDequeueActive(chatId, message.id)
   onDequeueStart?.(message.id)
-  if (shouldRestore) {
-    updatePersistedDraftState(
-      chatId,
-      (live) =>
+  try {
+    if (shouldRestore) {
+      const { persisted } = await updatePersistedDraftStateDurable(chatId, (live) =>
         applyStartPendingDequeueRestore(live, {
           queuedMessageId: message.id,
           content: message.content,
           mode: mode === "replace" ? "replace" : "restore_empty",
-        }),
-      { immediate: true },
-    )
-  }
-  try {
+        })
+      )
+      if (getCachedDraftState(chatId)?.pendingDequeueRestore?.queuedMessageId !== message.id) return
+      if (!persisted) {
+        updatePersistedDraftState(chatId, (live) => clearPendingDequeueRestore(live, message.id))
+        if (isMounted()) onError?.("Could not save restore state on this device. Message was not removed — try again.")
+        return
+      }
+    }
     await socket.command({ type: "message.dequeue", chatId, queuedMessageId: message.id })
     clearDequeueActive(chatId, message.id)
     if (shouldRestore) {
       updatePersistedDraftState(
         chatId,
         (live) =>
-          completePendingDequeueRestore(
-            live,
-            message.id,
-            message.content,
-            mode === "replace" ? "replace" : "restore_empty",
-          ),
+          live.pendingDequeueRestore?.queuedMessageId === message.id
+            ? completePendingDequeueRestore(
+                live, message.id, message.content, mode === "replace" ? "replace" : "restore_empty",
+              )
+            : live,
         { immediate: true },
       )
     }
   } catch (error) {
     clearDequeueActive(chatId, message.id)
+    if (shouldRestore && getCachedDraftState(chatId)?.pendingDequeueRestore?.queuedMessageId !== message.id) return
     if (shouldRestore) {
       if (isAmbiguousSendTransportError(error)) {
         // If a snapshot already arrived while `message.dequeue` was timing out
@@ -470,7 +456,7 @@ export interface SnapshotCoordinatorRefs {
   setHistoryError: (error: string | null) => void
 }
 
-/** Process an incoming live `ChatSnapshot` atomically (null deletion cleanup,
+/** Process an incoming live `ChatSnapshot` atomically (unavailable view cleanup,
  * pending send + dequeue-restore reconciliation, synchronous contiguous fast-path,
  * and gap-bridging async backfill). */
 export function applyIncomingChatSnapshot(refs: SnapshotCoordinatorRefs, value: ChatSnapshot | null): void {
@@ -485,7 +471,6 @@ export function applyIncomingChatSnapshot(refs: SnapshotCoordinatorRefs, value: 
       clearInFlightSendActive(chatId)
     }
     clearDequeueActive(chatId)
-    clearPersistedDraftState(chatId)
     refs.setSnapshot(null)
     refs.setKnownEntries([])
     refs.setChatView(EMPTY_CHAT_VIEW)
@@ -512,6 +497,7 @@ export function applyIncomingChatSnapshot(refs: SnapshotCoordinatorRefs, value: 
       updatePersistedDraftState(
         chatId,
         (live) => {
+          if (live.inFlightSend?.clientRequestId !== pendingSend.clientRequestId) return live
           let next = applyFailedSendRestore(
             clearInFlightSendState(live, pendingSend.clientRequestId),
             pendingSend.content,
@@ -539,9 +525,8 @@ export function applyIncomingChatSnapshot(refs: SnapshotCoordinatorRefs, value: 
         { immediate: true },
       )
     }
-  } else {
-    reconcilePersistedDraftAgainstChatSnapshot(chatId, value, undefined, refs.getDraftStateFallback())
   }
+  reconcilePersistedDraftAgainstChatSnapshot(chatId, value, undefined, refs.getDraftStateFallback())
 
   if (!refs.getHistoryInitialized()) {
     refs.setHistoryInitialized(true)

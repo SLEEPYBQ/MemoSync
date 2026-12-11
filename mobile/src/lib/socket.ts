@@ -5,6 +5,7 @@ import type {
   ServerEnvelope,
   SubscriptionTopic,
 } from "../types"
+import { hostWsUrl } from "./pairing"
 
 export type SocketStatus = "connecting" | "connected" | "disconnected"
 
@@ -43,7 +44,7 @@ function generateId(): string {
  * `headers` — the way device-token auth is attached to the handshake. The
  * dom-style constructor types don't model it, so construct through a cast.
  */
-const RNWebSocket = WebSocket as unknown as new (
+type RNWebSocketConstructor = new (
   url: string,
   protocols: string | string[] | null,
   options: { headers?: Record<string, string> },
@@ -102,6 +103,7 @@ export class MemoSyncSocket {
     this.started = true
     this.appStateSubscription?.remove()
     this.appStateSubscription = AppState.addEventListener("change", this.handleAppStateChange)
+    if (AppState.currentState === "background") this.backgroundedAt = Date.now()
     this.connect()
   }
 
@@ -183,10 +185,11 @@ export class MemoSyncSocket {
   // -- internals ------------------------------------------------------------
 
   private connect() {
-    if (!this.started) return
+    if (!this.started || this.backgroundedAt !== null) return
     this.detachSocket()
     this.connectStartedAt = Date.now()
     this.emitStatus("connecting")
+    const RNWebSocket = WebSocket as unknown as RNWebSocketConstructor
     const ws = new RNWebSocket(this.url, null, {
       headers: { Authorization: `Bearer ${this.token}` },
     })
@@ -243,6 +246,7 @@ export class MemoSyncSocket {
         this.handleUnauthorized()
         return
       }
+      if (this.backgroundedAt !== null) return
       // A rejected WebSocket upgrade does not expose its HTTP status to RN.
       // Probe the device-accessible status route before continuing the retry
       // loop; otherwise a revoked token reconnects forever instead of sending
@@ -352,6 +356,15 @@ export class MemoSyncSocket {
     if (!this.started) return
     if (nextState === "background") {
       this.backgroundedAt = Date.now()
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = null
+      }
+      this.clearConnectTimeout()
+      if (this.ws?.readyState === WebSocket.CONNECTING) {
+        this.detachSocket()
+        this.emitStatus("disconnected")
+      }
       this.stopHeartbeat()
       this.clearPingState()
       return
@@ -383,6 +396,7 @@ export class MemoSyncSocket {
    * network path silently drops. The host answers system.ping immediately, so
    * an idle-open socket that cannot produce a pong is detached and replaced. */
   ensureHealthyConnection(): Promise<void> {
+    if (this.backgroundedAt !== null) return Promise.resolve()
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
       this.reconnectNow(true)
       return Promise.resolve()
@@ -413,8 +427,9 @@ export class MemoSyncSocket {
     const finish = (healthy: boolean) => {
       if (settled) return
       settled = true
+      if (this.pingPromise !== pingPromise) return
       this.clearPingState()
-      if (!healthy && this.ws === targetWs) {
+      if (!healthy && this.ws === targetWs && this.backgroundedAt === null) {
         this.reconnectNow(true)
       }
     }
@@ -427,7 +442,7 @@ export class MemoSyncSocket {
   }
 
   private reconnectNow(force = false) {
-    if (!this.started) return
+    if (!this.started || this.backgroundedAt !== null) return
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -458,7 +473,15 @@ export class MemoSyncSocket {
     const ws = this.ws
     this.ws = null
     if (ws) {
-      ws.onopen = null
+      // Android can deliver an OkHttp onOpen after closing a CONNECTING socket.
+      ws.onopen = ws.readyState === WebSocket.CONNECTING ? () => {
+        ws.onopen = null
+        try {
+          ws.close()
+        } catch {
+          // The native socket may already be closed.
+        }
+      } : null
       ws.onmessage = null
       ws.onclose = null
       ws.onerror = null
@@ -502,7 +525,7 @@ export class MemoSyncSocket {
   }
 
   private scheduleReconnect() {
-    if (!this.started || this.reconnectTimer !== null) return
+    if (!this.started || this.backgroundedAt !== null || this.reconnectTimer !== null) return
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.connect()
@@ -525,14 +548,20 @@ let currentSocket: MemoSyncSocket | null = null
 let currentKey: string | null = null
 
 /** Create (or reuse) the shared socket for a paired host. */
-export function ensureSocket(host: string, port: number, token: string, onUnauthorized?: () => void): MemoSyncSocket {
-  const key = `${host}:${port}:${token}`
+export function ensureSocket(
+  host: string,
+  port: number,
+  token: string,
+  onUnauthorized?: () => void,
+  secure = false,
+): MemoSyncSocket {
+  const key = `${secure ? "https" : "http"}:${host}:${port}:${token}`
   if (currentSocket && currentKey === key) {
     if (onUnauthorized) currentSocket.setUnauthorizedListener(onUnauthorized)
     return currentSocket
   }
   currentSocket?.dispose()
-  const url = `ws://${host}:${port}/ws`
+  const url = `${hostWsUrl(host, port, secure)}/ws`
   currentSocket = new MemoSyncSocket(url, token, onUnauthorized)
   currentKey = key
   currentSocket.start()

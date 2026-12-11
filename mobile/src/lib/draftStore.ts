@@ -4,7 +4,9 @@ import {
   EMPTY_DRAFT_STATE,
   MAX_DRAFT_STORAGE_CHUNKS,
   MAX_SECURE_STORE_DRAFT_BYTES,
+  hashExactString,
   isDraftStateEmpty,
+  mergeHydratedDraftState,
   parsePersistedDraftState,
   registerClientRequestIdGenerator,
   serializePersistedDraftState,
@@ -49,7 +51,10 @@ const MAX_INDEXED_CHATS = 40
 type StoragePlan =
   | { kind: "delete" }
   | { kind: "single"; payload: string }
-  | { kind: "chunked"; chunks: string[]; manifest: string }
+  | { kind: "chunked"; chunks: string[]; length: number; checksum: string }
+
+type ChunkMetadata = { gen: string | null; count: number }
+type ChunkManifest = ChunkMetadata & { length: number; checksum?: string }
 
 const defaultStorageBackend: DraftStorageBackend = {
   getItemAsync: (key) => SecureStore.getItemAsync(key, SECURE_STORE_OPTIONS),
@@ -61,13 +66,16 @@ let storageBackend: DraftStorageBackend = defaultStorageBackend
 
 const memoryDrafts = new Map<string, PersistedDraftState>()
 const mutationVersions = new Map<string, number>()
+const clearVersions = new Map<string, number>()
+const hydrations = new Map<string, Promise<PersistedDraftState | null>>()
 const listeners = new Map<string, Set<(state: PersistedDraftState) => void>>()
 const activeInFlightSends = new Map<string, string>()
 const activeDequeues = new Map<string, Set<string>>()
-const persistedChunkCounts = new Map<string, number>()
+const persistedChunks = new Map<string, ChunkMetadata | null>()
 const keyQueues = new Map<string, Promise<void>>()
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const pendingDebouncedPlans = new Map<string, StoragePlan>()
+let wipeEpoch = 0
+let wipePromise: Promise<void> | null = null
 let indexedChatIdsCache: string[] | null = null
 
 export function secureStoreKeyForDraft(chatId: string): string {
@@ -76,14 +84,14 @@ export function secureStoreKeyForDraft(chatId: string): string {
 }
 
 export function secureStoreChunkKeyForDraft(chatId: string, chunkIndex: number): string {
-  return `${secureStoreKeyForDraft(chatId)}.c${chunkIndex}`
+  return chunkKeyForBaseKey(secureStoreKeyForDraft(chatId), chunkIndex, null)
 }
 
-function chunkKeyForBaseKey(baseKey: string, chunkIndex: number): string {
-  return `${baseKey}.c${chunkIndex}`
+function chunkKeyForBaseKey(baseKey: string, chunkIndex: number, gen: string | null): string {
+  return gen === null ? `${baseKey}.c${chunkIndex}` : `${baseKey}.g${gen}.c${chunkIndex}`
 }
 
-function parseChunkManifest(raw: string | null): { count: number; length: number } | null {
+function parseChunkManifest(raw: string | null): ChunkManifest | null {
   if (!raw) return null
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
@@ -98,9 +106,17 @@ function parseChunkManifest(raw: string | null): { count: number; length: number
       parsed.n <= MAX_DRAFT_STORAGE_CHUNKS &&
       typeof parsed.l === "number" &&
       Number.isInteger(parsed.l) &&
-      parsed.l > 0
+      parsed.l > 0 &&
+      (parsed.g === undefined ||
+        (typeof parsed.g === "string" && /^[a-zA-Z0-9_-]+$/.test(parsed.g) && typeof parsed.h === "string")) &&
+      (parsed.h === undefined || typeof parsed.h === "string")
     ) {
-      return { count: parsed.n, length: parsed.l }
+      return {
+        gen: typeof parsed.g === "string" ? parsed.g : null,
+        count: parsed.n,
+        length: parsed.l,
+        checksum: typeof parsed.h === "string" ? parsed.h : undefined,
+      }
     }
   } catch {
     // Not a chunk manifest.
@@ -108,8 +124,10 @@ function parseChunkManifest(raw: string | null): { count: number; length: number
   return null
 }
 
-function prepareStoragePlan(state: PersistedDraftState | null): StoragePlan {
-  if (!state || isDraftStateEmpty(state)) return { kind: "delete" }
+function prepareStoragePlan(state: PersistedDraftState): StoragePlan
+function prepareStoragePlan(state: PersistedDraftState, requireRecovery: boolean): StoragePlan | null
+function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false): StoragePlan | null {
+  if (isDraftStateEmpty(state)) return { kind: "delete" }
   const full = serializePersistedDraftState(state)
   if (!full) return { kind: "delete" }
   if (utf8ByteLength(full) <= MAX_SECURE_STORE_DRAFT_BYTES) {
@@ -117,20 +135,22 @@ function prepareStoragePlan(state: PersistedDraftState | null): StoragePlan {
   }
   const chunks = splitStringByUtf8Bytes(full, MAX_SECURE_STORE_DRAFT_BYTES)
   if (chunks.length > 0 && chunks.length <= MAX_DRAFT_STORAGE_CHUNKS) {
-    return {
-      kind: "chunked",
-      chunks,
-      manifest: JSON.stringify({ v: "chunks", n: chunks.length, l: full.length }),
-    }
+    return { kind: "chunked", chunks, length: full.length, checksum: hashExactString(full) }
   }
   const compact = serializePersistedDraftStateForStorage(state, MAX_SECURE_STORE_DRAFT_BYTES)
+  if (requireRecovery) {
+    // A compact fallback can omit a large dequeue or even the whole record.
+    // Do not dispatch a command unless its recovery marker actually fits.
+    const recoverable = parsePersistedDraftState(compact)
+    if (!recoverable ||
+        (state.inFlightSend && !recoverable.inFlightSend) ||
+        (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore)) return null
+  }
   return compact ? { kind: "single", payload: compact } : { kind: "delete" }
 }
 
-function bumpVersion(chatId: string): number {
-  const next = (mutationVersions.get(chatId) ?? 0) + 1
-  mutationVersions.set(chatId, next)
-  return next
+function bumpMutationVersion(chatId: string): void {
+  mutationVersions.set(chatId, (mutationVersions.get(chatId) ?? 0) + 1)
 }
 
 function notifyListeners(chatId: string, state: PersistedDraftState): void {
@@ -157,145 +177,148 @@ function enqueueKeyOp<T>(key: string, op: () => Promise<T>): Promise<T> {
   return run
 }
 
-async function readIndexUnlocked(): Promise<string[]> {
-  if (indexedChatIdsCache !== null) return [...indexedChatIdsCache]
+async function readIndexUnlocked(): Promise<readonly string[]> {
+  if (indexedChatIdsCache !== null) return indexedChatIdsCache
+  const raw = await storageBackend.getItemAsync(INDEX_KEY)
   try {
-    const raw = await storageBackend.getItemAsync(INDEX_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) {
         const cleaned = parsed.filter((item): item is string => typeof item === "string" && item.length > 0)
         indexedChatIdsCache = cleaned
-        return [...cleaned]
+        return cleaned
       }
     }
   } catch {
-    // Corrupt or unavailable index — treat as empty.
+    // Corrupt index — treat as empty.
   }
   indexedChatIdsCache = []
-  return []
+  return indexedChatIdsCache
 }
 
-async function detectExistingChunkCountUnlocked(chatId: string, baseKey: string): Promise<number> {
-  const known = persistedChunkCounts.get(chatId)
+async function detectExistingChunksUnlocked(key: string): Promise<ChunkMetadata | null> {
+  const known = persistedChunks.get(key)
   if (known !== undefined) return known
+  const manifest = parseChunkManifest(await storageBackend.getItemAsync(key))
+  persistedChunks.set(key, manifest)
+  return manifest
+}
+
+async function deleteChunkKeysUnlocked(key: string, chunks: ChunkMetadata): Promise<boolean> {
+  let deleted = true
+  for (let i = 0; i < chunks.count; i += 1) {
+    try {
+      await storageBackend.deleteItemAsync(chunkKeyForBaseKey(key, i, chunks.gen))
+    } catch {
+      deleted = false
+    }
+  }
+  return deleted
+}
+
+async function deleteDraftUnlocked(key: string, epoch?: number): Promise<boolean> {
+  if (epoch !== undefined && epoch !== wipeEpoch) return false
   try {
-    const existingRaw = await storageBackend.getItemAsync(baseKey)
-    const manifest = parseChunkManifest(existingRaw)
-    const count = manifest ? manifest.count : 0
-    persistedChunkCounts.set(chatId, count)
-    return count
+    const chunks = await detectExistingChunksUnlocked(key)
+    if (epoch !== undefined && epoch !== wipeEpoch) return false
+    await storageBackend.deleteItemAsync(key)
+    const activeDeleted = !chunks?.gen || await deleteChunkKeysUnlocked(key, chunks)
+    if (activeDeleted) persistedChunks.delete(key)
+    const legacyDeleted = await deleteChunkKeysUnlocked(key, { gen: null, count: MAX_DRAFT_STORAGE_CHUNKS })
+    return activeDeleted && legacyDeleted
   } catch {
-    return 0
+    // Leave the committed chunks intact if removing the base key failed.
+    return false
   }
 }
 
-async function deleteChunkKeysUnlocked(baseKey: string, fromIndex: number, toExclusive: number): Promise<void> {
-  for (let i = fromIndex; i < toExclusive; i += 1) {
+function recordIndexedChat(chatId: string, epoch: number): Promise<boolean> {
+  return enqueueKeyOp(INDEX_KEY, async () => {
+    if (epoch !== wipeEpoch) return false
     try {
-      await storageBackend.deleteItemAsync(chunkKeyForBaseKey(baseKey, i))
-    } catch {
-      // Ignore best-effort chunk cleanup errors.
-    }
-  }
-}
-
-function recordIndexedChat(chatId: string): void {
-  void enqueueKeyOp(INDEX_KEY, async () => {
-    const list = await readIndexUnlocked()
-    const filtered = list.filter((id) => id !== chatId)
-    filtered.push(chatId)
-    const evicted: string[] = []
-    while (filtered.length > MAX_INDEXED_CHATS) {
-      const oldest = filtered.shift()
-      if (oldest) evicted.push(oldest)
-    }
-    indexedChatIdsCache = filtered
-    try {
-      await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(filtered))
-    } catch {
-      // Ignore keychain write failure; memory state remains authoritative.
-    }
-    for (const evictedId of evicted) {
-      const evictedKey = secureStoreKeyForDraft(evictedId)
-      void enqueueKeyOp(evictedKey, async () => {
-        const chunkCount = await detectExistingChunkCountUnlocked(evictedId, evictedKey)
-        try {
-          await storageBackend.deleteItemAsync(evictedKey)
-        } catch {
-          // Ignore best-effort cleanup errors.
-        }
-        await deleteChunkKeysUnlocked(evictedKey, 0, chunkCount)
-        persistedChunkCounts.delete(evictedId)
-      })
-    }
-  })
-}
-
-function removeIndexedChat(chatId: string): void {
-  void enqueueKeyOp(INDEX_KEY, async () => {
-    const list = await readIndexUnlocked()
-    const filtered = list.filter((id) => id !== chatId)
-    if (filtered.length === list.length) return
-    indexedChatIdsCache = filtered
-    try {
-      if (filtered.length === 0) {
-        await storageBackend.deleteItemAsync(INDEX_KEY)
-      } else {
-        await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(filtered))
+      const list = await readIndexUnlocked()
+      if (epoch !== wipeEpoch) return false
+      if (list[list.length - 1] === chatId) return true
+      const next = list.filter((id) => id !== chatId)
+      next.push(chatId)
+      const evicted = next.length > MAX_INDEXED_CHATS ? next.splice(0, next.length - MAX_INDEXED_CHATS) : []
+      await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
+      indexedChatIdsCache = next
+      if (epoch !== wipeEpoch) return false
+      for (const evictedId of evicted) {
+        const key = secureStoreKeyForDraft(evictedId)
+        void enqueueKeyOp(key, async () => {
+          if (!indexedChatIdsCache?.includes(evictedId)) await deleteDraftUnlocked(key, epoch)
+        })
       }
+      return true
     } catch {
-      // Ignore best-effort index cleanup errors.
+      return false
     }
   })
 }
 
-function enqueueDiskWrite(chatId: string, plan: StoragePlan): void {
+async function enqueueDiskWrite(chatId: string, plan: StoragePlan, epoch = wipeEpoch): Promise<boolean> {
+  if (wipePromise) await wipePromise
+  if (epoch !== wipeEpoch) return false
   const key = secureStoreKeyForDraft(chatId)
   if (plan.kind === "delete") {
-    void enqueueKeyOp(key, async () => {
-      const prevChunks = await detectExistingChunkCountUnlocked(chatId, key)
+    const deleted = enqueueKeyOp(key, () => deleteDraftUnlocked(key, epoch))
+    return enqueueKeyOp(INDEX_KEY, async () => {
+      if (!(await deleted) || epoch !== wipeEpoch) return false
       try {
-        await storageBackend.deleteItemAsync(key)
+        const list = await readIndexUnlocked()
+        if (epoch !== wipeEpoch) return false
+        const next = list.filter((id) => id !== chatId)
+        if (next.length === list.length) return true
+        if (next.length > 0) await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
+        else await storageBackend.deleteItemAsync(INDEX_KEY)
+        indexedChatIdsCache = next
+        return epoch === wipeEpoch
       } catch {
-        // Ignore keychain hiccups.
+        return false
       }
-      await deleteChunkKeysUnlocked(key, 0, prevChunks)
-      persistedChunkCounts.delete(chatId)
     })
-    removeIndexedChat(chatId)
-    return
   }
-  if (plan.kind === "single") {
-    void enqueueKeyOp(key, async () => {
-      const prevChunks = await detectExistingChunkCountUnlocked(chatId, key)
-      try {
-        await storageBackend.setItemAsync(key, plan.payload)
-      } catch {
-        // Ignore keychain hiccups; in-memory copy remains live.
-        return
-      }
-      await deleteChunkKeysUnlocked(key, 0, prevChunks)
-      persistedChunkCounts.set(chatId, 0)
-    })
-    recordIndexedChat(chatId)
-    return
-  }
-  void enqueueKeyOp(key, async () => {
-    const prevChunks = await detectExistingChunkCountUnlocked(chatId, key)
+
+  // Register the key before writing draft data so a restart can still find it for wipe.
+  const indexed = recordIndexedChat(chatId, epoch)
+  return enqueueKeyOp(key, async () => {
+    if (!(await indexed) || epoch !== wipeEpoch) return false
+    let pending: ChunkMetadata | null = null
     try {
-      for (let i = 0; i < plan.chunks.length; i += 1) {
-        await storageBackend.setItemAsync(chunkKeyForBaseKey(key, i), plan.chunks[i]!)
+      const previous = await detectExistingChunksUnlocked(key)
+      if (epoch !== wipeEpoch) return false
+      if (plan.kind === "single") {
+        await storageBackend.setItemAsync(key, plan.payload)
+        persistedChunks.set(key, null)
+      } else {
+        const gen = Crypto.randomUUID()
+        pending = { gen, count: 0 }
+        for (const chunk of plan.chunks) {
+          if (epoch !== wipeEpoch) {
+            await deleteChunkKeysUnlocked(key, pending)
+            return false
+          }
+          await storageBackend.setItemAsync(chunkKeyForBaseKey(key, pending.count++, gen), chunk)
+        }
+        if (epoch !== wipeEpoch) {
+          await deleteChunkKeysUnlocked(key, pending)
+          return false
+        }
+        await storageBackend.setItemAsync(key, JSON.stringify({
+          v: "chunks", g: gen, n: pending.count, l: plan.length, h: plan.checksum,
+        }))
+        persistedChunks.set(key, pending)
+        pending = null
       }
-      await storageBackend.setItemAsync(key, plan.manifest)
+      if (previous) await deleteChunkKeysUnlocked(key, previous)
+      return epoch === wipeEpoch
     } catch {
-      // Ignore keychain hiccups; in-memory copy remains live.
-      return
+      if (pending) await deleteChunkKeysUnlocked(key, pending)
+      return false
     }
-    await deleteChunkKeysUnlocked(key, plan.chunks.length, prevChunks)
-    persistedChunkCounts.set(chatId, plan.chunks.length)
   })
-  recordIndexedChat(chatId)
 }
 
 function cancelDebounce(chatId: string): void {
@@ -304,7 +327,6 @@ function cancelDebounce(chatId: string): void {
     clearTimeout(timer)
     debounceTimers.delete(chatId)
   }
-  pendingDebouncedPlans.delete(chatId)
 }
 
 export function subscribeDraftState(
@@ -372,43 +394,70 @@ export function getCachedDraftState(chatId: string): PersistedDraftState | null 
 export async function loadPersistedDraftState(chatId: string): Promise<PersistedDraftState | null> {
   const cached = memoryDrafts.get(chatId)
   if (cached) return cached
-  const versionAtStart = mutationVersions.get(chatId) ?? 0
+  const currentLoad = hydrations.get(chatId)
+  if (currentLoad) return currentLoad
+  const epoch = wipeEpoch
+  const clearVersion = clearVersions.get(chatId)
+  const version = mutationVersions.get(chatId)
   const key = secureStoreKeyForDraft(chatId)
-  try {
-    const rawPayload = await enqueueKeyOp(key, async () => {
-      const baseRaw = await storageBackend.getItemAsync(key)
-      if (!baseRaw) {
-        persistedChunkCounts.set(chatId, 0)
-        return null
-      }
-      const manifest = parseChunkManifest(baseRaw)
-      if (!manifest) {
-        persistedChunkCounts.set(chatId, 0)
-        return baseRaw
-      }
-      persistedChunkCounts.set(chatId, manifest.count)
-      const parts: string[] = []
-      for (let i = 0; i < manifest.count; i += 1) {
-        const part = await storageBackend.getItemAsync(chunkKeyForBaseKey(key, i))
-        if (part === null) return null
-        parts.push(part)
-      }
-      const joined = parts.join("")
-      return joined.length === manifest.length ? joined : null
-    })
-    // If a save or clear ran while reading Keychain, never clobber the newer state.
-    if ((mutationVersions.get(chatId) ?? 0) !== versionAtStart) {
-      return memoryDrafts.get(chatId) ?? null
+  const invalidated = () => epoch !== wipeEpoch || clearVersion !== clearVersions.get(chatId)
+  const load = async () => {
+    if (wipePromise) await wipePromise
+    if (invalidated()) return memoryDrafts.get(chatId) ?? null
+    let raw: string | null = null
+    try {
+      raw = await enqueueKeyOp(key, async () => {
+        if (invalidated()) return null
+        const base = await storageBackend.getItemAsync(key)
+        if (invalidated()) return null
+        const manifest = parseChunkManifest(base)
+        persistedChunks.set(key, manifest)
+        if (!manifest) return base
+        const parts: string[] = []
+        for (let i = 0; i < manifest.count; i += 1) {
+          const part = await storageBackend.getItemAsync(chunkKeyForBaseKey(key, i, manifest.gen))
+          if (part === null || invalidated()) return null
+          parts.push(part)
+        }
+        const joined = parts.join("")
+        return joined.length === manifest.length &&
+          (manifest.checksum === undefined || manifest.checksum === hashExactString(joined)) ? joined : null
+      })
+    } catch {
+      // Unavailable or corrupt Keychain entry — leave the live draft alone.
     }
-    const parsed = parsePersistedDraftState(rawPayload)
-    if (parsed) {
+    if (invalidated()) return memoryDrafts.get(chatId) ?? null
+    const parsed = parsePersistedDraftState(raw)
+    if (!parsed) return memoryDrafts.get(chatId) ?? null
+    if (version === mutationVersions.get(chatId)) {
       memoryDrafts.set(chatId, parsed)
       return parsed
     }
-  } catch {
-    // Keychain unavailable or corrupt entry — degrade to empty draft.
+    const live = memoryDrafts.get(chatId) ?? EMPTY_DRAFT_STATE
+    const merged = mergeHydratedDraftState(live, parsed, {
+      inFlightActive: isInFlightSendActive(chatId),
+      dequeueActive: Boolean(parsed.pendingDequeueRestore && isDequeueActive(chatId, parsed.pendingDequeueRestore.queuedMessageId)),
+    })
+    if (merged !== live) savePersistedDraftState(chatId, merged)
+    return memoryDrafts.get(chatId) ?? null
   }
-  return null
+  const pending = load().finally(() => {
+    if (hydrations.get(chatId) === pending) hydrations.delete(chatId)
+  })
+  hydrations.set(chatId, pending)
+  return pending
+}
+
+function saveDraftStateImmediately(chatId: string, state: PersistedDraftState, requireRecovery = false): Promise<boolean> {
+  bumpMutationVersion(chatId)
+  cancelDebounce(chatId)
+  const empty = isDraftStateEmpty(state)
+  if (empty) memoryDrafts.delete(chatId)
+  else memoryDrafts.set(chatId, state)
+  const plan = prepareStoragePlan(state, requireRecovery)
+  const write = plan ? enqueueDiskWrite(chatId, plan) : Promise.resolve(false)
+  notifyListeners(chatId, empty ? EMPTY_DRAFT_STATE : state)
+  return write
 }
 
 export function savePersistedDraftState(
@@ -416,34 +465,21 @@ export function savePersistedDraftState(
   state: PersistedDraftState,
   options?: { immediate?: boolean },
 ): void {
-  const immediate = options?.immediate !== false
-  bumpVersion(chatId)
-  if (isDraftStateEmpty(state)) {
-    cancelDebounce(chatId)
-    memoryDrafts.delete(chatId)
-    enqueueDiskWrite(chatId, { kind: "delete" })
-    notifyListeners(chatId, EMPTY_DRAFT_STATE)
+  if (options?.immediate !== false || isDraftStateEmpty(state)) {
+    void saveDraftStateImmediately(chatId, state)
     return
   }
+  bumpMutationVersion(chatId)
   memoryDrafts.set(chatId, state)
-  const plan = prepareStoragePlan(state)
-  notifyListeners(chatId, state)
-  if (immediate) {
-    cancelDebounce(chatId)
-    enqueueDiskWrite(chatId, plan)
-    return
-  }
-  pendingDebouncedPlans.set(chatId, plan)
-  const existingTimer = debounceTimers.get(chatId)
-  if (existingTimer) clearTimeout(existingTimer)
+  cancelDebounce(chatId)
+  const epoch = wipeEpoch
   const timer = setTimeout(() => {
-    if (debounceTimers.get(chatId) !== timer) return
+    if (debounceTimers.get(chatId) !== timer || epoch !== wipeEpoch) return
     debounceTimers.delete(chatId)
-    const pendingPlan = pendingDebouncedPlans.get(chatId) ?? { kind: "delete" as const }
-    pendingDebouncedPlans.delete(chatId)
-    enqueueDiskWrite(chatId, pendingPlan)
+    void enqueueDiskWrite(chatId, prepareStoragePlan(state), epoch)
   }, KEYSTROKE_DEBOUNCE_MS)
   debounceTimers.set(chatId, timer)
+  notifyListeners(chatId, state)
 }
 
 /** Update draft state atomically against the live store entry (safe from
@@ -460,74 +496,70 @@ export function updatePersistedDraftState(
   return next
 }
 
+/** Publish the RAM update immediately and confirm that the recovery state reached SecureStore. */
+export async function updatePersistedDraftStateDurable(
+  chatId: string,
+  updater: (current: PersistedDraftState) => PersistedDraftState,
+): Promise<{ state: PersistedDraftState; persisted: boolean }> {
+  const epoch = wipeEpoch
+  const state = updater(memoryDrafts.get(chatId) ?? EMPTY_DRAFT_STATE)
+  const persisted = await saveDraftStateImmediately(chatId, state, true)
+  return { state, persisted: persisted && epoch === wipeEpoch }
+}
+
 export function flushPersistedDraftState(chatId: string): void {
-  const timer = debounceTimers.get(chatId)
-  if (!timer) return
-  clearTimeout(timer)
-  debounceTimers.delete(chatId)
-  const pendingPlan = pendingDebouncedPlans.get(chatId) ?? { kind: "delete" as const }
-  pendingDebouncedPlans.delete(chatId)
-  enqueueDiskWrite(chatId, pendingPlan)
+  if (!debounceTimers.has(chatId)) return
+  cancelDebounce(chatId)
+  void enqueueDiskWrite(chatId, prepareStoragePlan(memoryDrafts.get(chatId) ?? EMPTY_DRAFT_STATE))
 }
 
 export function clearPersistedDraftState(chatId: string): void {
-  bumpVersion(chatId)
-  cancelDebounce(chatId)
-  memoryDrafts.delete(chatId)
-  enqueueDiskWrite(chatId, { kind: "delete" })
-  notifyListeners(chatId, EMPTY_DRAFT_STATE)
+  clearVersions.set(chatId, (clearVersions.get(chatId) ?? 0) + 1)
+  hydrations.delete(chatId)
+  void saveDraftStateImmediately(chatId, EMPTY_DRAFT_STATE)
 }
 
 /** Purge every draft, chunk, and retry key from RAM and OS Keychain (e.g. on device unpair). */
 export async function clearAllPersistedDrafts(): Promise<void> {
-  for (const chatId of [...debounceTimers.keys()]) {
-    cancelDebounce(chatId)
+  wipeEpoch += 1
+  for (const chatId of debounceTimers.keys()) cancelDebounce(chatId)
+  const chatIds = new Set<string>([...memoryDrafts.keys(), ...listeners.keys(), ...(indexedChatIdsCache ?? [])])
+  const keys = new Set(persistedChunks.keys())
+  for (const chatId of chatIds) keys.add(secureStoreKeyForDraft(chatId))
+  for (const key of keyQueues.keys()) {
+    if (key !== INDEX_KEY) keys.add(key)
   }
-  const chatIdsToClear = new Set<string>([
-    ...memoryDrafts.keys(),
-    ...listeners.keys(),
-    ...activeInFlightSends.keys(),
-    ...activeDequeues.keys(),
-    ...persistedChunkCounts.keys(),
-  ])
-  memoryDrafts.clear()
-  activeInFlightSends.clear()
-  activeDequeues.clear()
-  persistedChunkCounts.clear()
 
-  const persistedIds = await enqueueKeyOp(INDEX_KEY, async () => {
-    const ids = await readIndexUnlocked()
-    indexedChatIdsCache = []
+  // Wait out native writes already in progress. New operations wait on this
+  // wipe outside the key queues, so they cannot overtake the deletes.
+  const wipe = Promise.all([...keyQueues.values(), wipePromise]).then(async () => {
+    let readIndex = false
+    try {
+      for (const chatId of await readIndexUnlocked()) keys.add(secureStoreKeyForDraft(chatId))
+      readIndex = true
+    } catch {
+      // Still purge every known draft if the index is unavailable.
+    }
+    const deleted = await Promise.all([...keys].map((key) => deleteDraftUnlocked(key)))
+    if (!readIndex || deleted.includes(false)) return
     try {
       await storageBackend.deleteItemAsync(INDEX_KEY)
+      indexedChatIdsCache = []
     } catch {
-      // Ignore best-effort keychain delete failure.
+      // Keep the index available for another cleanup attempt.
     }
-    return ids
+  }).finally(() => {
+    if (wipePromise === wipe) wipePromise = null
   })
-
-  for (const chatId of persistedIds) {
-    chatIdsToClear.add(chatId)
-  }
-
-  for (const chatId of chatIdsToClear) {
-    bumpVersion(chatId)
-    notifyListeners(chatId, EMPTY_DRAFT_STATE)
-  }
-
-  await Promise.all(
-    [...chatIdsToClear].map((chatId) => {
-      const key = secureStoreKeyForDraft(chatId)
-      return enqueueKeyOp(key, async () => {
-        try {
-          await storageBackend.deleteItemAsync(key)
-        } catch {
-          // Ignore individual keychain delete failures.
-        }
-        await deleteChunkKeysUnlocked(key, 0, MAX_DRAFT_STORAGE_CHUNKS)
-      })
-    }),
-  )
+  wipePromise = wipe
+  memoryDrafts.clear()
+  mutationVersions.clear()
+  clearVersions.clear()
+  hydrations.clear()
+  activeInFlightSends.clear()
+  activeDequeues.clear()
+  for (const chatId of chatIds) notifyListeners(chatId, EMPTY_DRAFT_STATE)
+  await wipe
 }
 
 /** Flush any debounced writes and wait for all queued storage operations to settle. */
@@ -535,6 +567,7 @@ export async function flushAllDraftWrites(): Promise<void> {
   for (const chatId of [...debounceTimers.keys()]) {
     flushPersistedDraftState(chatId)
   }
+  if (wipePromise) await wipePromise
   while (keyQueues.size > 0) {
     await Promise.all([...keyQueues.values()])
   }
@@ -542,15 +575,19 @@ export async function flushAllDraftWrites(): Promise<void> {
 
 /** Test-only hook to swap the storage backend and reset module caches. */
 export function setDraftStorageBackendForTesting(backend?: DraftStorageBackend): void {
+  wipeEpoch += 1
+  wipePromise = null
   for (const chatId of [...debounceTimers.keys()]) {
     cancelDebounce(chatId)
   }
   memoryDrafts.clear()
   mutationVersions.clear()
+  clearVersions.clear()
+  hydrations.clear()
   listeners.clear()
   activeInFlightSends.clear()
   activeDequeues.clear()
-  persistedChunkCounts.clear()
+  persistedChunks.clear()
   keyQueues.clear()
   indexedChatIdsCache = null
   storageBackend = backend ?? defaultStorageBackend
