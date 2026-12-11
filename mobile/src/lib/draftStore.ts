@@ -150,7 +150,7 @@ function planOverPriorDraft(
   diskPayload: string | null,
 ): DraftWritePlan | "delete" | "retained" | "failed" {
   const disk = parsePersistedDraftState(diskPayload)
-  const draft = disk?.draft ?? ""
+  const draft = state.draft ? (disk?.draft ?? "") : ""
   const priorRetry = disk?.pendingRetry
   const matchingPriorRetry = draft && !state.pendingRetry && priorRetry &&
     (!priorRetry.content || priorRetry.content === draft.trim()) ? priorRetry : null
@@ -168,7 +168,11 @@ function planOverPriorDraft(
     if (plan) return plan
   }
 
-  // If the previous text and current recovery cannot fit together, prioritize recovery.
+  // Never silently erase a previously saved draft to make room for a new
+  // durable recovery marker: refuse the destructive operation so both the
+  // saved draft and the host queue row remain intact until the user shrinks
+  // or clears the draft.
+  if (requireRecovery && draft) return "failed"
   if (draft) {
     const recoveryPayload = serializePersistedDraftState({ ...state, draft: "" })
     if (recoveryPayload) {

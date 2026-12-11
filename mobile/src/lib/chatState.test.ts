@@ -1266,6 +1266,52 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("refuses restorative dequeue replace when prior saved draft and command cannot fit together", async () => {
+    const chatId = "chat-restore-budget"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const saved = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(14_000))
+    const largeExpiredCommand: QueuedChatMessage = {
+      id: "q-large-expired",
+      content: `/review ${"c".repeat(1_592)}`,
+      attachments: [],
+      createdAt: 1,
+      rejection: "stale_native_command",
+    }
+    let dequeueCalls = 0
+    let reportedError: string | null = null
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, saved)
+      await store.flushAllDraftWrites()
+      await actions.performQueuedMessageDequeueAction({
+        chatId,
+        message: largeExpiredCommand,
+        mode: "replace",
+        socket: {
+          command: async <T = unknown>() => {
+            dequeueCalls += 1
+            return {} as T
+          },
+        },
+        getLatestSnapshot: () => null,
+        isMounted: () => true,
+        onError: (msg) => {
+          reportedError = msg
+        },
+      })
+      await store.flushAllDraftWrites()
+      expect(dequeueCalls).toBe(0)
+      expect(reportedError).toBe("Could not save restore state on this device. Message was not removed — try again.")
+
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(saved)
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
   test("an interrupted same-length three-chunk replacement leaves the previous draft readable", async () => {
     const chatId = "chat-chunks"
     const key = store.secureStoreKeyForDraft(chatId)

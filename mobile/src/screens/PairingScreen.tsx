@@ -123,20 +123,16 @@ export function PairingScreen() {
       showTarget(parsedUri)
       return
     }
-    const scheme = /^https?:\/\//i
-    if (
-      scheme.test(value.trim()) &&
-      (!scheme.test(hostInput.trim()) || stripEmbeddedPortFromHostInput(value) !== value)
-    ) {
-      const parsedUrl = normalizeHostInput(value, "")
-      if (parsedUrl) {
-        showTarget(parsedUrl)
-        return
-      }
-    }
     setHostInput(value)
-  }, [hostInput, showTarget])
+  }, [showTarget])
 
+  const handleHostEndEditing = useCallback(() => {
+    const trimmed = hostInput.trim()
+    if (!trimmed) return
+    if (!/^https?:\/\//i.test(trimmed) && stripEmbeddedPortFromHostInput(trimmed) === trimmed) return
+    const parsed = normalizeHostInput(hostInput, portInput)
+    if (parsed) showTarget(parsed)
+  }, [hostInput, portInput, showTarget])
   const handlePortChange = useCallback((value: string) => {
     setPortInput(value)
     setHostInput(stripEmbeddedPortFromHostInput)
@@ -468,6 +464,7 @@ export function PairingScreen() {
                   <PairingInput
                     value={hostInput}
                     onChangeText={handleHostChange}
+                    onEndEditing={handleHostEndEditing}
                     placeholder="192.168.1.20"
                     keyboardType="url"
                     editable={phase.kind !== "connecting"}
@@ -548,6 +545,7 @@ function FieldLabel({ label, colors }: { label: string; colors: Colors }) {
 function PairingInput(props: {
   value: string
   onChangeText: (value: string) => void
+  onEndEditing?: () => void
   placeholder: string
   editable: boolean
   keyboardType?: "url" | "number-pad" | "default"
@@ -558,8 +556,8 @@ function PairingInput(props: {
     <TextInput
       value={props.value}
       onChangeText={props.onChangeText}
+      onEndEditing={props.onEndEditing}
       placeholder={props.placeholder}
-      placeholderTextColor={props.colors.mutedIcon}
       autoCapitalize={props.autoCapitalize ?? "none"}
       autoCorrect={false}
       editable={props.editable}
