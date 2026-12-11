@@ -151,6 +151,18 @@ export function normalizeHostInput(hostInput: string, portInput: string): Pairin
   return { host: unbracketHost(host), port, secure }
 }
 
+/** Leave bare IPv6 and invalid inputs alone; only remove a validated port. */
+export function stripEmbeddedPortFromHostInput(hostInput: string): string {
+  // Match only the shape of a port delimiter. In particular, a bare IPv6
+  // literal cannot match; normalizeHostInput validates the entire authority.
+  const authority = hostInput.trim().match(/^(https?:\/\/)?(?:\[[^\]]+\]|[^:/]+):\d+\/?$/i)
+  if (!authority) return hostInput
+  const target = normalizeHostInput(hostInput, "")
+  if (!target) return hostInput
+  const scheme = authority[1]
+  return scheme ? `${scheme}${formatHostForUrl(target.host)}` : target.host
+}
+
 /** 12-char codes display grouped `XXXX-XXXX-XXXX`. */
 export function formatPairingCode(code: string): string {
   const clean = code.replace(/[\s-]/g, "").toUpperCase()

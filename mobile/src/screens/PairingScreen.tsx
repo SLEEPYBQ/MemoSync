@@ -27,6 +27,7 @@ import {
   normalizeHostInput,
   PairingStatusRequestError,
   parsePairingUri,
+  stripEmbeddedPortFromHostInput,
 } from "../lib/pairing"
 import { useHostStore } from "../lib/hostStore"
 import type { PairingStatusResponse } from "../types"
@@ -122,7 +123,11 @@ export function PairingScreen() {
       showTarget(parsedUri)
       return
     }
-    if (value.length > hostInput.length + 1 && /^https?:\/\//i.test(value.trim())) {
+    const scheme = /^https?:\/\//i
+    if (
+      scheme.test(value.trim()) &&
+      (!scheme.test(hostInput.trim()) || stripEmbeddedPortFromHostInput(value) !== value)
+    ) {
       const parsedUrl = normalizeHostInput(value, "")
       if (parsedUrl) {
         showTarget(parsedUrl)
@@ -131,6 +136,11 @@ export function PairingScreen() {
     }
     setHostInput(value)
   }, [hostInput, showTarget])
+
+  const handlePortChange = useCallback((value: string) => {
+    setPortInput(value)
+    setHostInput(stripEmbeddedPortFromHostInput)
+  }, [])
 
   // -- QR scanning ------------------------------------------------------------
 
@@ -468,7 +478,7 @@ export function PairingScreen() {
                   <FieldLabel label="Port" colors={colors} />
                   <PairingInput
                     value={portInput}
-                    onChangeText={setPortInput}
+                    onChangeText={handlePortChange}
                     placeholder="4040"
                     keyboardType="number-pad"
                     editable={phase.kind !== "connecting"}

@@ -9,6 +9,7 @@ import {
   hostWsUrl,
   normalizeHostInput,
   parsePairingUri,
+  stripEmbeddedPortFromHostInput,
 } from "./pairing"
 
 const appStateListeners = new Set<(state: AppStateStatus) => void>()
@@ -84,6 +85,23 @@ describe("pairing targets", () => {
     expect(normalizeHostInput("https://host.test:8443/", "65536")).toEqual({ host: "host.test", port: 8443, secure: true })
     expect(normalizeHostInput("https://host.test:8443/", "4040")).toEqual({ host: "host.test", port: 8443, secure: true })
     expect(normalizeHostInput("host.test", "4040")).toEqual({ host: "host.test", port: 4040, secure: false })
+  })
+
+  test.each([
+    ["https://host.test:8443", "https://host.test"],
+    ["http://host.test:8080/", "http://host.test"],
+    ["http://host.test/", "http://host.test/"],
+    ["https://host.test", "https://host.test"],
+    ["192.0.2.20:4040", "192.0.2.20"],
+    ["[::1]:4040", "::1"],
+    ["https://[::1]:8443", "https://[::1]"],
+    ["::1", "::1"],
+    ["2001:db8::4040", "2001:db8::4040"],
+    ["https://user@host.test:8443", "https://user@host.test:8443"],
+    ["https://host.test:65536", "https://host.test:65536"],
+    ["not a host", "not a host"],
+  ])("strips only a valid embedded port from %s", (input, expected) => {
+    expect(stripEmbeddedPortFromHostInput(input)).toBe(expected)
   })
 
   test("only the default port of the selected transport is omitted", () => {

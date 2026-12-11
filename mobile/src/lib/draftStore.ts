@@ -54,7 +54,7 @@ type DraftWritePlan =
 
 type StoragePlan = DraftWritePlan
   | { kind: "delete" }
-  | { kind: "preserve_draft_clear_recovery" }
+  | { kind: "merge_over_prior_draft"; state: PersistedDraftState; requireRecovery: boolean }
 
 type ChunkMetadata = { gen: string | null; count: number }
 type ChunkManifest = ChunkMetadata & { length: number; checksum?: string }
@@ -127,27 +127,62 @@ function parseChunkManifest(raw: string | null): ChunkManifest | null {
   return null
 }
 
+function planForStorable(payload: string): DraftWritePlan | null {
+  const bytes = utf8ByteLength(payload)
+  if (bytes <= MAX_SECURE_STORE_DRAFT_BYTES) return { kind: "single", payload }
+  if (bytes > MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS) return null
+  const chunks = splitStringByUtf8Bytes(payload, MAX_SECURE_STORE_DRAFT_BYTES)
+  return chunks.length > MAX_DRAFT_STORAGE_CHUNKS
+    ? null
+    : { kind: "chunked", chunks, length: payload.length, checksum: hashExactString(payload) }
+}
+
 function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false): StoragePlan | null {
   if (isDraftStateEmpty(state)) return { kind: "delete" }
-  const full = serializePersistedDraftState(state)
-  if (!full) return null
-  if (utf8ByteLength(full) <= MAX_SECURE_STORE_DRAFT_BYTES) {
-    return { kind: "single", payload: full }
+  const payload = serializePersistedDraftState(state)
+  if (!payload) return null
+  return planForStorable(payload) ?? { kind: "merge_over_prior_draft", state, requireRecovery }
+}
+
+function planOverPriorDraft(
+  state: PersistedDraftState,
+  requireRecovery: boolean,
+  diskPayload: string | null,
+): DraftWritePlan | "delete" | "retained" | "failed" {
+  const disk = parsePersistedDraftState(diskPayload)
+  const draft = disk?.draft ?? ""
+  const priorRetry = disk?.pendingRetry
+  const matchingPriorRetry = draft && !state.pendingRetry && priorRetry &&
+    (!priorRetry.content || priorRetry.content === draft.trim()) ? priorRetry : null
+  const merged: PersistedDraftState = {
+    ...state,
+    draft,
+    pendingRetry: state.pendingRetry ?? matchingPriorRetry,
+    sendError: state.sendError ?? (matchingPriorRetry ? disk?.sendError ?? null : null),
   }
-  const chunks = splitStringByUtf8Bytes(full, MAX_SECURE_STORE_DRAFT_BYTES)
-  if (chunks.length > 0 && chunks.length <= MAX_DRAFT_STORAGE_CHUNKS) {
-    return { kind: "chunked", chunks, length: full.length, checksum: hashExactString(full) }
+  if (isDraftStateEmpty(merged)) return requireRecovery ? "failed" : "delete"
+  const mergedPayload = serializePersistedDraftState(merged)
+  if (mergedPayload) {
+    if (!requireRecovery && mergedPayload === diskPayload) return "retained"
+    const plan = planForStorable(mergedPayload)
+    if (plan) return plan
   }
+
+  // If the previous text and current recovery cannot fit together, prioritize recovery.
+  if (draft) {
+    const recoveryPayload = serializePersistedDraftState({ ...state, draft: "" })
+    if (recoveryPayload) {
+      const plan = planForStorable(recoveryPayload)
+      if (plan) return plan
+    }
+  }
+
   const compact = serializePersistedDraftStateForStorage(state, MAX_SECURE_STORE_DRAFT_BYTES)
-  const hasActiveRecovery = state.inFlightSend || state.pendingDequeueRestore
-  if (!compact) {
-    return requireRecovery || hasActiveRecovery ? null : { kind: "preserve_draft_clear_recovery" }
-  }
-  if (hasActiveRecovery) {
-    // Keep the last durable recovery record if this compact write cannot represent it.
-    const recoverable = parsePersistedDraftState(compact)
-    if ((state.inFlightSend && !recoverable?.inFlightSend) ||
-        (state.pendingDequeueRestore && !recoverable?.pendingDequeueRestore)) return null
+  const recoverable = parsePersistedDraftState(compact)
+  if (!compact || !recoverable ||
+      (state.inFlightSend && !recoverable.inFlightSend) ||
+      (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore)) {
+    return requireRecovery ? "failed" : "retained"
   }
   return { kind: "single", payload: compact }
 }
@@ -289,78 +324,84 @@ async function writeDraftUnlocked(key: string, plan: DraftWritePlan, epoch: numb
   }
 }
 
-function recordIndexedChat(chatId: string, epoch: number): Promise<boolean> {
-  return enqueueKeyOp(INDEX_KEY, async () => {
+async function recordIndexedChatUnlocked(chatId: string, epoch: number): Promise<boolean> {
+  if (epoch !== wipeEpoch) return false
+  try {
+    const list = await readIndexUnlocked()
     if (epoch !== wipeEpoch) return false
-    try {
-      const list = await readIndexUnlocked()
-      if (epoch !== wipeEpoch) return false
-      if (list[list.length - 1] === chatId) return true
-      const next = list.filter((id) => id !== chatId)
-      next.push(chatId)
-      const evicted = next.length > MAX_INDEXED_CHATS ? next.splice(0, next.length - MAX_INDEXED_CHATS) : []
-      await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
-      indexedChatIdsCache = next
-      if (epoch !== wipeEpoch) return false
-      for (const evictedId of evicted) {
-        const key = secureStoreKeyForDraft(evictedId)
-        void enqueueKeyOp(key, async () => {
-          if (!indexedChatIdsCache?.includes(evictedId)) await deleteDraftUnlocked(key, epoch)
-        })
-      }
-      return true
-    } catch {
-      return false
+    if (list[list.length - 1] === chatId) return true
+    const next = list.filter((id) => id !== chatId)
+    next.push(chatId)
+    const evicted = next.length > MAX_INDEXED_CHATS ? next.splice(0, next.length - MAX_INDEXED_CHATS) : []
+    await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
+    indexedChatIdsCache = next
+    if (epoch !== wipeEpoch) return false
+    for (const evictedId of evicted) {
+      const key = secureStoreKeyForDraft(evictedId)
+      void enqueueKeyOp(key, async () => {
+        if (!indexedChatIdsCache?.includes(evictedId)) await deleteDraftUnlocked(key, epoch)
+      })
     }
-  })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function removeIndexedChatUnlocked(chatId: string, epoch: number): Promise<boolean> {
+  try {
+    const list = await readIndexUnlocked()
+    if (epoch !== wipeEpoch) return false
+    const next = list.filter((id) => id !== chatId)
+    if (next.length === list.length) return true
+    if (next.length > 0) await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
+    else await storageBackend.deleteItemAsync(INDEX_KEY)
+    indexedChatIdsCache = next
+    return epoch === wipeEpoch
+  } catch {
+    return false
+  }
 }
 
 async function enqueueDiskWrite(chatId: string, plan: StoragePlan, epoch = wipeEpoch): Promise<boolean> {
   if (wipePromise) await wipePromise
   if (epoch !== wipeEpoch) return false
   const key = secureStoreKeyForDraft(chatId)
-  if (plan.kind === "delete" || plan.kind === "preserve_draft_clear_recovery") {
-    const result = enqueueKeyOp(key, async () => {
+  if (plan.kind === "delete" || plan.kind === "merge_over_prior_draft") {
+    // Queue the read/possible delete, then the index update, then the possible write.
+    // The first key operation never waits on the index; the second holds the
+    // write's place in the key queue without letting a later edit overtake it.
+    const resolved = enqueueKeyOp(key, async () => {
       if (epoch !== wipeEpoch) return "failed"
-      if (plan.kind === "preserve_draft_clear_recovery") {
+      if (plan.kind === "merge_over_prior_draft") {
         try {
-          const disk = parsePersistedDraftState(await readDraftPayloadUnlocked(key, () => epoch !== wipeEpoch))
+          const raw = await readDraftPayloadUnlocked(key, () => epoch !== wipeEpoch)
           if (epoch !== wipeEpoch) return "failed"
-          if (!disk || (!disk.inFlightSend && !disk.pendingRetry && !disk.pendingRestoredCommand &&
-              !disk.pendingRestoredCommandRetry && !disk.pendingDequeueRestore && !disk.sendError)) return "retained"
-          if (disk.draft) {
-            const cleaned = prepareStoragePlan({ ...EMPTY_DRAFT_STATE, draft: disk.draft })
-            if (cleaned?.kind !== "single" && cleaned?.kind !== "chunked") return "failed"
-            return await writeDraftUnlocked(key, cleaned, epoch) ? "retained" : "failed"
-          }
+          const outcome = planOverPriorDraft(plan.state, plan.requireRecovery, raw)
+          if (outcome !== "delete") return outcome
         } catch {
           return "failed"
         }
       }
       return await deleteDraftUnlocked(key, epoch) ? "deleted" : "failed"
     })
-    return enqueueKeyOp(INDEX_KEY, async () => {
-      const outcome = await result
+    const indexReady = enqueueKeyOp(INDEX_KEY, async () => {
+      const outcome = await resolved
       if (outcome === "failed" || epoch !== wipeEpoch) return false
       if (outcome === "retained") return true
-      // Only remove the index entry when the saved draft was actually deleted.
-      try {
-        const list = await readIndexUnlocked()
-        if (epoch !== wipeEpoch) return false
-        const next = list.filter((id) => id !== chatId)
-        if (next.length === list.length) return true
-        if (next.length > 0) await storageBackend.setItemAsync(INDEX_KEY, JSON.stringify(next))
-        else await storageBackend.deleteItemAsync(INDEX_KEY)
-        indexedChatIdsCache = next
-        return epoch === wipeEpoch
-      } catch {
-        return false
-      }
+      if (outcome === "deleted") return removeIndexedChatUnlocked(chatId, epoch)
+      return recordIndexedChatUnlocked(chatId, epoch)
+    })
+    if (plan.kind === "delete") return indexReady
+    return enqueueKeyOp(key, async () => {
+      if (!(await indexReady) || epoch !== wipeEpoch) return false
+      const outcome = await resolved
+      return typeof outcome === "string" || writeDraftUnlocked(key, outcome, epoch)
     })
   }
 
   // Register the key before writing draft data so a restart can still find it for wipe.
-  const indexed = recordIndexedChat(chatId, epoch)
+  const indexed = enqueueKeyOp(INDEX_KEY, () => recordIndexedChatUnlocked(chatId, epoch))
   return enqueueKeyOp(key, async () => {
     if (!(await indexed) || epoch !== wipeEpoch) return false
     return writeDraftUnlocked(key, plan, epoch)
@@ -433,10 +474,9 @@ export function isDequeueActive(chatId: string, queuedMessageId: string): boolea
   return Boolean(activeDequeues.get(chatId)?.has(queuedMessageId))
 }
 
-/** Only one restorative dequeue can own the chat's recovery record at a time. */
+/** An ambiguous dequeue keeps the restore slot reserved until snapshot reconciliation. */
 export function hasActiveDequeueRestore(chatId: string): boolean {
-  const pending = memoryDrafts.get(chatId)?.pendingDequeueRestore
-  return Boolean(pending && isDequeueActive(chatId, pending.queuedMessageId))
+  return Boolean(memoryDrafts.get(chatId)?.pendingDequeueRestore)
 }
 
 export function getCachedDraftState(chatId: string): PersistedDraftState | null {

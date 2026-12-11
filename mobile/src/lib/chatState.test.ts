@@ -1133,7 +1133,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     const chatId = "chat-oversized-edit"
     const disk = new Map<string, string>()
     const backend = mapStorage(disk)
-    const original = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(MAX_SECURE_STORE_DRAFT_BYTES * 2))
+    const original = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(14_000))
     const oversized = applyDraftEdit(original, original.draft + "b".repeat(
       MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS,
     ))
@@ -1162,9 +1162,10 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
 
   test("dismissing a parked command over an oversized edit clears recovery without losing the last saved draft", async () => {
     const chatId = "chat-discard"
+    const key = store.secureStoreKeyForDraft(chatId)
     const disk = new Map<string, string>()
     const backend = mapStorage(disk)
-    const saved = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(MAX_SECURE_STORE_DRAFT_BYTES * 2))
+    const saved = applyDraftEdit(EMPTY_DRAFT_STATE, "saved text")
     const parked = applyFailedSendRestore(saved, "/review", "Offline", "K-discard", "send")
     store.setDraftStorageBackendForTesting(backend)
     try {
@@ -1174,12 +1175,91 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       expect(await store.loadPersistedDraftState(chatId)).toEqual(parked)
       const pasted = "b".repeat(MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS)
       store.updatePersistedDraftState(chatId, (live) => applyDraftEdit(live, pasted), { immediate: false })
+      store.flushPersistedDraftState(chatId)
+      await store.flushAllDraftWrites()
+      expect(parsePersistedDraftState(disk.get(key))).toMatchObject({
+        draft: saved.draft, pendingRestoredCommand: "/review",
+        pendingRestoredCommandRetry: { clientRequestId: "K-discard" },
+      })
       store.updatePersistedDraftState(chatId, clearPendingRestoredCommand)
       expect(store.getCachedDraftState(chatId)?.draft).toBe(pasted)
       await store.flushAllDraftWrites()
 
       store.setDraftStorageBackendForTesting(backend)
       expect(await store.loadPersistedDraftState(chatId)).toEqual(saved)
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("an oversized paste preserves the last saved retry and its draft together until host reconciliation", async () => {
+    const chatId = "chat-timeout"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const saved = applyFailedSendRestore(EMPTY_DRAFT_STATE, "hello", "Timed out", "r1", "send")
+    const pasted = "b".repeat(MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS)
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, saved)
+      await store.flushAllDraftWrites()
+      store.updatePersistedDraftState(chatId, (live) => applyDraftEdit(live, pasted), { immediate: false })
+      await store.flushAllDraftWrites()
+
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(saved)
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, makeSnapshot({
+        messages: [{ _id: "p1", createdAt: 1, kind: "user_prompt", content: "hello", clientRequestId: "r1" }],
+      }))
+      await store.flushAllDraftWrites()
+      expect(store.getCachedDraftState(chatId)).toBeNull()
+      expect(disk.size).toBe(0)
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("an oversized failed send keeps a hash retry without assigning its ID to the prior saved draft", async () => {
+    const chatId = "chat-oversized-retry"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const saved = applyDraftEdit(EMPTY_DRAFT_STATE, "saved text")
+    const content = "a".repeat(MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS)
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, saved)
+      await store.flushAllDraftWrites()
+      store.savePersistedDraftState(chatId, applyFailedSendRestore(EMPTY_DRAFT_STATE, content, "Timed out", "r-large"))
+      await store.flushAllDraftWrites()
+
+      store.setDraftStorageBackendForTesting(backend)
+      const hydrated = await store.loadPersistedDraftState(chatId)
+      expect(hydrated?.draft).toBe(saved.draft)
+      expect(resolveSendClientRequestId(saved.draft, hydrated?.pendingRetry ?? null, () => "fresh")).toBe("fresh")
+      expect(resolveSendClientRequestId(content, hydrated?.pendingRetry ?? null, () => "fresh")).toBe("r-large")
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("full parked recovery survives when it cannot fit alongside the prior draft", async () => {
+    const chatId = "chat-recovery-budget"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const saved = applyDraftEdit(EMPTY_DRAFT_STATE, "a".repeat(14_000))
+    const oversized = applyDraftEdit(saved, "b".repeat(MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS))
+    const parked = applyFailedSendRestore(oversized, `/review ${"c".repeat(1_592)}`, "Timed out", "r-parked")
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, saved)
+      await store.flushAllDraftWrites()
+      store.savePersistedDraftState(chatId, parked)
+      await store.flushAllDraftWrites()
+
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual({ ...parked, draft: "" })
     } finally {
       await store.flushAllDraftWrites()
       store.setDraftStorageBackendForTesting()
@@ -1424,10 +1504,47 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("an ambiguous dequeue keeps its restore slot until the next authoritative snapshot reconciles it", async () => {
+    const chatId = "chat-ambiguous-dequeue"
+    const disk = new Map<string, string>()
+    const sent: string[] = []
+    const socket: ChatCommandSocket = {
+      command: async (command) => {
+        if (command.type === "message.dequeue") {
+          sent.push(command.queuedMessageId)
+          if (command.queuedMessageId === "q-first") throw new Error("Disconnected from the MemoSync host")
+        }
+        return undefined as never
+      },
+    }
+    const first: QueuedChatMessage = { id: "q-first", content: "/review", createdAt: 1, rejection: "stale_native_command" }
+    const second: QueuedChatMessage = { ...first, id: "q-second", content: "/init" }
+    const restore = (message: QueuedChatMessage) => actions.performQueuedMessageDequeueAction({
+      chatId, socket, message, mode: "restore_empty", getLatestSnapshot: () => null, isMounted: () => true,
+    })
+    store.setDraftStorageBackendForTesting(mapStorage(disk))
+    try {
+      await restore(first)
+      expect(store.isDequeueActive(chatId, first.id)).toBe(false)
+      await restore(second)
+      expect(sent).toEqual([first.id])
+
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, makeSnapshot({ queuedMessages: [second] }))
+      expect(store.getCachedDraftState(chatId)?.draft).toBe(first.content)
+      await restore(second)
+      expect(sent).toEqual([first.id, second.id])
+      expect(store.getCachedDraftState(chatId)).toMatchObject({
+        draft: first.content, pendingRestoredCommand: second.content,
+      })
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
   for (const commandBytes of [1_600, 2_000]) {
-    test(`saving an oversized draft keeps a ${commandBytes}-byte dequeue restore and the in-flight send`, async () => {
+    test(`a ${commandBytes}-byte restorative dequeue survives an oversized paste before and after its ack`, async () => {
       const chatId = "chat-long-restore"
-      const key = store.secureStoreKeyForDraft(chatId)
       const content = `/review ${"a".repeat(commandBytes - 8)}`
       const started = Promise.withResolvers<void>()
       const ack = Promise.withResolvers<void>()
@@ -1436,9 +1553,9 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
         clientRequestId: "K-other-send", content: "Short send", action: "send",
         baseline: captureColdStartBaseline([], []), sentAt: 1,
       })
-      // Force compaction to choose between the lower-priority parked command and the dequeue.
       const initial = applyPendingRestoredCommand(inFlight, `/init ${"b".repeat(300)}`)
-      store.setDraftStorageBackendForTesting(mapStorage(disk))
+      const backend = mapStorage(disk)
+      store.setDraftStorageBackendForTesting(backend)
       store.savePersistedDraftState(chatId, initial)
       store.markInFlightSendActive(chatId, "K-other-send")
       const restore = actions.performQueuedMessageDequeueAction({
@@ -1454,19 +1571,25 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       })
       try {
         await started.promise
-        const committed = new Map(disk)
         const oversized = "c".repeat(MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS)
         store.updatePersistedDraftState(chatId, (live) => applyDraftEdit(live, oversized), { immediate: false })
         await store.flushAllDraftWrites()
-        if (commandBytes < MAX_SECURE_STORE_DRAFT_BYTES) {
-          const compact = parsePersistedDraftState(disk.get(key))
-          expect(compact?.pendingDequeueRestore).toEqual({ queuedMessageId: "q-long", content, mode: "restore_empty" })
-          expect(compact?.inFlightSend?.clientRequestId).toBe("K-other-send")
-          expect(compact?.pendingRestoredCommand).toBeUndefined()
-        } else {
-          // If the record cannot fit in a compact payload, retain the prior committed chunks instead.
-          expect(disk).toEqual(committed)
-        }
+        const beforeAck = mapStorage(new Map(disk))
+        ack.resolve()
+        await restore
+        await store.flushAllDraftWrites()
+
+        store.setDraftStorageBackendForTesting(backend)
+        const restored = await store.loadPersistedDraftState(chatId)
+        expect(restored?.draft).toBe("")
+        expect(restored?.pendingRestoredCommand).toBe(content)
+        expect(restored?.pendingDequeueRestore).toBeUndefined()
+
+        store.setDraftStorageBackendForTesting(beforeAck)
+        const pending = await store.loadPersistedDraftState(chatId)
+        expect(pending?.pendingDequeueRestore).toEqual({ queuedMessageId: "q-long", content, mode: "restore_empty" })
+        expect(pending?.inFlightSend).toEqual(inFlight.inFlightSend)
+        expect(pending?.pendingRestoredCommand).toBe(initial.pendingRestoredCommand)
       } finally {
         ack.resolve()
         await restore

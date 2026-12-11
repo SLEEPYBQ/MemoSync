@@ -107,7 +107,6 @@ import {
 } from "../features/threads/composerSendPresentation"
 
 type Props = NativeStackScreenProps<RootStackParamList, "Chat">
-type Colors = ReturnType<typeof useTheme>["colors"]
 
 function generateTraceId(): string {
   return createClientRequestId()
@@ -930,9 +929,9 @@ function formatQueuedMessageSummary(message: QueuedChatMessage): string {
   return attachmentLabel || "Queued message"
 }
 
-function hasActiveQueuedRestore(chatId: string, draftState: PersistedDraftState): boolean {
-  const pending = draftState.pendingDequeueRestore
-  return Boolean(pending && isDequeueActive(chatId, pending.queuedMessageId))
+function hasPendingQueuedRestore(draftState: PersistedDraftState): boolean {
+  // A dropped connection can leave the restore awaiting snapshot reconciliation.
+  return Boolean(draftState.pendingDequeueRestore)
 }
 
 export function ChatScreen({ route, navigation }: Props) {
@@ -1380,7 +1379,7 @@ export function ChatScreen({ route, navigation }: Props) {
 
   const performDequeue = useCallback(
     (message: QueuedChatMessage, mode: "remove" | "restore_empty" | "replace") => {
-      if (mode !== "remove" && hasActiveQueuedRestore(chatId, draftStateRef.current)) return
+      if (mode !== "remove" && hasPendingQueuedRestore(draftStateRef.current)) return
       void performQueuedMessageDequeueAction({
         chatId,
         message,
@@ -1413,7 +1412,7 @@ export function ChatScreen({ route, navigation }: Props) {
     (message: QueuedChatMessage) => {
       if (isDequeueActive(chatId, message.id)) return
       const shouldRestore = isStaleNativeCommandRestore(message)
-      if (shouldRestore && hasActiveQueuedRestore(chatId, draftStateRef.current)) return
+      if (shouldRestore && hasPendingQueuedRestore(draftStateRef.current)) return
       if (shouldConfirmStaleCommandRestore(message, draftStateRef.current.draft)) {
         Alert.alert(
           "Replace current draft?",
@@ -1564,7 +1563,7 @@ export function ChatScreen({ route, navigation }: Props) {
   }, [])
 
   const queuedMessages = snapshot?.queuedMessages ?? []
-  const restoreInFlight = hasActiveQueuedRestore(chatId, draftState)
+  const restorePending = hasPendingQueuedRestore(draftState)
   const composerIcon: ButtonIconName =
     sendPresentation.icon === "arrow.up"
       ? "arrow-up"
@@ -1721,7 +1720,7 @@ export function ChatScreen({ route, navigation }: Props) {
                     socketStatus !== "connected" ||
                     dequeuingIds.has(message.id) ||
                     isDequeueActive(chatId, message.id)
-                  const primaryActionDisabled = rowActionDisabled || (rejected && restoreInFlight)
+                  const primaryActionDisabled = rowActionDisabled || (rejected && restorePending)
                   return (
                     <View
                       key={message.id}

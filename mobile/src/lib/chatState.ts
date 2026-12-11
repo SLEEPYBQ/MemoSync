@@ -1348,7 +1348,8 @@ function buildSerializedDraftV2(
     if (!omitLarge && matchesVerbatim) {
       payload.r = state.pendingRetry.clientRequestId.trim()
       if (state.pendingRetry.action) payload.ra = state.pendingRetry.action
-    } else if (hasHash && (omitLarge || !state.pendingRetry.content)) {
+    } else if (hasHash) {
+      // A retry for text other than the saved draft must not be attached to that draft.
       payload.r = state.pendingRetry.clientRequestId.trim()
       payload.rh = state.pendingRetry.contentHash ?? hashDraftContent(state.pendingRetry.content)
       if (state.pendingRetry.action) payload.ra = state.pendingRetry.action
@@ -1378,7 +1379,7 @@ function buildSerializedDraftV2(
     payload.f = compact
   }
 
-  if (state.pendingRestoredCommand && (!omitLarge || utf8ByteLength(state.pendingRestoredCommand) <= 400)) {
+  if (state.pendingRestoredCommand) {
     payload.p = state.pendingRestoredCommand
     const retry = state.pendingRestoredCommandRetry
     if (retry?.clientRequestId.trim() && retry.content === payload.p.trim()) {
