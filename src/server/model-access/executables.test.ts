@@ -196,6 +196,22 @@ describe("engine executable discovery (isolated HOME, PATH and SDK)", () => {
     expect(await resolver().resolveEngineExecutable("codex", undefined, env)).toMatchObject({ state: "broken" })
   })
 
+  test("Antigravity requires both isolated memory support and ACP before advertising readiness", async () => {
+    const r = resolver()
+    const outdated = await file(join(env.PATH!, "agy"), "#!/bin/sh\necho 1.5.26\n")
+    const prerelease = await file(join(home, "preview/agy"), "#!/bin/sh\necho 1.5.27-rc.1\n")
+    for (const executablePath of [outdated, prerelease]) {
+      expect(await r.resolveEngineExecutable("antigravity", { executablePath }, env))
+        .toMatchObject({ state: "incompatible", belowMinimum: true, minimumVersion: "1.5.27", path: executablePath })
+    }
+    const supported = await file(join(home, ".local/bin/agy"), "#!/bin/sh\necho 1.5.27\n")
+    expect(await r.resolveEngineExecutable("antigravity", undefined, env))
+      .toMatchObject({ state: "ready", path: supported, source: "known-dir", version: "1.5.27" })
+    const noAcp = await cli(join(home, "no-acp/agy"), "1.5.28")
+    expect(await r.resolveEngineExecutable("antigravity", { executablePath: noAcp }, env))
+      .toMatchObject({ state: "incompatible", detail: expect.stringContaining("ACP is unavailable") })
+  })
+
   test("Claude minimum comes from SDK metadata and uses semantic version order", async () => {
     const path = await cli(join(env.PATH!, "claude"), "2.9.100 (Claude Code)")
     const r = resolver()

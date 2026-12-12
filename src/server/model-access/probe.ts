@@ -2,6 +2,10 @@ import { spawn } from "node:child_process"
 import type { ExecutableEnvironment } from "./discovery-paths"
 import type { ExecutableLauncher } from "./launcher"
 
+// Earlier CLIs can silently allow a PreToolUse denial for tools without a
+// static permission resource. Discovery and isolated memory must agree.
+export const ANTIGRAVITY_MINIMUM_VERSION = "1.5.27"
+
 interface ProbeOutput { ok: boolean; output: string; detail?: string }
 
 /** Bounded metadata probes only: never starts an agent session or checks login. */

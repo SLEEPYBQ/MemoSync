@@ -3,15 +3,12 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { executableLauncher } from "../model-access/launcher"
-import { meetsMinimumVersion } from "../model-access/probe"
+import { ANTIGRAVITY_MINIMUM_VERSION, meetsMinimumVersion } from "../model-access/probe"
 import type { EngineRuntime } from "../model-access/runtime"
 import { killProcessTree } from "../process-utils"
 
 const ANSI_ESCAPE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 const MAX_STDERR_CHARS = 4096
-// Older releases silently allow PreToolUse denies for tools without a static
-// permission resource, which are not covered by the settings rules below.
-const MINIMUM_BRANCH_VERSION = "1.5.27"
 
 /** Session-only Antigravity CLI settings enforced via `--settings <file>`.
  * Strict tool permission + wildcard deny rules + non-workspace isolation ensure
@@ -367,8 +364,8 @@ export class AntigravityBranchProcess {
 
     const { path: executablePath, version } = params.runtime.executable
     if (!executablePath) throw new Error("Antigravity CLI executable is unavailable")
-    if (!version || !meetsMinimumVersion(version, MINIMUM_BRANCH_VERSION)) {
-      throw new Error(`Antigravity memory branches require Antigravity CLI ${MINIMUM_BRANCH_VERSION} or later for tool isolation`)
+    if (!version || !meetsMinimumVersion(version, ANTIGRAVITY_MINIMUM_VERSION)) {
+      throw new Error(`Antigravity memory branches require Antigravity CLI ${ANTIGRAVITY_MINIMUM_VERSION} or later for tool isolation`)
     }
 
     const { workspaceDir, settingsPath } = this.ensureIsolatedWorkspace()
