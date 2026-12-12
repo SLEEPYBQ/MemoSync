@@ -14,6 +14,8 @@ export interface ChatRecord {
   draft?: boolean
   id: string
   projectId: string
+  /** Exact admission of the project-scoped send that created this chat. */
+  creationRequest?: { clientRequestId: string; turnId: string }
   title: string
   titleUiText?: UiTextReference
   createdAt: number
@@ -101,6 +103,7 @@ export type ChatEvent =
       v: 2
       type: "chat_created"
       draft?: boolean
+      creationRequest?: ChatRecord["creationRequest"]
       executionPolicyVersion?: 1
       timestamp: number
       chatId: string

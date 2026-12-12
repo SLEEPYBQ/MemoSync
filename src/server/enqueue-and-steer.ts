@@ -13,14 +13,17 @@ type EnqueueCommand = Extract<ClientCommand, { type: "message.enqueue" }>
 export async function enqueueAndMaybeSteer(
   command: EnqueueCommand,
   dependencies: {
-    enqueue: (command: EnqueueCommand) => Promise<{ queuedMessageId: string }>
+    enqueue: (command: EnqueueCommand) => Promise<{ queuedMessageId: string; deduplicated?: true }>
     steer: (command: Extract<ClientCommand, { type: "message.steer" }>) => Promise<void>
     isQueued: (chatId: string, messageId: string) => boolean
-    isRunning: (chatId: string) => boolean
+    hasPrompt: (chatId: string, messageId: string) => boolean
     remove: (chatId: string, messageId: string) => Promise<void>
   },
 ) {
   const result = await dependencies.enqueue(command)
+  if (result.deduplicated) {
+    return { queuedMessageId: result.queuedMessageId }
+  }
   if (command.steer) {
     try {
       await dependencies.steer({
@@ -29,21 +32,21 @@ export async function enqueueAndMaybeSteer(
         queuedMessageId: result.queuedMessageId,
       })
     } catch (error) {
-      if (dependencies.isQueued(command.chatId, result.queuedMessageId)) {
-        if (error instanceof Error && error.message === "Chat is still running") return result
-        await dependencies.remove(command.chatId, result.queuedMessageId)
-        throw error
+      const { chatId } = command
+      const { queuedMessageId } = result
+      if (dependencies.hasPrompt(chatId, queuedMessageId)) return { queuedMessageId }
+      if (dependencies.isQueued(chatId, queuedMessageId)) {
+        if (error instanceof Error && error.message === "Chat is still running") return { queuedMessageId }
+        try {
+          await dependencies.remove(chatId, queuedMessageId)
+        } catch (rollbackError) {
+          if (dependencies.hasPrompt(chatId, queuedMessageId)) return { queuedMessageId }
+          throw rollbackError
+        }
+        if (dependencies.hasPrompt(chatId, queuedMessageId)) return { queuedMessageId }
       }
-      if (
-        !(
-          error instanceof Error &&
-          error.message === "Queued message not found" &&
-          dependencies.isRunning(command.chatId)
-        )
-      ) {
-        throw error
-      }
+      throw error
     }
   }
-  return result
+  return { queuedMessageId: result.queuedMessageId }
 }

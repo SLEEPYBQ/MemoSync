@@ -367,11 +367,15 @@ describe("chat.getPreview", () => {
   })
 
   test("uses the coordinator's pending tool id to preview the question being asked", async () => {
-    const { router, transcript, ws } = createChatSnapshotHarness({ toolUseId: "question", toolKind: "ask_user_question" })
+    const harness = createChatSnapshotHarness({ toolUseId: "question", toolKind: "ask_user_question" })
+    const { router, transcript, ws } = harness
     transcript.push(
       { _id: "reply", createdAt: 1, kind: "assistant_text", text: "Let me check." },
       { _id: "question", createdAt: 2, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolName: "AskUserQuestion", toolId: "question", input: { questions: [{ question: "**Which** branch?" }] } } },
     )
+    transcript.push({ _id: "other", createdAt: 3, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolName: "AskUserQuestion", toolId: "other", input: { questions: [{ question: "Another question?" }] } } })
+    await subscribeChatHarness(harness)
+    expect(ws.sent.at(-1)).toMatchObject({ snapshot: { data: { runtime: { pendingToolId: "question" } } } })
     await router.handleMessage(ws as never, JSON.stringify({ v: PROTOCOL_VERSION, type: "command", id: "question-preview", command: { type: "chat.getPreview", chatId: "chat-1" } }))
     expect(ws.sent.at(-1)).toEqual({ v: PROTOCOL_VERSION, type: "ack", id: "question-preview", result: { lastAgentMessagePreview: "Which branch?" } })
   })
@@ -2676,5 +2680,86 @@ describe("chat memory command routing", () => {
     await router.handleMessage(ws as never, JSON.stringify({ v: PROTOCOL_VERSION, type: "command", id: "failed-memory-off", command: { type: "chat.setMemoryDisabled", chatId: "chat-1", disabled: true } }))
     expect(calls).toHaveLength(1)
     expect(ws.sent.at(-1)).toMatchObject({ type: "error", id: "failed-memory-off", message: "Could not save chat settings" })
+  })
+
+  test("forwards pendingMemoryPreviewId on chat snapshots and forgets clientRequestIds on pruned empty chats", async () => {
+    const state = createEmptyState()
+    state.projectsById.set("proj-1", {
+      id: "proj-1",
+      localPath: "/tmp/proj",
+      title: "Proj",
+      createdAt: 1,
+      updatedAt: 1,
+    })
+    state.chatsById.set("chat-1", {
+      id: "chat-1",
+      projectId: "proj-1",
+      title: "Chat",
+      createdAt: 1,
+      updatedAt: 1,
+      unread: false,
+      provider: "claude",
+      planMode: false,
+      sessionToken: null,
+      lastTurnOutcome: "failed",
+    })
+    const forgottenChats: string[] = []
+    let prunedExpiredCalls = 0
+    const router = createWsRouter({
+      store: {
+        state,
+        getRecentChatHistory: () => ({
+          messages: [],
+          history: { hasOlder: false, olderCursor: null, recentLimit: 200 },
+        }),
+        getMessages: () => [],
+        pruneStaleEmptyChats: async () => ["stale-chat-9"],
+      } as never,
+      agent: {
+        getActiveStatuses: () => new Map(),
+        getDrainingChatIds: () => new Set(),
+        getStreamingAssistantTexts: () => new Map(),
+        getPendingMemoryPreviewId: (chatId: string) => (chatId === "chat-1" ? "prev-99" : null),
+        forgetChatClientRequests: (chatId: string) => {
+          forgottenChats.push(chatId)
+        },
+        pruneExpiredClientRequests: () => {
+          prunedExpiredCalls += 1
+        },
+      } as never,
+      terminals: { getSnapshot: () => null, onEvent: () => () => {} } as never,
+      keybindings: { getSnapshot: () => DEFAULT_KEYBINDINGS_SNAPSHOT, onChange: () => () => {} } as never,
+      refreshDiscovery: async () => [],
+      getDiscoveredProjects: () => [],
+      machineDisplayName: "Test",
+      updateManager: null,
+    })
+    const ws = new FakeWebSocket()
+    router.handleOpen(ws as never)
+    await router.handleMessage(
+      ws as never,
+      JSON.stringify({ v: PROTOCOL_VERSION, type: "subscribe", id: "sub-chat", topic: { type: "chat", chatId: "chat-1" } }),
+    )
+    expect(ws.sent).toContainEqual(
+      expect.objectContaining({
+        type: "snapshot",
+        id: "sub-chat",
+        snapshot: expect.objectContaining({
+          type: "chat",
+          data: expect.objectContaining({
+            runtime: expect.objectContaining({
+              status: "failed",
+              pendingMemoryPreviewId: "prev-99",
+              pendingToolId: null,
+              supportsClientRequestId: true,
+            }),
+          }),
+        }),
+      }),
+    )
+
+    await router.pruneStaleEmptyChats()
+    expect(forgottenChats).toEqual(["stale-chat-9"])
+    expect(prunedExpiredCalls).toBe(1)
   })
 })
