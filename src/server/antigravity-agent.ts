@@ -854,8 +854,8 @@ export class AntigravityAgentManager {
     const questions = new Set<string>()
     let questionQueue = Promise.resolve()
     let planSequence = 0
-    let latestPlanText = ""
     const planMarkdown = new Map<string, string>()
+    let contextUsage: { usedTokens: number; maxTokens?: number } | undefined
     const renderPlan = (entries: JsonObject[]) => entries.map(item => {
       const status = text(item.status)
       return `- ${status === "completed" ? "[x]" : "[ ]"} ${text(item.content)}`
@@ -1143,11 +1143,12 @@ export class AntigravityAgentManager {
           const payload = record(update.plan ?? update)
           const planId = text(payload.planId) || text(update.planId) || "plan"
           const entries = array(payload.entries ?? update.entries)
-          let markdown = text(payload.content ?? update.content)
+          const markdown = text(payload.content ?? update.content) || renderPlan(entries)
+          // ACP replaces the entire plan, including empty checklists. Keep the
+          // remaining plans in update order, not original creation order.
+          planMarkdown.delete(planId)
+          if (markdown.trim()) planMarkdown.set(planId, markdown)
           if (entries.length) {
-            markdown ||= renderPlan(entries)
-            planMarkdown.set(planId, markdown)
-            latestPlanText = markdown
             const todos = entries.map(item => ({
               content: text(item.content),
               status: text(item.status) === "completed" ? "completed" : text(item.status) === "in_progress" ? "in_progress" : "pending",
@@ -1158,22 +1159,21 @@ export class AntigravityAgentManager {
               const toolId = `antigravity-plan-${planId}-${++planSequence}`
               transcript({ kind: "tool_call", tool: normalizeToolCall({ toolName: "TodoWrite", toolId, input: { todos } }) })
             }
-          } else if (markdown) {
-            planMarkdown.set(planId, markdown)
-            latestPlanText = markdown
           }
           break
         }
         case "plan_removed": {
           const planId = text(update.planId) || "plan"
           planMarkdown.delete(planId)
-          latestPlanText = [...planMarkdown.values()].at(-1) ?? ""
           break
         }
         case "usage_update": {
           const used = typeof update.used === "number" ? update.used : 0
           const size = typeof update.size === "number" ? update.size : undefined
-          if (used > 0) transcript({ kind: "context_window_updated", usage: { usedTokens: used, maxTokens: size, compactsAutomatically: true } })
+          if (used > 0) {
+            contextUsage = { usedTokens: used, maxTokens: size }
+            transcript({ kind: "context_window_updated", usage: { ...contextUsage, compactsAutomatically: true } })
+          }
           break
         }
       }
@@ -1206,8 +1206,10 @@ export class AntigravityAgentManager {
       promptSettled,
       notification,
       serverRequest: (id, method, params) => {
-        if (method === "session/request_permission") void answerPermission(id, params)
-        else try { chat.connection.respondError(id, -32601, `Method not found: ${method}`) } catch {}
+        if (method === "session/request_permission") {
+          if (params.sessionId !== sessionId) respondCancelled(id)
+          else void answerPermission(id, params)
+        } else try { chat.connection.respondError(id, -32601, `Method not found: ${method}`) } catch {}
       },
       fail: message => finalize(message, true),
       cancel: () => finalize("", false, true),
@@ -1245,8 +1247,30 @@ export class AntigravityAgentManager {
           const cancelled = stop === "cancelled" || cancelRequested
           const usage = record(result.usage)
           const total = typeof usage.totalTokens === "number" ? usage.totalTokens : 0
-          if (total > 0) transcript({ kind: "context_window_updated", usage: { usedTokens: total, inputTokens: typeof usage.inputTokens === "number" ? usage.inputTokens : undefined, outputTokens: typeof usage.outputTokens === "number" ? usage.outputTokens : undefined, cachedInputTokens: typeof usage.cachedReadTokens === "number" ? usage.cachedReadTokens : undefined, reasoningOutputTokens: typeof usage.thoughtTokens === "number" ? usage.thoughtTokens : undefined, lastUsedTokens: total, compactsAutomatically: true } })
-          if (!cancelled && args.planMode && latestPlanText.trim() && args.onToolRequest) {
+          if (total > 0) {
+            // Per-prompt accounting can span several model calls. It must not
+            // replace the agent's measurement of the live context window.
+            const usedTokens = contextUsage?.usedTokens ?? total
+            transcript({ kind: "context_window_updated", usage: {
+              usedTokens, maxTokens: contextUsage?.maxTokens, totalProcessedTokens: total,
+              inputTokens: typeof usage.inputTokens === "number" ? usage.inputTokens : undefined,
+              outputTokens: typeof usage.outputTokens === "number" ? usage.outputTokens : undefined,
+              cachedInputTokens: typeof usage.cachedReadTokens === "number" ? usage.cachedReadTokens : undefined,
+              reasoningOutputTokens: typeof usage.thoughtTokens === "number" ? usage.thoughtTokens : undefined,
+              lastUsedTokens: usedTokens, compactsAutomatically: true,
+            } })
+          }
+          if (cancelled) return finalize("", false, true)
+          if (stop !== "end_turn") {
+            const reason = stop === "max_tokens" ? "reached the token limit"
+              : stop === "max_turn_requests" ? "reached the model request limit"
+              : stop === "refusal" ? "refused to continue"
+              : `stopped unexpectedly (${stop || "missing stop reason"})`
+            return finalize(`Antigravity ${reason}.`, true)
+          }
+          let latestPlanText = ""
+          if (args.planMode) for (const markdown of planMarkdown.values()) latestPlanText = markdown
+          if (latestPlanText && args.onToolRequest) {
             const tool = normalizeToolCall({
               toolName: "ExitPlanMode",
               toolId: `${sessionId}:exit-plan:${crypto.randomUUID().slice(0, 8)}`,
@@ -1270,7 +1294,7 @@ export class AntigravityAgentManager {
             finalize(text(response.error), Boolean(response.error), Boolean(response.cancelled || response.discarded))
             return
           }
-          finalize("", false, cancelled)
+          finalize()
         })
         .catch(error => {
           resolvePromptSettled()

@@ -8,12 +8,19 @@ import type { StartPiTurnArgs } from '../pi-agent'
 import { createMemoryBranch, isReadOnlyBranchCommand } from './branch-runtime'
 import { ANTIGRAVITY_BRANCH_SETTINGS, antigravityBranchDenyHookCommand } from './antigravity-branch'
 import { codexBranchGuardCommand } from './codex-branch-command'
-import { spawnSync } from 'node:child_process'
+import { spawnSync, type ChildProcess, type spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 
-function fixture(prefix = "branch project 'quote-") {
+function projectFixture(prefix: string) {
   const root = mkdtempSync(join(tmpdir(), prefix))
   const project = join(root, 'project')
   mkdirSync(project)
+  return { root, project }
+}
+
+function fixture(prefix = "branch project 'quote-") {
+  const { root, project } = projectFixture(prefix)
   mkdirSync(join(project, 'nested'))
   writeFileSync(join(project, 'inside.txt'), 'inside')
   writeFileSync(join(root, 'outside.txt'), 'OUTSIDE_READ_MUST_BE_DENIED')
@@ -94,7 +101,7 @@ describe('memory branch project read boundary', () => {
   })
 
   test('Antigravity memory branch enforces strict headless isolation, reuses child session, and cleans up workspace', async () => {
-    const f = fixture('branch-agy-strict-')
+    const f = projectFixture('branch-agy-strict-')
     const recordFile = join(f.root, 'calls.json')
     const fakeAgy = join(f.root, 'fake-agy.js')
     writeFileSync(fakeAgy, `
@@ -153,7 +160,9 @@ process.stdin.on('data', chunk => {
       expect(realpathSync(observed.cwd)).not.toBe(realpathSync(f.project))
       expect(observed.settings).toEqual(ANTIGRAVITY_BRANCH_SETTINGS)
       expect(observed.hooks['memosync-branch-deny-all']?.PreToolUse?.[0]?.matcher).toBe('*')
-      expect(observed.prompts).toHaveLength(2)
+      expect(observed.prompts[0]).toContain('You do not have access to the parent conversation or project files')
+      expect(observed.prompts[0]).not.toContain('inspect the actual project when useful')
+      expect(observed.prompts[1]).toContain('follow-up check')
     } finally {
       await branch.dispose()
       if (isolatedCwd) expect(existsSync(isolatedCwd)).toBe(false)
@@ -162,14 +171,14 @@ process.stdin.on('data', chunk => {
   }, 15_000)
 
   test('Antigravity memory branch fails closed if strict isolation or workspace boundary is unconfirmed or budget overflows', async () => {
-    const f = fixture('branch-agy-failclosed-')
+    const f = projectFixture('branch-agy-failclosed-')
     try {
-      const makeRuntime = (name: string, body: string) => {
+      const makeRuntime = (name: string, body: string, version = '1.5.28') => {
         const script = join(f.root, name)
         writeFileSync(script, body)
         return {
           engine: 'antigravity' as const,
-          executable: { state: 'ready' as const, path: script, version: '1.5.28' },
+          executable: { state: 'ready' as const, path: script, version },
           env: {},
           args: ['acp'],
           model: 'gemini-4-neon-high',
@@ -255,6 +264,16 @@ process.exit(2)
         await expect(unsupportedFlag.ask('check')).rejects.toThrow('flags provided but not defined: -settings')
       } finally { await unsupportedFlag.dispose() }
 
+      // An older CLI may advertise strict mode but silently skip hook denies
+      // for tools without static permission resources.
+      const unsafeCli = createMemoryBranch({
+        provider: 'antigravity', model: 'gemini-4-neon-high', localPath: f.project, parentSessionToken: null,
+        runtime: makeRuntime('unsafe-cli.js', `throw new Error('unsafe CLI should not start')`, '1.5.26'),
+      })
+      try {
+        await expect(unsafeCli.ask('check')).rejects.toThrow('require Antigravity CLI 1.5.27 or later for tool isolation')
+      } finally { await unsafeCli.dispose() }
+
       // 4. Exceeding maxToolCalls aborts the branch with a budget error.
       const overflow = createMemoryBranch({
         provider: 'antigravity',
@@ -276,6 +295,61 @@ setInterval(() => {}, 1000)
       } finally { await overflow.dispose() }
     } finally { rmSync(f.root, { recursive: true, force: true }) }
   }, 15_000)
+
+  test('Antigravity timeout resumes the verified child and ignores events from the stopped process', async () => {
+    const launches: Array<{ args: string[]; cwd: string; child: ChildProcess }> = []
+    const spawnBranch = ((_command: string, args: string[], options: { cwd: string }) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        killed: false,
+        kill(signal: NodeJS.Signals) {
+          child.killed = true
+          child.signalCode = signal
+          child.emit('exit', null, signal)
+          return true
+        },
+      })
+      launches.push({ args, cwd: options.cwd, child: child as unknown as ChildProcess })
+      const launch = launches.length
+      const send = (frame: unknown) => child.stdout.write(JSON.stringify(frame) + '\n')
+      queueMicrotask(() => send({ event: 'init', conversation_id: 'saved-child', init: { cwd: options.cwd, permission_mode: 'strict' } }))
+      child.stdin.on('data', () => {
+        if (launch === 1) return // First request stalls after issuing its prompt.
+        if (launch === 2) {
+          const oldChild = launches[0]!.child
+          oldChild.emit('error', new Error('retired child error'))
+          oldChild.emit('close', null, 'SIGKILL')
+          send({ event: 'result', result: { conversation_id: 'main-parent', status: 'SUCCESS', response: '{"wrong":true}' } })
+          return
+        }
+        send({ event: 'result', result: { conversation_id: 'saved-child', status: 'SUCCESS', response: '{"selected":[]}' } })
+      })
+      return child
+    }) as unknown as typeof spawn
+    const branch = createMemoryBranch({
+      provider: 'antigravity', model: 'fake-model', localPath: tmpdir(), parentSessionToken: 'main-parent', timeoutMs: 100,
+      runtime: {
+        engine: 'antigravity', model: 'fake-model', args: ['acp'], env: {}, isolated: false,
+        executable: { state: 'ready', path: '/fake/agy', version: '1.5.27' }, launcher: { command: '/fake/agy', args: [] },
+      },
+    }, { antigravityBranchSpawn: spawnBranch })
+    try {
+      const first = branch.ask('Select working memory')
+      const queued = branch.ask('Queued follow-up')
+      await expect(first).rejects.toThrow('timed out')
+      await expect(queued).rejects.toThrow('retry explicitly')
+      expect(branch.sessionToken).toBe('saved-child')
+      expect(launches[0]?.child.killed).toBe(true)
+      await expect(branch.ask('Retry selection')).rejects.toThrow('unexpectedly changed session identifier')
+      expect(await branch.ask('Retry selection in the verified session')).toEqual({ selected: [] })
+      expect(launches.map(({ args }) => args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null)).toEqual([null, 'saved-child', 'saved-child'])
+      expect(launches.every(({ cwd }) => cwd === launches[0]!.cwd)).toBe(true)
+    } finally { await branch.dispose() }
+  })
 
   test('Pi beforeToolCall scopes every read path, including its @ prefix', async () => {
     const f = fixture('branch-project-')

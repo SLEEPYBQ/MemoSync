@@ -2064,12 +2064,20 @@ export class AgentCoordinator {
     })
     this.memory?.logger.event({ type: "memory.branch", sessionId: args.chatId, engine: args.provider, purpose, branchId: branch.id, mode: branch.mode })
     let branchDisposed = false
+    // These isolated conversations cannot fork the parent. Seed each one
+    // once, even if it first becomes eligible after an earlier review.
+    let needsDigest = args.provider === "antigravity" && !completedTurn
     const tracked: MemoryBranch = {
       get id() { return branch.id },
       get mode() { return branch.mode },
       get sessionToken() { return branch.sessionToken },
       ask: (prompt, options) => this.trackMemoryWork(args.chatId, () => {
         if (this.isEngineStartBlocked(args.chatId) || !this.store.getChat(args.chatId) || this.store.getChat(args.chatId)?.memoryDisabled || !this.getMemorySettings().enabled) throw new Error('Memory branch is no longer enabled')
+        if (needsDigest) {
+          needsDigest = false
+          const digest = this.recentConversationDigest(args.chatId)
+          if (digest) prompt += `\n\nPRIOR CONVERSATION DIGEST:\n${digest}`
+        }
         return branch.ask(prompt, options)
       }),
       dispose: () => {
@@ -2132,13 +2140,9 @@ export class AgentCoordinator {
     const hostStarted = performance.now()
     this.disposeMemoryBranches(args.chatId)
     const captureInput = { projectId: ctx.project.id, sessionId: args.chatId, turn: ctx.turnNumber, engine: args.provider, userText: args.memoryUserText ?? args.content, policyKey: this.memoryAnalysisPolicyKey(args.chatId, args.provider) }
-    const priorDigest = args.provider === "antigravity" && ctx.turnNumber > 1 ? this.recentConversationDigest(args.chatId) : ""
-    const withDigest = <T extends BranchRequest | undefined>(req: T): T => req && !req.skip && priorDigest
-      ? { ...req, constraints: [req.constraints, `PRIOR CONVERSATION DIGEST:\n${priorDigest}`].filter(Boolean).join("\n\n") } as T
-      : req
-    const candidate = withDigest(this.capture?.buildBranchPrompt?.(captureInput))
-    const transfer = withDigest(this.memoryTransferDetect?.buildTaskBranchPrompt?.({ ...captureInput, projectTitle: ctx.project.title, taskText: captureInput.userText }))
-    const changes = withDigest(this.memoryCheckup?.buildBranchPrompt?.(captureInput, captureInput.userText))
+    const candidate = this.capture?.buildBranchPrompt?.(captureInput)
+    const transfer = this.memoryTransferDetect?.buildTaskBranchPrompt?.({ ...captureInput, projectTitle: ctx.project.title, taskText: captureInput.userText })
+    const changes = this.memoryCheckup?.buildBranchPrompt?.(captureInput, captureInput.userText)
     const empty = (raw: Record<string, unknown>): BranchRequest => ({ prompt: '', dependencyKey: '', skip: { raw, reason: 'service-unavailable' } })
     const snapshot = this.memoryBranchSnapshot()
     this.branchPreparations.set(args.chatId, {
@@ -6134,6 +6138,7 @@ export class AgentCoordinator {
     let total = 0
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]!
+      if (m.kind === "context_cleared") break
       if (m.kind === "user_prompt") {
         if (!skippedCurrentPrompt) {
           skippedCurrentPrompt = true

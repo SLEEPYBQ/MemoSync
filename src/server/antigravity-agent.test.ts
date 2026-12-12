@@ -33,7 +33,7 @@ function writeAcpFixture(root: string, body: string): EngineRuntime {
   chmodSync(executable, 0o755)
   return {
     engine: "antigravity",
-    executable: { state: "ready", path: executable, version: "1.5.18" },
+    executable: { state: "ready", path: executable, version: "1.5.28" },
     env: {},
     args: ["acp"],
     model: "gemini-3.8-flash-medium",
@@ -96,6 +96,7 @@ if(m.method==='session/prompt'){
  update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'lo'}})
  update({sessionUpdate:'tool_call',toolCallId:'tool-1',name:'run_command',status:'in_progress',rawInput:{CommandLine:'echo hi'}})
  update({sessionUpdate:'tool_call_update',toolCallId:'tool-1',status:'completed',rawOutput:{stdout:'hi\\n'}})
+ update({sessionUpdate:'usage_update',used:32,size:1000})
  send({jsonrpc:'2.0',id:m.id,result:{stopReason:'end_turn',usage:{totalTokens:42,inputTokens:30,outputTokens:12}}})
 }}})`)
     const manager = new AntigravityAgentManager()
@@ -109,6 +110,9 @@ if(m.method==='session/prompt'){
       expect(entries.find(e => e?.kind === "assistant_text")).toMatchObject({ text: "Hello" })
       expect(entries.find(e => e?.kind === "tool_call")).toMatchObject({ tool: { toolKind: "bash", input: { command: "echo hi" } } })
       expect(entries.find(e => e?.kind === "tool_result")).toMatchObject({ toolId: "tool-1" })
+      expect(entries.filter(e => e?.kind === "context_window_updated").at(-1)).toMatchObject({
+        usage: { usedTokens: 32, maxTokens: 1000, totalProcessedTokens: 42, inputTokens: 30, outputTokens: 12 },
+      })
       expect(entries.at(-1)).toMatchObject({ kind: "result", subtype: "success" })
     } finally { await manager.dispose() }
   }, 10000)
@@ -141,6 +145,59 @@ if(m.method==='session/prompt'){
     } finally { await manager.dispose() }
   }, 10000)
 
+  it("only offers the latest nonempty plan after a completed turn", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-stop-")); roots.push(root)
+    const runtime = writeAcpFixture(root, `
+const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...value}) + '\\n')
+for await (const line of require('node:readline').createInterface({input:process.stdin})) {
+  const {id,method,params} = JSON.parse(line)
+  if (method === 'initialize') send({id,result:{protocolVersion:1}})
+  if (method === 'session/new') send({id,result:{sessionId:'plan-session'}})
+  if (method === 'session/set_config_option') send({id,result:{configOptions:[{id:params.configId,currentValue:params.value}]}})
+  if (method === 'session/close') send({id,result:{}})
+  if (method !== 'session/prompt') continue
+  const action = params.prompt[0].text
+  const update = update => send({method:'session/update',params:{sessionId:params.sessionId,update}})
+  const plan = (planId,content) => update({sessionUpdate:'plan_update',plan:{type:'markdown',planId,content}})
+  update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Partial reply'}})
+  plan('a','Original')
+  if (action === 'empty') update({sessionUpdate:'plan_update',plan:{type:'items',planId:'a',entries:[]}})
+  if (action === 'replace') {
+    plan('b','Superseded')
+    plan('a','Revised')
+    plan('c','Withdrawn')
+    update({sessionUpdate:'plan_removed',planId:'c'})
+  }
+  send({id,result:{stopReason:action === 'empty' || action === 'replace' ? 'end_turn' : action}})
+}`)
+    const manager = new AntigravityAgentManager()
+    const approvals: string[] = []
+    const run = async (content: string) => {
+      const turn = await manager.startTurn({
+        chatId: "plan-chat", cwd: root, model: runtime.model, runtime, planMode: true, content,
+        onToolRequest: async ({ tool }) => {
+          if (tool.toolKind === "exit_plan_mode") approvals.push(tool.input.plan ?? "")
+          return { confirmed: true }
+        },
+      })
+      const entries = []
+      for await (const e of turn.stream) if (e.type === "transcript" && e.entry) entries.push(e.entry)
+      return entries
+    }
+    try {
+      for (const reason of ["max_tokens", "max_turn_requests", "refusal"]) {
+        const entries = await run(reason)
+        expect(entries).toContainEqual(expect.objectContaining({ kind: "assistant_text", text: "Partial reply" }))
+        expect(entries.at(-1)).toMatchObject({ kind: "result", subtype: "error", isError: true })
+      }
+      expect((await run("cancelled")).at(-1)).toMatchObject({ kind: "result", subtype: "cancelled", isError: false })
+      expect((await run("empty")).at(-1)).toMatchObject({ kind: "result", subtype: "success" })
+      expect(approvals).toEqual([])
+      await run("replace")
+      expect(approvals).toEqual(["Revised"])
+    } finally { await manager.dispose() }
+  }, 10000)
+
   it("never upgrades permission scope from allow_once to allow_always when no one-time option exists", async () => {
     const root = mkdtempSync(join(tmpdir(), "memosync-agy-perm-")); roots.push(root)
     const outcomesFile = join(root, "outcomes.json")
@@ -154,7 +211,7 @@ let promptId = null
 process.stdin.on('data',c=>{b+=c; for(let i=b.indexOf('\\n');i>=0;i=b.indexOf('\\n')){const line=b.slice(0,i); b=b.slice(i+1); if(!line.trim())continue; const m=JSON.parse(line)
 if(!m.method && m.id !== undefined){
   outcomes.push({ id: m.id, result: m.result })
-  if(outcomes.length === 3){
+  if(outcomes.length === 4){
     fs.writeFileSync(${JSON.stringify(outcomesFile)}, JSON.stringify(outcomes))
     send({jsonrpc:'2.0',id:promptId,result:{stopReason:'end_turn'}})
   }
@@ -168,9 +225,11 @@ if(m.method==='session/prompt'){
   send({jsonrpc:'2.0',id:'p1',method:'session/request_permission',params:{sessionId:'perm-session',toolCall:{toolCallId:'call-1',name:'write_file',rawInput:{Path:'a.txt',Content:'1'}},options:[{optionId:'always-1',name:'Always allow',kind:'allow_always'},{optionId:'deny-once-1',name:'Deny once',kind:'reject_once'}]}})
   send({jsonrpc:'2.0',id:'p2',method:'session/request_permission',params:{sessionId:'perm-session',toolCall:{toolCallId:'call-2',name:'write_file',rawInput:{Path:'b.txt',Content:'2'}},options:[{optionId:'always-2',name:'Always allow',kind:'allow_always'}]}})
   send({jsonrpc:'2.0',id:'p3',method:'session/request_permission',params:{sessionId:'perm-session',toolCall:{toolCallId:'call-3',name:'write_file',rawInput:{Path:'c.txt',Content:'3'}},options:[{optionId:'once-3',name:'Allow once',kind:'allow_once'},{optionId:'always-3',name:'Always allow',kind:'allow_always'}]}})
+  send({jsonrpc:'2.0',id:'stale',method:'session/request_permission',params:{sessionId:'old-session',toolCall:{toolCallId:'old-call',name:'write_file'},options:[{optionId:'once',name:'Allow once',kind:'allow_once'}]}})
 }}})`)
     const manager = new AntigravityAgentManager()
     try {
+      const requested: unknown[] = []
       const turn = await manager.startTurn({
         chatId: "perm-chat",
         cwd: root,
@@ -178,13 +237,15 @@ if(m.method==='session/prompt'){
         model: runtime.model,
         runtime,
         executionPolicy: { engine: "antigravity", permission: "ask" },
-        onPermissionRequest: async () => true,
+        onPermissionRequest: async request => { requested.push(request.id); return true },
       })
       for await (const _event of turn.stream) { /* drain */ }
       const outcomes = JSON.parse(readFileSync(outcomesFile, "utf8")) as Array<{ id: string; result: { outcome: { outcome: string; optionId?: string } } }>
       expect(outcomes.find(o => o.id === "p1")?.result.outcome).toEqual({ outcome: "selected", optionId: "deny-once-1" })
       expect(outcomes.find(o => o.id === "p2")?.result.outcome).toEqual({ outcome: "cancelled" })
       expect(outcomes.find(o => o.id === "p3")?.result.outcome).toEqual({ outcome: "selected", optionId: "once-3" })
+      expect(outcomes.find(o => o.id === "stale")?.result.outcome).toEqual({ outcome: "cancelled" })
+      expect(requested).not.toContain("stale")
     } finally { await manager.dispose() }
   }, 10000)
 
@@ -417,6 +478,10 @@ if(m.method==='session/prompt'){
     ;(coordinator as any).sessionRuntimes.set(chat.id, runtime)
     ;(coordinator as any).runtimeSelections.set(chat.id, JSON.stringify(["antigravity", runtime.model, undefined, undefined]))
     try {
+      await store.appendMessage(chat.id, { kind: "user_prompt", _id: "old", createdAt: 1, content: "Obsolete project context" })
+      await store.appendMessage(chat.id, { kind: "context_cleared", _id: "clear", createdAt: 2 })
+      await store.appendMessage(chat.id, { kind: "user_prompt", _id: "prior", createdAt: 3, content: "Use the sample order" })
+      await store.appendMessage(chat.id, { kind: "assistant_text", _id: "answer", createdAt: 4, text: "The sample has three items." })
       await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "antigravity", model: runtime.model, content: "Compute order total" })
       const deadline = Date.now() + 8000
       while (Date.now() < deadline) {
@@ -452,7 +517,10 @@ if(m.method==='session/prompt'){
         expect(meta.hasHook).toBe(true)
       }
       const prompts = readFileSync(promptsFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) as Array<{ sessionId: string; text: string }>
-      const mainPrompt = prompts.find(p => p.text.includes("Compute order total"))
+      const working = prompts.find(p => p.text.includes("WORKING MEMORY (W)"))
+      expect(working?.text).toContain("User: Use the sample order\nAssistant: The sample has three items.")
+      expect(working?.text).not.toContain("Obsolete project context")
+      const mainPrompt = prompts.find(p => p.sessionId.startsWith("agy-ses-") && p.text.includes("Compute order total"))
       expect(mainPrompt?.text).toContain("Use integer cents for currency")
       expect(mainPrompt?.text).toContain("Never store currency values as IEEE-754 floats")
       expect(mainPrompt?.text).not.toContain("load_memory_detail")
@@ -789,6 +857,8 @@ if(m.method==='session/prompt') send({jsonrpc:'2.0',id:m.id,result:{stopReason:'
       PATH: "/usr/bin",
       AWS_SECRET_ACCESS_KEY: "aws-secret",
       DATABASE_PASSWORD: "db-password",
+      ClientSecret: "custom-secret",
+      LEGACYAPI_KEY: "legacy-key",
       GITHUB_TOKEN: "ghp_secret",
       GH_TOKEN: "gho_secret",
       NPM_TOKEN: "npm_secret",
@@ -803,6 +873,7 @@ if(m.method==='session/prompt') send({jsonrpc:'2.0',id:m.id,result:{stopReason:'
     const cleaned = cleanConnectionEnv(dirtyEnv)
     for (const secretKey of [
       "AWS_SECRET_ACCESS_KEY", "DATABASE_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN",
+      "ClientSecret", "LEGACYAPI_KEY",
       "GOOGLE_APPLICATION_CREDENTIALS", "CLOUD_CODE_URL", "AGY_SESSION_ID", "AGY_PATH", "ANTIGRAVITY_CSRF_TOKEN",
     ]) {
       expect(cleaned[secretKey]).toBeUndefined()
@@ -813,6 +884,8 @@ if(m.method==='session/prompt') send({jsonrpc:'2.0',id:m.id,result:{stopReason:'
     const probeEnv = executableEnvironment(dirtyEnv)
     expect(probeEnv.AGY_PATH).toBe("/custom/bin/agy")
     expect(probeEnv.GITHUB_TOKEN).toBeUndefined()
+    expect(probeEnv.ClientSecret).toBeUndefined()
+    expect(probeEnv.LEGACYAPI_KEY).toBeUndefined()
     expect(probeEnv.CLOUD_CODE_URL).toBeUndefined()
     expect(probeEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
     expect(probeEnv.ANTIGRAVITY_CSRF_TOKEN).toBeUndefined()
