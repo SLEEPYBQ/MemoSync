@@ -366,11 +366,15 @@ describe("chat.getPreview", () => {
   })
 
   test("uses the coordinator's pending tool id to preview the question being asked", async () => {
-    const { router, transcript, ws } = createChatSnapshotHarness({ toolUseId: "question", toolKind: "ask_user_question" })
+    const harness = createChatSnapshotHarness({ toolUseId: "question", toolKind: "ask_user_question" })
+    const { router, transcript, ws } = harness
     transcript.push(
       { _id: "reply", createdAt: 1, kind: "assistant_text", text: "Let me check." },
       { _id: "question", createdAt: 2, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolName: "AskUserQuestion", toolId: "question", input: { questions: [{ question: "**Which** branch?" }] } } },
     )
+    transcript.push({ _id: "other", createdAt: 3, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolName: "AskUserQuestion", toolId: "other", input: { questions: [{ question: "Another question?" }] } } })
+    await subscribeChatHarness(harness)
+    expect(ws.sent.at(-1)).toMatchObject({ snapshot: { data: { runtime: { pendingToolId: "question" } } } })
     await router.handleMessage(ws as never, JSON.stringify({ v: PROTOCOL_VERSION, type: "command", id: "question-preview", command: { type: "chat.getPreview", chatId: "chat-1" } }))
     expect(ws.sent.at(-1)).toEqual({ v: PROTOCOL_VERSION, type: "ack", id: "question-preview", result: { lastAgentMessagePreview: "Which branch?" } })
   })
@@ -2745,6 +2749,8 @@ describe("chat memory command routing", () => {
             runtime: expect.objectContaining({
               status: "failed",
               pendingMemoryPreviewId: "prev-99",
+              pendingToolId: null,
+              supportsClientRequestId: true,
             }),
           }),
         }),

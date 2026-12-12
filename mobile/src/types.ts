@@ -210,6 +210,9 @@ export interface ChatRuntime {
   status: ChatActivityStatus
   /** Authoritative parked memory-preview id owned by the host runtime, or null when none is parked. */
   pendingMemoryPreviewId?: string | null
+  /** Authoritative pending interactive tool ID; older hosts omit this instead of sending null. */
+  pendingToolId?: string | null
+  supportsClientRequestId?: boolean
   isDraining: boolean
   provider: string | null
   planMode: boolean

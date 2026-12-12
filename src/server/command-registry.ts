@@ -20,6 +20,17 @@ export interface NativeCommandRuntime {
   /** A native reload/commands_changed event invalidates the current registry, including an empty response. */
   onChanged?: (listener: () => void) => () => void
 }
+interface IdempotentCommandSubmission {
+  clientRequestId: string
+  turnId: string
+  content: string
+}
+
+export interface CommandExecutionOptions {
+  submission?: IdempotentCommandSubmission
+  onOperationSettled?: (operation: CommandOperation) => void
+}
+
 interface Binding {
   identity: CommandRuntimeIdentity
   native: NativeCommandRuntime
@@ -32,8 +43,7 @@ interface Binding {
     command: RuntimeCommand,
     args: string,
     hostClientId?: string,
-    clientRequestId?: string,
-    dedupManagedByCaller?: boolean,
+    submission?: IdempotentCommandSubmission,
   ) => Promise<unknown>
   generation: number
   refresh?: Promise<ChatCommandCatalog>
@@ -163,11 +173,7 @@ export class CommandRegistry {
   async execute(
     command: ExecuteRuntimeCommand,
     hostClientId?: string,
-    options?: {
-      dedupManagedByCaller?: boolean
-      clientRequestId?: string
-      onOperationSettled?: (operation: CommandOperation) => void
-    },
+    options?: CommandExecutionOptions,
   ): Promise<unknown> {
     const b = this.bindings.get(command.chatId)
     if (!b || !b.native.alive()) throw new Error("Native session unavailable")
@@ -181,8 +187,8 @@ export class CommandRegistry {
     if ((entry.route === 'review-start' || entry.route === 'host-prompt') && b.identity.engine !== 'codex') throw new Error('Command route requires Codex')
     if (entry.route === 'host-prompt' && (entry.name !== 'init' || command.arguments?.trim())) throw new Error('Init does not accept arguments')
     if (entry.route !== "compact") {
-      return options?.clientRequestId !== undefined || options?.dedupManagedByCaller
-        ? b.submit(entry, command.arguments ?? "", hostClientId, options?.clientRequestId, options?.dedupManagedByCaller)
+      return options?.submission
+        ? b.submit(entry, command.arguments ?? "", hostClientId, options.submission)
         : b.submit(entry, command.arguments ?? "", hostClientId)
     }
     if (command.arguments?.trim()) throw new Error("Compact does not accept free-form instructions")

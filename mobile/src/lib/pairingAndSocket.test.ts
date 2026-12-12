@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi } from "bun:test"
+import { setImmediate as nextTurn } from "node:timers/promises"
 import type { AppStateStatus } from "react-native"
 import type { ClientEnvelope, ServerEnvelope } from "../types"
 import {
@@ -131,7 +132,10 @@ describe("pairing targets", () => {
     expect(parsePairingUri("memosync://pair?host=%5B2001%3Adb8%3A%3A1%5D&port=443&scheme=https")).toEqual({
       host: "2001:db8::1", port: 443, secure: true,
     })
-    expect(parsePairingUri("memosync://pair?host=host.test&port=80&scheme=ftp")?.secure).toBe(false)
+    expect(parsePairingUri("memosync://pair?host=host.test&port=443&scheme=HTTPS")?.secure).toBe(true)
+    for (const query of ["scheme=ftp", "scheme=", "scheme=%GG", "scheme=https&scheme=http", "scheme=https&host=other.test"]) {
+      expect(parsePairingUri(`memosync://pair?host=host.test&port=443&${query}`)).toBeNull()
+    }
     expect(parsePairingUri("memosync://pair?host=host.test&port=80#fragment")).toBeNull()
   })
 
@@ -238,6 +242,104 @@ describe("MemoSyncSocket", () => {
       teardownSocket()
       vi.useRealTimers()
     }
+  })
+
+  test("failed manual keychain removal retains drafts, but a concurrent revocation still disconnects", async () => {
+    const deletion = Promise.withResolvers<void>()
+    const remove = mock(async (key: string) => {
+      if (key === "memosync.pairing") throw new Error("Keychain locked")
+    })
+    mock.module("expo-secure-store", () => ({
+      WHEN_UNLOCKED_THIS_DEVICE_ONLY: 0,
+      getItemAsync: async () => null,
+      setItemAsync: async () => {},
+      deleteItemAsync: remove,
+    }))
+    mock.module("expo-crypto", () => ({ randomUUID: () => crypto.randomUUID() }))
+    // Load the stores only after installing Expo's native module doubles.
+    const { useHostStore } = await import("./hostStore")
+    const drafts = await import("./draftStore")
+    const credentials = { host: "host.test", port: 80, token, deviceName: "Phone" }
+    const { pair, forget } = useHostStore.getState()
+    try {
+      await pair(credentials)
+      const [ws] = FakeWebSocket.instances
+      ws.open()
+      drafts.updatePersistedDraftState("chat", state => ({ ...state, draft: "unsent" }), { immediate: false })
+      await expect(forget()).rejects.toThrow("Keychain locked")
+      expect(useHostStore.getState().credentials).toEqual(credentials)
+      expect(drafts.getCachedDraftState("chat")?.draft).toBe("unsent")
+      expect(ws.readyState).toBe(FakeWebSocket.OPEN)
+
+      remove.mockReturnValueOnce(deletion.promise)
+      const pending = forget()
+      ws.onclose?.({ code: 4001 })
+      expect(useHostStore.getState().credentials).toBeNull()
+      expect(drafts.getCachedDraftState("chat")).toBeNull()
+      deletion.reject(new Error("Keychain locked"))
+      await pending
+      await pair(credentials)
+      remove.mockResolvedValueOnce(undefined)
+      await forget()
+      expect(useHostStore.getState().credentials).toBeNull()
+      expect(FakeWebSocket.instances[1].closeCalls).toBe(1)
+    } finally {
+      useHostStore.setState({ credentials: null })
+      drafts.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("a late unauthorized probe cannot erase a pairing after a successful reconnect", async () => {
+    const response = Promise.withResolvers<Response>()
+    const probe = spyOn(globalThis, "fetch").mockReturnValue(response.promise)
+    const unauthorized = mock(() => {})
+    try {
+      const socket = ensureSocket("host.test", 443, token, unauthorized, true)
+      FakeWebSocket.instances[0].failConnection()
+      expect(probe).toHaveBeenCalledTimes(1)
+      await socket.ensureHealthyConnection()
+      FakeWebSocket.instances[1].open()
+      response.resolve(Response.json({ error: "Unauthorized" }, { status: 401 }))
+      await nextTurn()
+      expect(socket.getStatus()).toBe("connected")
+      expect(unauthorized).not.toHaveBeenCalled()
+    } finally {
+      probe.mockRestore()
+    }
+  })
+
+  test("only a host rejection, not a proxy login page, forgets the device", async () => {
+    const probe = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("<html>Log in</html>", { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ error: "Unauthorized" }, { status: 401 }))
+    const unauthorized = mock(() => {})
+    try {
+      const socket = ensureSocket("host.test", 443, token, unauthorized, true)
+      FakeWebSocket.instances[0].failConnection()
+      await nextTurn()
+      expect(unauthorized).not.toHaveBeenCalled()
+      await socket.ensureHealthyConnection()
+      FakeWebSocket.instances[1].failConnection()
+      await nextTurn()
+      expect(unauthorized).toHaveBeenCalledTimes(1)
+      await socket.ensureHealthyConnection()
+      expect(FakeWebSocket.instances).toHaveLength(2)
+    } finally {
+      probe.mockRestore()
+    }
+  })
+
+  test("foregrounding after native close rejects in-flight sends without waiting for the late close event", async () => {
+    const socket = ensureSocket("host.test", 80, token)
+    const [ws] = FakeWebSocket.instances
+    ws.open()
+    const send = socket.command({ type: "chat.send", chatId: "chat", content: "queued text" })
+    changeAppState("background")
+    ws.readyState = FakeWebSocket.CLOSED
+    changeAppState("active")
+    await expect(send).rejects.toThrow("Disconnected from the MemoSync host")
+    FakeWebSocket.instances[1].open()
+    expect(FakeWebSocket.instances[1].sent).toEqual([])
   })
 
   test("settling an old ping does not clear the newer foreground ping", async () => {

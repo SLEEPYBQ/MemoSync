@@ -1739,6 +1739,10 @@ export interface ChatRuntime {
   status: ChatActivityStatus
   /** Authoritative parked memory-preview id owned by the host runtime, or null when none is parked. */
   pendingMemoryPreviewId?: string | null
+  /** Only this native tool may accept a response. Older hosts omit the field. */
+  pendingToolId?: string | null
+  /** Keyed sends retain their id on both queue rows and committed prompts. */
+  supportsClientRequestId?: boolean
   isDraining: boolean
   provider: AgentProvider | null
   planMode: boolean

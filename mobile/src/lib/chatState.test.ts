@@ -6,14 +6,11 @@ import {
   OVERSIZED_UNCOMMITTED_SEND_ERROR,
   applyDraftEdit,
   applyFailedSendRestore,
-  applyPendingRestoredCommand,
-  applyRestoredCommandReplace,
   applyStartInFlightSend,
   canApplySnapshotSynchronously,
   captureColdStartBaseline,
   capturePreSendBaseline,
   clearInFlightSendState,
-  clearPendingRestoredCommand,
   createClientRequestId,
   deriveEffectiveChatStatus,
   deriveMemoryGateState,
@@ -23,11 +20,13 @@ import {
   hasUnconsumedPlanApproval,
   isStaleNativeCommandRestore,
   mergeTranscriptEntries,
+  parkRestoredDraft,
   parsePersistedDraftState,
   reconcileColdStartInFlightSend,
   reconcilePendingDequeueRestoreAgainstSnapshot,
   reconcilePendingRetryAgainstSnapshot,
   recoverConnectionModelSelection,
+  resolveParkedDraft,
   resolveSendClientRequestId,
   serializePersistedDraftState,
   serializePersistedDraftStateForStorage,
@@ -38,7 +37,7 @@ import {
 } from "./chatState"
 import { formatPairingCode, isValidHost, normalizeHostInput, parsePairingUri } from "./pairing"
 import type { ChatSnapshot, ClientCommand, QueuedChatMessage, TranscriptEntry } from "../types"
-import type { ChatCommandSocket, CommittedChatView, PerformSendArgs, SnapshotCoordinatorRefs } from "./chatScreenActions"
+import type { ChatCommandSocket, CommittedChatView, PendingSendReconciliation, PerformSendArgs, SnapshotCoordinatorRefs } from "./chatScreenActions"
 import type { DraftStorageBackend } from "./draftStore"
 
 const nativeRandomUUID = globalThis.crypto.randomUUID.bind(globalThis.crypto)
@@ -128,9 +127,9 @@ describe("mobile Fix 1: clientRequestId lifecycle and draft restoration", () => 
     expect(resolveSendClientRequestId(edited.draft, edited.pendingRetry, nextId)).toBe("uuid-2")
   })
 
-  test("merging an unacked send with newly typed text drops the old retry key", () => {
+  test("a definitely rejected ordinary send can merge with newer text without reusing its key", () => {
     const existing = { draft: "New message", pendingRetry: null, sendError: null }
-    const merged = applyFailedSendRestore(existing, "Old message", "Disconnected", "uuid-1")
+    const merged = applyFailedSendRestore(existing, "Old message", "Model unavailable", "uuid-1")
     expect(merged.draft).toBe("Old message\n\nNew message")
     expect(merged.pendingRetry).toBeNull()
   })
@@ -193,8 +192,10 @@ describe("mobile Fix 2: expired slash-command restore guard", () => {
     expect(shouldConfirmStaleCommandRestore(regularQueued, "Summarize the tests")).toBe(false)
   })
 
-  test("replacing draft with restored command clears any previous retry key and does not merge", () => {
-    const replaced = applyRestoredCommandReplace("/review")
+  test("replacing a draft with a recovered command does not carry the draft's retry key", () => {
+    const draft = applyFailedSendRestore(EMPTY_DRAFT_STATE, "Older message", "Offline", "previous-key")
+    const parked = parkRestoredDraft(draft, "/review")
+    const replaced = resolveParkedDraft(parked, parked.parkedDrafts![0]!, "replace")
     expect(replaced).toEqual({ draft: "/review", pendingRetry: null, sendError: null })
   })
 })
@@ -369,6 +370,17 @@ describe("mobile smoke assertions: plan mode, model selection, pending tool, pai
     expect(formatPairingCode("abcd1234efgh")).toBe("ABCD-1234-EFGH")
   })
 
+  test("the host identifies which outstanding tool can receive an answer", () => {
+    const entries: TranscriptEntry[] = [
+      { _id: "tool-1", createdAt: 1, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolId: "active" } },
+      { _id: "tool-2", createdAt: 2, kind: "tool_call", tool: { kind: "tool", toolKind: "ask_user_question", toolId: "not-active" } },
+    ]
+    expect(findPendingInteractiveToolId(entries, "waiting_for_user", "active")).toBe("active")
+    expect(findPendingInteractiveToolId(entries, "waiting_for_user", null)).toBeNull()
+    expect(findPendingInteractiveToolId(entries, "waiting_for_user", "outside-window")).toBeNull()
+    expect(findPendingInteractiveToolId(entries, "waiting_for_user")).toBe("not-active")
+  })
+
   test("a new prompt with the same text as a removed queue row consumes approval", () => {
     const removed: QueuedChatMessage = { id: "removed-queue-row", createdAt: 1, content: "Follow the plan" }
     const entries: TranscriptEntry[] = [
@@ -465,6 +477,35 @@ describe("F-3.1: separated in-flight tracking, cold-start reconciliation, unmoun
       action: "queue",
     })
     expect(result.state.inFlightSend).toBeUndefined()
+  })
+
+  test("keyed delivery cannot be inferred from another client's identical prompt or queue row", () => {
+    const content = "Continue"
+    const clientRequestId = "mobile-send"
+    const initial = applyStartInFlightSend(EMPTY_DRAFT_STATE, {
+      clientRequestId, content, action: "send",
+      baseline: captureColdStartBaseline([], []), sentAt: 1,
+    })
+    const liveBaseline = capturePreSendBaseline([], [])
+    const entries: TranscriptEntry[] = [
+      { _id: "desktop", kind: "user_prompt", createdAt: 2, content },
+    ]
+    const queue: QueuedChatMessage[] = [
+      { id: "other-phone", createdAt: 3, content, clientRequestId: "different-send" },
+    ]
+    expect(wasSendCommittedInSnapshot(content, liveBaseline, entries, queue, clientRequestId, true)).toBe(false)
+    expect(reconcileColdStartInFlightSend(initial, entries, queue, false, true).state).toMatchObject({
+      draft: content, pendingRetry: { clientRequestId },
+    })
+    // Even on a legacy host, a row with a different ID is not evidence.
+    expect(wasSendCommittedInSnapshot(content, liveBaseline, [], queue, clientRequestId)).toBe(false)
+    expect(reconcileColdStartInFlightSend(initial, [], queue).committed).toBe(false)
+    expect(wasSendCommittedInSnapshot(content, liveBaseline, entries, queue, clientRequestId)).toBe(true)
+    expect(reconcileColdStartInFlightSend(initial, entries, queue).committed).toBe(true)
+
+    const rewrittenQueue = [{ ...queue[0]!, content: "rewritten by host", clientRequestId }]
+    expect(wasSendCommittedInSnapshot(content, liveBaseline, entries, rewrittenQueue, clientRequestId, true)).toBe(true)
+    expect(reconcileColdStartInFlightSend(initial, entries, rewrittenQueue, false, true).committed).toBe(true)
   })
 
   test("switching follow-up mode between queue and steer mints a fresh clientRequestId while queue <-> send reuses it", () => {
@@ -605,7 +646,7 @@ describe("F-3.2 & F-4.1: draftStore CJK capacity, serialized Keychain writes, un
     ).toBe("K-huge-1")
   })
 
-  test("draftStore serializes Keychain writes (slow save -> fast clear), preserves newer drafts across unmount completion, persists pendingRestoredCommand, and wipes all keys on clearAllPersistedDrafts()", async () => {
+  test("draftStore serializes writes, preserves newer drafts across unmount, persists parked recovery, and wipes all keys", async () => {
     const draftStore = await import("./draftStore")
     const disk = new Map<string, string>()
     let releaseFirstSet!: () => void
@@ -669,18 +710,18 @@ describe("F-3.2 & F-4.1: draftStore CJK capacity, serialized Keychain writes, un
       expect(observed.at(-1)).toBe("New draft")
       unsub()
 
-      // 3. F-4.1: pendingRestoredCommand survives serialization and unmount/remount, and can be discarded cleanly.
+      // 3. A parked command survives serialization and can be discarded.
       draftStore.updatePersistedDraftState(
         "chat-unmount",
-        (live) => applyPendingRestoredCommand(live, "/review src/"),
+        (live) => parkRestoredDraft(live, "/review src/"),
         { immediate: true },
       )
       await draftStore.flushAllDraftWrites()
       const rawBeforeRestart = disk.get(draftStore.secureStoreKeyForDraft("chat-unmount"))
-      expect(parsePersistedDraftState(rawBeforeRestart)?.pendingRestoredCommand).toBe("/review src/")
-      const afterKeep = clearPendingRestoredCommand(draftStore.getCachedDraftState("chat-unmount")!)
-      expect(afterKeep.draft).toBe("New draft")
-      expect(afterKeep.pendingRestoredCommand).toBeUndefined()
+      const reloaded = parsePersistedDraftState(rawBeforeRestart)!
+      expect(reloaded.parkedDrafts).toEqual([{ content: "/review src/" }])
+      const afterKeep = resolveParkedDraft(reloaded, reloaded.parkedDrafts![0]!, "discard")
+      expect(afterKeep).toEqual({ ...EMPTY_DRAFT_STATE, draft: "New draft" })
 
       // 4. F-3.2: clearAllPersistedDrafts (called by hostStore.forget()) wipes RAM + all Keychain entries + index,
       // even after a cold restart where RAM is empty.
@@ -1178,10 +1219,10 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       store.flushPersistedDraftState(chatId)
       await store.flushAllDraftWrites()
       expect(parsePersistedDraftState(disk.get(key))).toMatchObject({
-        draft: saved.draft, pendingRestoredCommand: "/review",
-        pendingRestoredCommandRetry: { clientRequestId: "K-discard" },
+        draft: saved.draft,
+        parkedDrafts: [{ content: "/review", retry: { clientRequestId: "K-discard" } }],
       })
-      store.updatePersistedDraftState(chatId, clearPendingRestoredCommand)
+      store.updatePersistedDraftState(chatId, (live) => resolveParkedDraft(live, live.parkedDrafts![0]!, "discard"))
       expect(store.getCachedDraftState(chatId)?.draft).toBe(pasted)
       await store.flushAllDraftWrites()
 
@@ -1550,6 +1591,223 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("a supporting host's keyless prompt cannot clear a rehydrated send", async () => {
+    const chatId = "chat-reconcile-keyed"
+    const content = "Same text typed on both devices"
+    const initial = applyStartInFlightSend(EMPTY_DRAFT_STATE, {
+      clientRequestId: "K-mobile", content, action: "send",
+      baseline: captureColdStartBaseline([], []), sentAt: 1,
+    })
+    store.setDraftStorageBackendForTesting(mapStorage(new Map()))
+    try {
+      await store.updatePersistedDraftStateDurable(chatId, () => initial)
+      const base = makeSnapshot()
+      const desktopPrompt: TranscriptEntry = { _id: "desktop", createdAt: 2, kind: "user_prompt", content }
+      const snapshot = {
+        ...base,
+        runtime: { ...base.runtime, supportsClientRequestId: true },
+        messages: [desktopPrompt],
+      }
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, snapshot)
+      expect(store.getCachedDraftState(chatId)).toMatchObject({
+        draft: content, pendingRetry: { clientRequestId: "K-mobile" },
+      })
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, {
+        ...snapshot,
+        messages: [desktopPrompt, {
+          _id: "mobile", createdAt: 3, kind: "user_prompt", content: "Rewritten", clientRequestId: "K-mobile",
+        }],
+      })
+      expect(store.getCachedDraftState(chatId)).toBeNull()
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("timed-out ordinary sends stay separate from a newer draft and earlier recovery", async () => {
+    const chatId = "chat-timed-out-with-edits"
+    // A v2 entry from before multiple recoveries were supported.
+    const backend = mapStorage(new Map([[store.secureStoreKeyForDraft(chatId), JSON.stringify({
+      v: 2, p: "/review", pr: "K-previous", pa: "queue",
+    })]]))
+    const started = Promise.withResolvers<void>()
+    const disconnect = Promise.withResolvers<void>()
+    const newerDraft = "Type this while waiting"
+    const original = "Message that may have reached the host"
+    let pending: PendingSendReconciliation | null = null
+    const snapshot = makeSnapshot()
+    const clearPending = () => {
+      const current = pending
+      if (current) clearTimeout(current.timer)
+      pending = null
+      return current
+    }
+    store.setDraftStorageBackendForTesting(backend)
+    await store.loadPersistedDraftState(chatId)
+    const settled = Promise.withResolvers<void>()
+    const sending = actions.performChatSendAction(sendArgs({
+      command: async () => {
+        started.resolve()
+        await disconnect.promise
+        throw new Error("Disconnected from the MemoSync host")
+      },
+    }, {
+      chatId, content: original, generateId: () => "K-uncertain",
+      getLatestSnapshot: () => snapshot,
+      getPendingSendReconciliation: () => pending,
+      setPendingSendReconciliation: (next) => { pending = next },
+      clearPendingSendReconciliation: clearPending,
+      setReconcilingSend: (value) => { if (!value) settled.resolve() },
+      reconcileTimeoutMs: 0,
+    }))
+    try {
+      await started.promise
+      store.updatePersistedDraftState(chatId, (live) => applyDraftEdit(live, newerDraft))
+      disconnect.resolve()
+      await sending
+      await settled.promise
+      await store.flushAllDraftWrites()
+
+      store.setDraftStorageBackendForTesting(backend)
+      const restored = (await store.loadPersistedDraftState(chatId))!
+      expect(restored.draft).toBe(newerDraft)
+      const [earlier, uncertain] = restored.parkedDrafts!
+      expect(earlier).toEqual({ content: "/review", retry: { clientRequestId: "K-previous", action: "queue" } })
+      expect(uncertain?.content).toBe(original)
+      const afterDiscard = resolveParkedDraft(restored, earlier!, "discard")
+      expect(afterDiscard.draft).toBe(newerDraft)
+      const toRetry = resolveParkedDraft(afterDiscard, uncertain!, "replace")
+      expect(resolveSendClientRequestId(toRetry.draft, toRetry.pendingRetry)).toBe("K-uncertain")
+
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, {
+        ...snapshot,
+        messages: [{ _id: "committed", createdAt: 2, kind: "user_prompt", content: original, clientRequestId: "K-uncertain" }],
+      })
+      expect(store.getCachedDraftState(chatId)).toMatchObject({
+        draft: newerDraft, parkedDrafts: [earlier],
+      })
+    } finally {
+      disconnect.resolve()
+      await sending
+      clearPending()
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("a send waiting for durable storage does not dispatch across a chat reconnect", async () => {
+    const chatId = "chat-send-reconnect"
+    const key = store.secureStoreKeyForDraft(chatId)
+    const startedWriting = Promise.withResolvers<void>()
+    const finishWriting = Promise.withResolvers<void>()
+    const backend = mapStorage(new Map())
+    let currentConnection = true
+    store.setDraftStorageBackendForTesting({
+      ...backend,
+      setItemAsync: async (nextKey, value) => {
+        if (nextKey === key) {
+          startedWriting.resolve()
+          await finishWriting.promise
+        }
+        await backend.setItemAsync(nextKey, value)
+      },
+    })
+    const command = mock(async () => undefined as never)
+    const task = actions.performChatSendAction(sendArgs({ command }, {
+      chatId, canDispatch: () => currentConnection,
+    }))
+    try {
+      await startedWriting.promise
+      currentConnection = false
+      finishWriting.resolve()
+      await task
+      expect(command).not.toHaveBeenCalled()
+      expect(store.getCachedDraftState(chatId)?.draft).toBe("Review the example")
+      expect(store.getCachedDraftState(chatId)?.inFlightSend).toBeUndefined()
+    } finally {
+      finishWriting.resolve()
+      await task
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("a second screen cannot replace a send waiting for acknowledgment", async () => {
+    const chatId = "chat-reopened-send"
+    const started = Promise.withResolvers<void>()
+    const ack = Promise.withResolvers<void>()
+    const command = mock(async () => {
+      started.resolve()
+      await ack.promise
+      return undefined as never
+    })
+    store.setDraftStorageBackendForTesting(mapStorage(new Map()))
+    const first = actions.performChatSendAction(sendArgs({ command }, { chatId, isMounted: () => false }))
+    try {
+      await started.promise
+      const laterDraft = "Type this on the reopened screen"
+      store.updatePersistedDraftState(chatId, (current) => applyDraftEdit(current, laterDraft))
+      await actions.performChatSendAction(sendArgs({ command }, {
+        chatId, content: laterDraft, generateId: () => "K-second-screen",
+      }))
+      expect(command).toHaveBeenCalledTimes(1)
+      expect(store.getCachedDraftState(chatId)?.inFlightSend?.clientRequestId).toBe("K-durable")
+      ack.resolve()
+      await first
+      expect(store.getCachedDraftState(chatId)?.draft).toBe(laterDraft)
+    } finally {
+      ack.resolve()
+      await first
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("restoring an expired command after reconnect does not replace edits made after confirmation", async () => {
+    const chatId = "chat-edit-during-restore"
+    const backend = mapStorage(new Map())
+    const message: QueuedChatMessage = {
+      id: "q-edit-during-restore", content: "/review", createdAt: 1, rejection: "stale_native_command",
+    }
+    const started = Promise.withResolvers<void>()
+    const disconnect = Promise.withResolvers<void>()
+    store.setDraftStorageBackendForTesting(backend)
+    store.savePersistedDraftState(chatId, applyDraftEdit(EMPTY_DRAFT_STATE, "Approved for replacement"))
+    const restoring = actions.performQueuedMessageDequeueAction({
+      chatId, message, mode: "replace", getLatestSnapshot: () => null, isMounted: () => false,
+      socket: {
+        command: async () => {
+          started.resolve()
+          await disconnect.promise
+          throw new Error("Disconnected from the MemoSync host")
+        },
+      },
+    })
+    try {
+      await started.promise
+      const laterDraft = "New text typed while waiting for the host"
+      store.updatePersistedDraftState(chatId, (live) => applyDraftEdit(live, laterDraft))
+      disconnect.resolve()
+      await restoring
+      await store.flushAllDraftWrites()
+
+      store.setDraftStorageBackendForTesting(backend)
+      await store.loadPersistedDraftState(chatId)
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, makeSnapshot())
+      expect(store.getCachedDraftState(chatId)).toMatchObject({
+        draft: laterDraft,
+        parkedDrafts: [{ content: message.content }],
+      })
+      expect(store.getCachedDraftState(chatId)?.pendingDequeueRestore).toBeUndefined()
+    } finally {
+      disconnect.resolve()
+      await restoring
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
   test("an ambiguous dequeue keeps its restore slot until the next authoritative snapshot reconciles it", async () => {
     const chatId = "chat-ambiguous-dequeue"
     const disk = new Map<string, string>()
@@ -1572,6 +1830,9 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     try {
       await restore(first)
       expect(store.isDequeueActive(chatId, first.id)).toBe(false)
+      await actions.performQueuedMessageDequeueAction({
+        chatId, socket, message: first, mode: "remove", getLatestSnapshot: () => null, isMounted: () => true,
+      })
       await restore(second)
       expect(sent).toEqual([first.id])
 
@@ -1580,7 +1841,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       await restore(second)
       expect(sent).toEqual([first.id, second.id])
       expect(store.getCachedDraftState(chatId)).toMatchObject({
-        draft: first.content, pendingRestoredCommand: second.content,
+        draft: first.content, parkedDrafts: [{ content: second.content }],
       })
     } finally {
       await store.flushAllDraftWrites()
@@ -1599,7 +1860,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
         clientRequestId: "K-other-send", content: "Short send", action: "send",
         baseline: captureColdStartBaseline([], []), sentAt: 1,
       })
-      const initial = applyPendingRestoredCommand(inFlight, `/init ${"b".repeat(300)}`)
+      const initial = parkRestoredDraft(inFlight, `/init ${"b".repeat(300)}`)
       const backend = mapStorage(disk)
       store.setDraftStorageBackendForTesting(backend)
       store.savePersistedDraftState(chatId, initial)
@@ -1628,14 +1889,14 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
         store.setDraftStorageBackendForTesting(backend)
         const restored = await store.loadPersistedDraftState(chatId)
         expect(restored?.draft).toBe("")
-        expect(restored?.pendingRestoredCommand).toBe(content)
+        expect(restored?.parkedDrafts).toEqual([...initial.parkedDrafts!, { content }])
         expect(restored?.pendingDequeueRestore).toBeUndefined()
 
         store.setDraftStorageBackendForTesting(beforeAck)
         const pending = await store.loadPersistedDraftState(chatId)
         expect(pending?.pendingDequeueRestore).toEqual({ queuedMessageId: "q-long", content, mode: "restore_empty" })
         expect(pending?.inFlightSend).toEqual(inFlight.inFlightSend)
-        expect(pending?.pendingRestoredCommand).toBe(initial.pendingRestoredCommand)
+        expect(pending?.parkedDrafts).toEqual(initial.parkedDrafts)
       } finally {
         ack.resolve()
         await restore
@@ -1680,8 +1941,8 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       store.savePersistedDraftState(chatId, live, { immediate: false })
       finishReading.resolve()
       const merged = {
-        ...live, inFlightSend, pendingDequeueRestore, pendingRestoredCommand: "/review",
-        pendingRestoredCommandRetry: { clientRequestId: "K-parked", content: "/review", action: "steer" },
+        ...live, inFlightSend, pendingDequeueRestore,
+        parkedDrafts: [{ content: "/review", retry: { clientRequestId: "K-parked", action: "steer" } }],
       }
       expect(await load).toEqual(merged)
       expect(observed).toHaveBeenLastCalledWith(merged)
@@ -1804,20 +2065,26 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       },
     }, "Retry this draft", "Offline", "K-hidden-retry")
     let missing = false
+    let initialized = true
+    let older: TranscriptEntry[] = [
+      { _id: "earlier", createdAt: 0, kind: "user_prompt", content: "Earlier page" },
+    ]
+    let historyCursor: string | null = "before-earlier"
     let snapshot: ChatSnapshot | null = makeSnapshot()
     let view: CommittedChatView = { snapshot, knownEntries: [] }
     const refs: SnapshotCoordinatorRefs = {
       chatId, socket: { command: async () => { throw new Error("Unexpected socket command") } },
       getSnapshot: () => snapshot, setSnapshot: (next) => { snapshot = next },
       getKnownEntries: () => [], setKnownEntries: () => {},
-      getHistoryInitialized: () => false, setHistoryInitialized: () => {},
+      getHistoryInitialized: () => initialized, setHistoryInitialized: (next) => { initialized = next },
       getHistoryGeneration: () => 0, bumpHistoryGeneration: () => 1,
       getPendingWindowUpdates: () => 0, setPendingWindowUpdates: () => {},
       getWindowUpdates: () => Promise.resolve(), setWindowUpdates: () => {},
-      getPendingSendReconciliation: () => null, clearPendingSendReconciliation: () => null,
+      clearPendingSendReconciliation: () => null,
       getDraftStateFallback: () => EMPTY_DRAFT_STATE,
       setChatView: (next) => { view = next }, setMissing: (value) => { missing = value },
-      setOlderEntries: () => {}, setHistoryCursor: () => {}, setHasOlderHistory: () => {}, setHistoryError: () => {},
+      setOlderEntries: (next) => { older = next }, setHistoryCursor: (next) => { historyCursor = next },
+      setHasOlderHistory: () => {}, setHistoryError: () => {},
     }
     store.setDraftStorageBackendForTesting(backend)
     try {
@@ -1826,15 +2093,20 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       actions.applyIncomingChatSnapshot(refs, null)
       expect(missing).toBe(true)
       expect(view.snapshot).toBeNull()
-      expect(store.isInFlightSendActive(chatId)).toBe(false)
+      expect(older).toEqual([])
+      expect(historyCursor).toBeNull()
+      expect(store.isInFlightSendActive(chatId, "K-hidden-send")).toBe(true)
       await store.flushAllDraftWrites()
       expect(store.getCachedDraftState(chatId)).toEqual(state)
       expect(parsePersistedDraftState(disk.get(key))).toEqual(state)
 
+      store.clearInFlightSendActive(chatId, "K-hidden-send")
       actions.applyIncomingChatSnapshot(refs, makeSnapshot({
         messages: [{ _id: "p1", createdAt: 2, kind: "user_prompt", content: "Sent from mobile", clientRequestId: "K-hidden-send" }],
+        history: { hasOlder: true, olderCursor: "restored-window", recentLimit: 200 },
       }))
       expect(missing).toBe(false)
+      expect(historyCursor).toBe("restored-window")
       const { inFlightSend: _, ...expected } = state
       expect(store.getCachedDraftState(chatId)).toEqual(expected)
       await store.flushAllDraftWrites()
@@ -1851,13 +2123,12 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     const raw = serializePersistedDraftState(parked)
     expect(raw).not.toBeNull()
     const reloaded = parsePersistedDraftState(raw)!
-    const replace = applyRestoredCommandReplace("  /review", reloaded)
+    const replace = resolveParkedDraft(reloaded, reloaded.parkedDrafts![0]!, "replace")
     expect(resolveSendClientRequestId(replace.draft, replace.pendingRetry, {
       action: "steer", generateId: () => "K-new",
     })).toBe("K-parked")
-    expect(replace.pendingRestoredCommand).toBeUndefined()
-    expect(replace.pendingRestoredCommandRetry).toBeUndefined()
-    expect(clearPendingRestoredCommand(reloaded).pendingRestoredCommandRetry).toBeUndefined()
+    expect(replace.parkedDrafts).toBeUndefined()
+    expect(resolveParkedDraft(reloaded, reloaded.parkedDrafts![0]!, "discard").parkedDrafts).toBeUndefined()
     expect(reconcilePendingRetryAgainstSnapshot(reloaded, [
       { _id: "p1", createdAt: 2, kind: "user_prompt", content: "$review", clientRequestId: "K-parked" },
     ])).toEqual(original)
@@ -1887,13 +2158,13 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     )
     expect(restored.draft).toBe("Summarize failing CI jobs")
     expect(restored.draft).not.toContain("/review")
-    expect(restored.pendingRestoredCommand).toBe("/review")
+    expect(restored.parkedDrafts?.[0]?.content).toBe("/review")
     expect(restored.sendError).toBe("Disconnected from the MemoSync host")
 
     // Also works with leading whitespace and slash command arguments.
     const restoredWithArgs = applyFailedSendRestore(existing, "  /init", "Timed out", "K-init-1", "send")
     expect(restoredWithArgs.draft).toBe("Summarize failing CI jobs")
-    expect(restoredWithArgs.pendingRestoredCommand).toBe("  /init")
+    expect(restoredWithArgs.parkedDrafts?.[0]?.content).toBe("  /init")
 
     // Empty composer still restores slash command directly with retry key.
     const restoredEmpty = applyFailedSendRestore(EMPTY_DRAFT_STATE, "/review", "Offline", "K-slash-2", "send")
@@ -1903,7 +2174,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       content: "/review",
       action: "send",
     })
-    expect(restoredEmpty.pendingRestoredCommand).toBeUndefined()
+    expect(restoredEmpty.parkedDrafts).toBeUndefined()
   })
 
   test("F-4 + F-7 + F-8 + F-10: real ChatScreen action orchestrators handle post-timeout queued reconciliation, mid-dequeue disconnect/unmount/double-tap, slash non-merge, and atomic snapshot backfill", async () => {
@@ -1973,7 +2244,6 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
         setWindowUpdates: (p: Promise<void>) => {
           windowUpdates = p
         },
-        getPendingSendReconciliation: () => pendingSendReconciliation,
         clearPendingSendReconciliation: clearPending,
         getDraftStateFallback: () => draftStore.getCachedDraftState("chat-1") ?? EMPTY_DRAFT_STATE,
         setChatView: (view: import("./chatScreenActions").CommittedChatView) => {
@@ -2195,7 +2465,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
           return {
             messages: [
               { _id: "m1", createdAt: 1, kind: "user_prompt", content: "First" },
-              { _id: "m2", createdAt: 2, kind: "assistant_text", text: "Gap bridged" },
+              { _id: "m2", createdAt: 2, kind: "user_prompt", content: "Gap bridged", clientRequestId: "K-gap" },
             ],
             hasOlder: false,
             olderCursor: null,
@@ -2214,6 +2484,19 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       )
       expect(committedViews).toHaveLength(1)
 
+      // The user's send went through, but it is outside the new snapshot's
+      // tail window. A new composer edit must not be merged with that send.
+      await actions.performChatSendAction(sendArgs(disconnectSocket, {
+        content: "Gap bridged",
+        generateId: () => "K-gap",
+        getLatestSnapshot: () => latestSnapshot,
+        getKnownEntries: () => knownEntries,
+        clearPendingSendReconciliation: clearPending,
+        setPendingSendReconciliation: (next) => { pendingSendReconciliation = next },
+        getPendingSendReconciliation: () => pendingSendReconciliation,
+      }))
+      draftStore.updatePersistedDraftState("chat-1", (current) => applyDraftEdit(current, "New draft"))
+
       // Gapped snapshot (m1 missing, m3 arrived) -> defers view commit until chat.loadHistory bridges m2!
       actions.applyIncomingChatSnapshot(
         refs,
@@ -2227,6 +2510,9 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       expect(backfillCalls).toHaveLength(1)
       expect(committedViews).toHaveLength(2)
       expect(committedViews[1]!.knownEntries.map((e) => e._id)).toEqual(["m1", "m2", "m3"])
+      expect(draftStore.getCachedDraftState("chat-1")).toEqual({
+        ...EMPTY_DRAFT_STATE, draft: "New draft",
+      })
     } finally {
       await draftStore.flushAllDraftWrites()
       draftStore.setDraftStorageBackendForTesting()

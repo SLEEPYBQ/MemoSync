@@ -3715,7 +3715,7 @@ describe("durable queued startup", () => {
       }, {
         enqueue: command => h.coordinator.enqueue(command), steer: command => h.coordinator.steer(command),
         isQueued: (id, row) => Boolean(h.store.getQueuedMessage(id, row)),
-        isRunning: id => h.coordinator.getActiveStatuses().has(id),
+        hasPrompt: (id, row) => h.store.getMessages(id).some(entry => entry.kind === "user_prompt" && entry._id === row),
         remove: (id, row) => h.store.removeQueuedMessage(id, row),
       })
       expect(h.prompts().slice(1)).toEqual([expect.objectContaining({ _id: selected.queuedMessageId, steered: true })])
@@ -3995,7 +3995,7 @@ describe("durable queued startup", () => {
         },
         steer: command => h.coordinator.steer(command),
         isQueued: (chatId, id) => Boolean(h.store.getQueuedMessage(chatId, id)),
-        isRunning: () => true,
+        hasPrompt: (_chatId, id) => h.store.messages.some(entry => entry.kind === "user_prompt" && entry._id === id),
         remove: (chatId, id) => h.store.removeQueuedMessage(chatId, id),
       })
       expect(h.store.getQueuedMessage("chat-1", result.queuedMessageId)).toMatchObject({ content: "claimed task" })

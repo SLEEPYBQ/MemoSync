@@ -7,7 +7,7 @@ describe("enqueueAndMaybeSteer", () => {
     const dependencies = {
       enqueue: async () => { calls.push("enqueue"); return { queuedMessageId: "q1" } },
       steer: async (command: { queuedMessageId: string }) => { calls.push(`steer:${command.queuedMessageId}`) },
-      isQueued: () => true, isRunning: () => true, remove: async () => {},
+      isQueued: () => true, hasPrompt: () => false, remove: async () => {},
     }
     const command = { type: "message.enqueue" as const, chatId: "c1", content: "hello" }
     await enqueueAndMaybeSteer(command, dependencies)
@@ -21,12 +21,30 @@ describe("enqueueAndMaybeSteer", () => {
     const dependencies = {
       enqueue: async () => ({ queuedMessageId: "q1" }),
       steer: async () => { throw new Error("Queued message not found") },
-      isQueued: () => false, isRunning: () => true, remove: async () => {},
+      isQueued: () => false,
+      hasPrompt: (_chatId: string, id: string) => id === "q1",
+      remove: async () => {},
     }
     await expect(enqueueAndMaybeSteer(command, dependencies)).resolves.toEqual({ queuedMessageId: "q1" })
-    await expect(enqueueAndMaybeSteer(command, { ...dependencies, isRunning: () => false })).rejects.toThrow("Queued message not found")
-    await expect(enqueueAndMaybeSteer(command, { ...dependencies, steer: async () => { throw new Error("permission denied") } })).rejects.toThrow("permission denied")
+    await expect(enqueueAndMaybeSteer(command, { ...dependencies, hasPrompt: () => false })).rejects.toThrow("Queued message not found")
   })
+  test("acks the exact prompt when it commits during steer rollback", async () => {
+    let promptId: string | undefined
+    const result = await enqueueAndMaybeSteer({
+      type: "message.enqueue", chatId: "c1", content: "hello", steer: true,
+    }, {
+      enqueue: async () => ({ queuedMessageId: "q1" }),
+      steer: async () => { throw new Error("permission denied") },
+      isQueued: () => true,
+      hasPrompt: (_chatId, id) => promptId === id,
+      remove: async (_chatId, id) => {
+        promptId = id
+        throw new Error("Queued message not found")
+      },
+    })
+    expect(result).toEqual({ queuedMessageId: "q1" })
+  })
+
   test("a steer that fails while the message stays queued succeeds as an enqueue, so a retry can't duplicate it", async () => {
     const queue = new Set<string>()
     let next = 0
@@ -35,7 +53,7 @@ describe("enqueueAndMaybeSteer", () => {
       // Steer re-checks after cancelling and refuses before touching the queue.
       steer: async () => { throw new Error("Chat is still running") },
       isQueued: (_chatId: string, id: string) => queue.has(id),
-      isRunning: () => true,
+      hasPrompt: () => false,
       remove: async (_chatId: string, id: string) => { queue.delete(id) },
     }
     const command = { type: "message.enqueue" as const, chatId: "c1", content: "hello", steer: true }
@@ -49,7 +67,7 @@ describe("enqueueAndMaybeSteer", () => {
       // e.g. an admission check refusing the prompt before it touches the queue
       steer: async () => { throw new Error("Prompt not allowed") },
       isQueued: (_chatId: string, id: string) => queue.has(id),
-      isRunning: () => false,
+      hasPrompt: () => false,
       remove: async (_chatId: string, id: string) => { queue.delete(id) },
     }
     const command = { type: "message.enqueue" as const, chatId: "c1", content: "hello", steer: true }
@@ -62,7 +80,7 @@ describe("enqueueAndMaybeSteer", () => {
       enqueue: async () => ({ queuedMessageId: "q1", deduplicated: true as const }),
       steer: async () => { steerCalls += 1; throw new Error("must not steer again") },
       isQueued: () => false,
-      isRunning: () => false,
+      hasPrompt: () => false,
       remove: async () => {},
     }
     const command = { type: "message.enqueue" as const, chatId: "c1", content: "hello", clientRequestId: "k1", steer: true }
@@ -91,7 +109,7 @@ describe("enqueueAndMaybeSteer", () => {
         }
       },
       isQueued: (_chatId: string, id: string) => queue.has(id),
-      isRunning: () => false,
+      hasPrompt: () => false,
       remove: async (_chatId: string, id: string) => {
         const key = queue.get(id)
         queue.delete(id)

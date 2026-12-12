@@ -252,7 +252,8 @@ export function deriveChatSnapshot(
   streamingTexts?: Map<string, string>,
   commandCatalog?: ChatRuntime["commandCatalog"],
   harness?: import("../shared/harness-capabilities").ChatHarnessSnapshot,
-  pendingMemoryPreviewId?: string | null
+  pendingMemoryPreviewId?: string | null,
+  pendingToolId: string | null = null,
 ): ChatSnapshot | null {
   const chat = state.chatsById.get(chatId)
   if (!chat || chat.deletedAt) return null
@@ -267,6 +268,8 @@ export function deriveChatSnapshot(
         ...(chat.titleUiText ? { titleUiText: chat.titleUiText } : {}),
     status: deriveStatus(chat, activeStatuses.get(chat.id)),
     ...(pendingMemoryPreviewId !== undefined ? { pendingMemoryPreviewId } : {}),
+    pendingToolId,
+    supportsClientRequestId: true,
     isDraining: drainingChatIds.has(chat.id),
     provider: chat.provider,
     memoryDisabled: chat.memoryDisabled ?? false,

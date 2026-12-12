@@ -34,10 +34,16 @@ export function SettingsScreen() {
   const confirmForget = () => {
     Alert.alert(
       "Forget this device?",
-      "The pairing token is removed from this device. To fully revoke access, also remove the device in MemoSync settings on your computer.",
+      "This removes the pairing token and all unsent drafts from this device. To fully revoke access, also remove the device in MemoSync settings on your computer.",
       [
         { text: "Cancel", style: "cancel" },
-        { text: "Forget", style: "destructive", onPress: () => void forget() },
+        {
+          text: "Forget",
+          style: "destructive",
+          onPress: () => void forget().catch(() => {
+            Alert.alert("Could not forget this device", "Unlock your device and try again, or revoke the device in MemoSync settings on your computer.")
+          }),
+        },
       ],
     )
   }

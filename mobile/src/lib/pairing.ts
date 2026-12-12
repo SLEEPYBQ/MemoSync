@@ -98,17 +98,22 @@ export function parsePairingUri(uri: string): PairingTarget | null {
   const params = new Map<string, string>()
   for (const pair of query.split("&")) {
     const eq = pair.indexOf("=")
-    if (eq <= 0) continue
+    if (eq <= 0) return null
     try {
-      params.set(decodeURIComponent(pair.slice(0, eq)), decodeURIComponent(pair.slice(eq + 1)))
+      const key = decodeURIComponent(pair.slice(0, eq)).toLowerCase()
+      if (params.has(key)) return null
+      params.set(key, decodeURIComponent(pair.slice(eq + 1)))
     } catch {
-      // Malformed percent-encoding — ignore that pair.
+      return null
     }
   }
   const host = params.get("host")
   const port = parsePortString(params.get("port"))
   if (!host || !isValidHost(host) || !Number.isFinite(port)) return null
-  return { host: unbracketHost(host), port, secure: params.get("scheme") === "https" }
+  // Only an omitted scheme implies the historical plain-HTTP transport.
+  const scheme = params.get("scheme")?.toLowerCase() ?? "http"
+  if (scheme !== "http" && scheme !== "https") return null
+  return { host: unbracketHost(host), port, secure: scheme === "https" }
 }
 
 /** Accept `host`, `host:port`, `http(s)://host(:port)` (copied from desktop
@@ -180,32 +185,6 @@ async function fetchWithTimeout(url: string, init: RequestInit, signal?: AbortSi
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener("abort", abort)
-  }
-}
-
-/**
- * Validate a persisted bearer token against the device-accessible remote-access
- * status route. Network and unexpected statuses are deliberately "unknown":
- * an offline host must not erase a usable pairing.
- */
-export async function validateDeviceToken(
-  host: string,
-  port: number,
-  token: string,
-  secure = false,
-): Promise<"valid" | "invalid" | "unknown"> {
-  try {
-    const response = await fetchWithTimeout(`${hostBaseUrl(host, port, secure)}/api/remote-access/status`, {
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-    })
-    if (response.status === 401) return "invalid"
-    if (!response.ok) return "unknown"
-    return "valid"
-  } catch {
-    return "unknown"
   }
 }
 

@@ -28,8 +28,6 @@ import { hostBaseUrl } from "../lib/pairing"
 import {
   EMPTY_DRAFT_STATE,
   applyDraftEdit,
-  applyRestoredCommandReplace,
-  clearPendingRestoredCommand,
   commandCatalogModelSelection,
   createClientRequestId,
   deriveEffectiveChatStatus,
@@ -42,7 +40,9 @@ import {
   latestSystemInitModelSelection,
   mergeTranscriptEntries,
   normalizedToolKind,
+  reconcileColdStartInFlightSend,
   recoverConnectionModelSelection,
+  resolveParkedDraft,
   shouldConfirmStaleCommandRestore,
   type MemoryGateState,
   type OpenCheckupGate,
@@ -945,12 +945,15 @@ export function ChatScreen({ route, navigation }: Props) {
   const knownEntries = chatView.knownEntries
   const [missing, setMissing] = useState(false)
   const [socketStatus, setSocketStatus] = useState<SocketStatus>("disconnected")
+  const [chatReady, setChatReady] = useState(false)
+  const chatReadyRef = useRef(false)
   const [modelAccess, setModelAccess] = useState<ModelAccessSnapshot | null>(null)
   const [draftState, setDraftState] = useState<PersistedDraftState>(
     () => getCachedDraftState(chatId) ?? EMPTY_DRAFT_STATE,
   )
   const draft = draftState.draft
-  const pendingRestoredCommand = draftState.pendingRestoredCommand ?? null
+  const parkedDraft = draftState.parkedDrafts?.[0]
+  const parkedKind = parkedDraft?.content.trimStart().startsWith("/") ? "command" : "message"
   const [sending, setSending] = useState(false)
   const [reconcilingSend, setReconcilingSend] = useState(false)
   const [dequeuingIds, setDequeuingIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -1002,11 +1005,9 @@ export function ChatScreen({ route, navigation }: Props) {
     [chatId],
   )
 
-  const reconcilePersistedDraftAgainstSnapshot = useCallback(
-    (value: ChatSnapshot, entriesOverride?: readonly TranscriptEntry[]) => {
-      reconcilePersistedDraftAgainstChatSnapshot(chatId, value, entriesOverride, draftStateRef.current)
-    },
-    [chatId],
+  const canUseChatSnapshot = useCallback(
+    () => chatReadyRef.current && snapshot !== null && snapshot === snapshotRef.current,
+    [snapshot],
   )
 
   useEffect(() => {
@@ -1029,23 +1030,16 @@ export function ChatScreen({ route, navigation }: Props) {
     draftStateRef.current = initial
     setDraftState(initial)
     setSendError(initial.sendError)
-    if ((cached?.inFlightSend || cached?.pendingRetry || cached?.pendingDequeueRestore || cached?.pendingRestoredCommandRetry) && snapshotRef.current) {
-      reconcilePersistedDraftAgainstSnapshot(snapshotRef.current)
-    }
     if (!cached) {
-      void loadPersistedDraftState(chatId).then((loaded) => {
-        if (cancelled || !loaded) return
+      void loadPersistedDraftState(chatId).then(() => {
+        if (cancelled) return
+        const loaded = getCachedDraftState(chatId) ?? EMPTY_DRAFT_STATE
         draftStateRef.current = loaded
         setDraftState(loaded)
         setSendError(loaded.sendError)
-        if (
-          snapshotRef.current &&
-          (loaded.pendingRetry ||
-            loaded.pendingRestoredCommandRetry ||
-            (loaded.inFlightSend && !isInFlightSendActive(chatId, loaded.inFlightSend.clientRequestId)) ||
-            (loaded.pendingDequeueRestore && !isDequeueActive(chatId, loaded.pendingDequeueRestore.queuedMessageId)))
-        ) {
-          reconcilePersistedDraftAgainstSnapshot(snapshotRef.current)
+        const current = snapshotRef.current
+        if (chatReadyRef.current && current?.runtime.chatId === chatId) {
+          reconcilePersistedDraftAgainstChatSnapshot(chatId, current, knownEntriesRef.current, loaded)
         }
       })
     }
@@ -1054,7 +1048,7 @@ export function ChatScreen({ route, navigation }: Props) {
       if (useHostStore.getState().credentials !== null) flushPersistedDraftState(chatId)
       unsubscribeDraft()
     }
-  }, [chatId, reconcilePersistedDraftAgainstSnapshot])
+  }, [chatId])
 
   const clearPendingSendReconciliation = useCallback(() => {
     const pending = pendingSendReconciliationRef.current
@@ -1069,6 +1063,22 @@ export function ChatScreen({ route, navigation }: Props) {
     () => mergeTranscriptEntries(olderEntries, knownEntries),
     [olderEntries, knownEntries],
   )
+
+  useEffect(() => {
+    // The previous screen can time out after this one has already subscribed.
+    // In that case there may be no further snapshot to release the send slot.
+    const inFlight = draftState.inFlightSend
+    if (!inFlight?.errorMessage || isInFlightSendActive(chatId, inFlight.clientRequestId) ||
+        !snapshot || !canUseChatSnapshot()) return
+    commitDraftState((current) => current.inFlightSend === inFlight
+      ? reconcileColdStartInFlightSend(
+          current, transcriptEntries, snapshot.queuedMessages, snapshot.history.hasOlder,
+          snapshot.runtime.supportsClientRequestId,
+        ).state
+      : current,
+    )
+  }, [canUseChatSnapshot, chatId, chatReady, commitDraftState, draftState.inFlightSend, snapshot, transcriptEntries])
+
   const wireStatus = snapshot?.runtime.status
   const pendingMemoryPreviewId = snapshot?.runtime.pendingMemoryPreviewId
   const memoryGateState = useMemo(
@@ -1097,14 +1107,29 @@ export function ChatScreen({ route, navigation }: Props) {
   useEffect(() => {
     const socket = getSocket()
     if (!socket) return
-    const offStatus = socket.onStatus(setSocketStatus)
+    const suspendChatActions = () => {
+      chatReadyRef.current = false
+      setChatReady(false)
+    }
+    const invalidateHistoryRequests = () => {
+      historyGenerationRef.current += 1
+      windowUpdatesRef.current = Promise.resolve()
+      pendingWindowUpdatesRef.current = 0
+      historyLoadingRef.current = false
+      setHistoryLoading(false)
+    }
+    suspendChatActions()
+    invalidateHistoryRequests()
+    const offStatus = socket.onStatus((next) => {
+      setSocketStatus(next)
+      if (next !== "connected") {
+        suspendChatActions()
+        invalidateHistoryRequests()
+      }
+    })
     historyInitializedRef.current = false
-    historyGenerationRef.current += 1
-    historyLoadingRef.current = false
     snapshotRef.current = null
     knownEntriesRef.current = []
-    windowUpdatesRef.current = Promise.resolve()
-    pendingWindowUpdatesRef.current = 0
     atEndRef.current = true
     userScrolledRef.current = false
     setAtEnd(true)
@@ -1129,6 +1154,7 @@ export function ChatScreen({ route, navigation }: Props) {
             getSnapshot: () => snapshotRef.current,
             setSnapshot: (next) => {
               snapshotRef.current = next
+              suspendChatActions()
             },
             getKnownEntries: () => knownEntriesRef.current,
             setKnownEntries: (next) => {
@@ -1151,12 +1177,20 @@ export function ChatScreen({ route, navigation }: Props) {
             setWindowUpdates: (next) => {
               windowUpdatesRef.current = next
             },
-            getPendingSendReconciliation: () => pendingSendReconciliationRef.current,
             clearPendingSendReconciliation,
             getDraftStateFallback: () => draftStateRef.current,
-            setChatView,
+            setChatView: (view) => {
+              const ready = view.snapshot !== null && view.snapshot === snapshotRef.current && socket.getStatus() === "connected"
+              chatReadyRef.current = ready
+              setChatReady(ready)
+              setChatView(view)
+            },
             setMissing,
-            setOlderEntries,
+            setOlderEntries: (next) => {
+              historyLoadingRef.current = false
+              setHistoryLoading(false)
+              setOlderEntries(next)
+            },
             setHistoryCursor,
             setHasOlderHistory,
             setHistoryError,
@@ -1174,6 +1208,7 @@ export function ChatScreen({ route, navigation }: Props) {
       // state for a closed chat.
       historyGenerationRef.current += 1
       pendingWindowUpdatesRef.current = 0
+      chatReadyRef.current = false
       const pendingSend = clearPendingSendReconciliation()
       if (pendingSend) {
         // Release the in-process active marker while leaving `inFlightSend` in
@@ -1185,14 +1220,15 @@ export function ChatScreen({ route, navigation }: Props) {
       unsubscribe()
       unsubscribeSidebar()
     }
-  }, [chatId, clearPendingSendReconciliation, reconcilePersistedDraftAgainstSnapshot])
+  }, [chatId, credentials, clearPendingSendReconciliation])
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
       setForegrounded(state === "active")
+      if (state !== "active") flushPersistedDraftState(chatId)
     })
     return () => subscription.remove()
-  }, [])
+  }, [chatId])
 
   useEffect(() => {
     if (!credentials) return
@@ -1225,15 +1261,16 @@ export function ChatScreen({ route, navigation }: Props) {
   // visible in the foreground. Unlike transcript length, that flag still changes
   // after the 200-entry live window fills.
   useEffect(() => {
-    if (!snapshot || !sidebarUnread || !foregrounded) return
+    if (!canUseChatSnapshot() || !sidebarUnread || !foregrounded) return
     getSocket()
       ?.command({ type: "chat.markRead", chatId })
       .catch(() => {})
-  }, [chatId, snapshot, sidebarUnread, foregrounded])
+  }, [canUseChatSnapshot, chatId, chatReady, sidebarUnread, foregrounded])
 
+  const wirePendingToolId = snapshot?.runtime.pendingToolId
   const pendingToolId = useMemo(
-    () => findPendingInteractiveToolId(transcriptEntries, wireStatus),
-    [transcriptEntries, wireStatus],
+    () => findPendingInteractiveToolId(transcriptEntries, wireStatus, wirePendingToolId),
+    [transcriptEntries, wireStatus, wirePendingToolId],
   )
 
   useEffect(() => {
@@ -1266,7 +1303,7 @@ export function ChatScreen({ route, navigation }: Props) {
 
   const loadOlderHistory = useCallback(async () => {
     const socket = getSocket()
-    if (!socket || !historyCursor || historyLoadingRef.current || !hasOlderHistory) return
+    if (!socket || !canUseChatSnapshot() || !historyCursor || historyLoadingRef.current || !hasOlderHistory) return
     const generation = historyGenerationRef.current
     historyLoadingRef.current = true
     setHistoryLoading(true)
@@ -1292,7 +1329,7 @@ export function ChatScreen({ route, navigation }: Props) {
         setHistoryLoading(false)
       }
     }
-  }, [chatId, hasOlderHistory, historyCursor])
+  }, [canUseChatSnapshot, chatId, hasOlderHistory, historyCursor])
 
   const composerModelSelection = useMemo(() => {
     // Prefer the host-published command selection: unlike transcript
@@ -1320,7 +1357,7 @@ export function ChatScreen({ route, navigation }: Props) {
       !socket ||
       sending ||
       reconcilingSend ||
-      socketStatus !== "connected" ||
+      !canUseChatSnapshot() ||
       effectivePlanMode === undefined
     ) {
       return
@@ -1330,8 +1367,8 @@ export function ChatScreen({ route, navigation }: Props) {
         ? "steer"
         : "queue"
       : "send"
-    const combinedEntries = mergeTranscriptEntries(transcriptEntries, snapshotRef.current?.messages ?? [])
-    const baselineQueue = snapshotRef.current?.queuedMessages ?? snapshot?.queuedMessages ?? []
+    const baselineQueue = snapshot?.queuedMessages ?? []
+    const connectionGeneration = historyGenerationRef.current
     await performChatSendAction({
       chatId,
       content,
@@ -1341,11 +1378,12 @@ export function ChatScreen({ route, navigation }: Props) {
       socket,
       effectivePlanMode,
       composerModelSelection,
-      combinedEntries,
+      combinedEntries: transcriptEntries,
       baselineQueue,
       getLatestSnapshot: () => snapshotRef.current,
       getKnownEntries: () => knownEntriesRef.current,
       isMounted: () => mountedRef.current,
+      canDispatch: () => historyGenerationRef.current === connectionGeneration,
       clearPendingSendReconciliation,
       setPendingSendReconciliation: (next) => {
         pendingSendReconciliationRef.current = next
@@ -1357,10 +1395,10 @@ export function ChatScreen({ route, navigation }: Props) {
     })
   }, [
     active,
+    canUseChatSnapshot,
     chatId,
     sending,
     reconcilingSend,
-    socketStatus,
     sendPresentation.action,
     effectivePlanMode,
     composerModelSelection,
@@ -1370,16 +1408,17 @@ export function ChatScreen({ route, navigation }: Props) {
   ])
 
   const interrupt = useCallback(() => {
+    if (!canUseChatSnapshot()) return
     getSocket()
       ?.command({ type: "chat.cancel", chatId })
       .catch((error) => {
         if (mountedRef.current) setSendError(describeSendError(error))
       })
-  }, [chatId])
+  }, [canUseChatSnapshot, chatId])
 
   const performDequeue = useCallback(
     (message: QueuedChatMessage, mode: "remove" | "restore_empty" | "replace") => {
-      if (mode !== "remove" && hasPendingQueuedRestore(draftStateRef.current)) return
+      if (!canUseChatSnapshot() || (mode !== "remove" && hasPendingQueuedRestore(draftStateRef.current))) return
       void performQueuedMessageDequeueAction({
         chatId,
         message,
@@ -1405,7 +1444,7 @@ export function ChatScreen({ route, navigation }: Props) {
         onError: setSendError,
       })
     },
-    [chatId],
+    [canUseChatSnapshot, chatId],
   )
 
   const dequeue = useCallback(
@@ -1440,7 +1479,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const respondTool = useCallback(
     async (toolUseId: string, option: PendingApprovalOption) => {
       const socket = getSocket()
-      if (!socket) return
+      if (!socket || !canUseChatSnapshot()) return
       setRespondingKey(option.key)
       setSendError(null)
       try {
@@ -1466,7 +1505,7 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [chatId, transcriptEntries, snapshot?.queuedMessages, setPlanModeOverride],
+    [canUseChatSnapshot, chatId, transcriptEntries, snapshot?.queuedMessages, setPlanModeOverride],
   )
 
   const respondMemoryPreview = useCallback(
@@ -1475,7 +1514,7 @@ export function ChatScreen({ route, navigation }: Props) {
       option: PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] },
     ) => {
       const socket = getSocket()
-      if (!socket) return
+      if (!socket || !canUseChatSnapshot()) return
       setRespondingKey(option.key)
       setSendError(null)
       try {
@@ -1493,13 +1532,13 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [chatId],
+    [canUseChatSnapshot, chatId],
   )
 
   const skipMemoryStage = useCallback(
     async (kind: "proposals" | "transfer" | "checkup", stageId: string, key: string) => {
       const socket = getSocket()
-      if (!socket) return
+      if (!socket || !canUseChatSnapshot()) return
       setRespondingKey(key)
       setSendError(null)
       try {
@@ -1531,7 +1570,7 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [chatId],
+    [canUseChatSnapshot, chatId],
   )
 
   const handleScrollBeginDrag = useCallback(() => {
@@ -1618,7 +1657,7 @@ export function ChatScreen({ route, navigation }: Props) {
               entry={item}
               pendingToolId={pendingToolId}
               memoryGateState={memoryGateState}
-              interactionDisabled={socketStatus !== "connected"}
+              interactionDisabled={!chatReady}
               respondingKey={respondingKey}
               onInlineInputFocusChange={handleInlineInputFocusChange}
               onRespondTool={respondTool}
@@ -1637,12 +1676,12 @@ export function ChatScreen({ route, navigation }: Props) {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="Load older messages"
-                    disabled={historyLoading || socketStatus !== "connected"}
+                    disabled={historyLoading || !chatReady}
                     hitSlop={6}
                     onPress={() => void loadOlderHistory()}
                     style={({ pressed }) => [
                       styles.historyButton,
-                      { backgroundColor: colors.secondary, borderColor: colors.border, opacity: historyLoading || socketStatus !== "connected" ? 0.55 : pressed ? 0.82 : 1 },
+                      { backgroundColor: colors.secondary, borderColor: colors.border, opacity: historyLoading || !chatReady ? 0.55 : pressed ? 0.82 : 1 },
                     ]}
                   >
                     {historyLoading ? <ActivityIndicator size="small" color={colors.mutedForeground} /> : null}
@@ -1717,7 +1756,8 @@ export function ChatScreen({ route, navigation }: Props) {
                 {queuedMessages.map((message) => {
                   const rejected = message.rejection === "stale_native_command"
                   const rowActionDisabled =
-                    socketStatus !== "connected" ||
+                    !chatReady ||
+                    draftState.pendingDequeueRestore?.queuedMessageId === message.id ||
                     dequeuingIds.has(message.id) ||
                     isDequeueActive(chatId, message.id)
                   const primaryActionDisabled = rowActionDisabled || (rejected && restorePending)
@@ -1776,29 +1816,29 @@ export function ChatScreen({ route, navigation }: Props) {
             </ScrollView>
           ) : null}
 
-          {pendingRestoredCommand !== null ? (
+          {parkedDraft ? (
             <View style={[styles.restoredCommandBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
               <Text style={[styles.restoredCommandTitle, { color: colors.foreground }]} numberOfLines={2}>
-                Restored command: {summarizeCommandForAlert(pendingRestoredCommand)}
+                Restored {parkedKind}: {summarizeCommandForAlert(parkedDraft.content)}
               </Text>
               <View style={styles.restoredCommandActions}>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Replace draft with restored command"
+                  accessibilityLabel={`Replace draft with restored ${parkedKind}`}
                   onPress={() => {
-                    commitDraftState((current) => applyRestoredCommandReplace(pendingRestoredCommand, current), { immediate: true })
+                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "replace"), { immediate: true })
                   }}
                   hitSlop={8}
                 >
                   <Text style={[styles.restoredCommandAction, { color: colors.destructive }]}>
-                    Replace draft with restored command
+                    Replace draft with restored {parkedKind}
                   </Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Keep my draft"
                   onPress={() => {
-                    commitDraftState((current) => clearPendingRestoredCommand(current), { immediate: true })
+                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "discard"), { immediate: true })
                   }}
                   hitSlop={8}
                 >
@@ -1808,11 +1848,11 @@ export function ChatScreen({ route, navigation }: Props) {
             </View>
           ) : null}
 
-          {reconcilingSend || Boolean(draftState.inFlightSend && !snapshot && !isInFlightSendActive(chatId, draftState.inFlightSend.clientRequestId)) ? (
+          {reconcilingSend || (draftState.inFlightSend && !sending) ? (
             <View style={[styles.reconcileBox, { backgroundColor: colors.sidebar, borderColor: colors.border }]}>
               <ActivityIndicator size="small" color={colors.mutedIcon} />
               <Text style={[styles.reconcileText, { color: colors.mutedForeground }]}>
-                Reconnecting — checking whether your message was delivered…
+                Checking whether your previous message was delivered…
               </Text>
             </View>
           ) : null}
@@ -1820,7 +1860,7 @@ export function ChatScreen({ route, navigation }: Props) {
           {sendError ? (
             <View style={[styles.sendErrorBox, { backgroundColor: colorWithAlpha(colors.destructive, 0.07), borderColor: colorWithAlpha(colors.destructive, 0.2) }]}>
               <Ionicons name="warning-outline" size={15} color={colors.destructive} />
-              <Text style={[styles.sendErrorText, { color: colors.destructive }]}>Message not sent: {sendError}</Text>
+              <Text style={[styles.sendErrorText, { color: colors.destructive }]}>{sendError}</Text>
             </View>
           ) : null}
 
@@ -1856,6 +1896,7 @@ export function ChatScreen({ route, navigation }: Props) {
                   icon="stop"
                   variant="secondary"
                   size={34}
+                  disabled={!chatReady}
                   onPress={interrupt}
                   style={styles.stopButton}
                 />
@@ -1864,8 +1905,8 @@ export function ChatScreen({ route, navigation }: Props) {
                 accessibilityLabel={sendPresentation.label}
                 icon={composerIcon}
                 onPress={send}
-                disabled={!draft.trim() || !snapshot || socketStatus !== "connected" || reconcilingSend}
-                loading={sending || reconcilingSend}
+                disabled={!draft.trim() || !chatReady || Boolean(draftState.inFlightSend) || reconcilingSend}
+                loading={sending || Boolean(draftState.inFlightSend) || reconcilingSend}
                 size={38}
               />
             </View>

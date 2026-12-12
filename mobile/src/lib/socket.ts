@@ -80,6 +80,7 @@ export class MemoSyncSocket {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private pingTimeoutTimer: ReturnType<typeof setTimeout> | null = null
   private pingPromise: Promise<void> | null = null
+  private authorizationProbe: AbortController | null = null
   private appStateSubscription: NativeEventSubscription | null = null
   private backgroundedAt: number | null = null
   private lastOpenAt = 0
@@ -109,6 +110,8 @@ export class MemoSyncSocket {
 
   dispose() {
     this.started = false
+    this.authorizationProbe?.abort()
+    this.authorizationProbe = null
     this.appStateSubscription?.remove()
     this.appStateSubscription = null
     this.backgroundedAt = null
@@ -206,6 +209,9 @@ export class MemoSyncSocket {
     ws.onopen = () => {
       if (!this.started || this.ws !== ws) return
       this.clearConnectTimeout()
+      // A successful handshake supersedes any older failed upgrade's probe.
+      this.authorizationProbe?.abort()
+      this.authorizationProbe = null
       this.reconnectDelayMs = INITIAL_RECONNECT_MS
       this.lastOpenAt = Date.now()
       this.lastMessageAt = this.lastOpenAt
@@ -313,10 +319,10 @@ export class MemoSyncSocket {
   }
 
   private async probeUnauthorized() {
-    if (typeof fetch !== "function") return
+    if (this.authorizationProbe || typeof fetch !== "function") return
     const controller = new AbortController()
+    this.authorizationProbe = controller
     const timer = setTimeout(() => controller.abort(), 2_500)
-    let unauthorized = false
     try {
       const response = await fetch(this.unauthorizedProbeUrl(), {
         headers: {
@@ -325,15 +331,20 @@ export class MemoSyncSocket {
         },
         signal: controller.signal,
       })
-      unauthorized = response.status === 401
+      if (response.status !== 401) return
+      // A proxy's login page is not proof of revocation. Forgetting also
+      // deletes unsent drafts, so require MemoSync's own error envelope.
+      const body = await response.json() as { error?: string; uiText?: { code?: string } }
+      if (body?.uiText?.code !== "unauthorized" && body?.error !== "Unauthorized") return
     } catch {
       // Network trouble is indistinguishable from a real outage here; keep the
       // ordinary reconnect loop running rather than discarding a usable pairing.
       return
     } finally {
       clearTimeout(timer)
+      if (this.authorizationProbe === controller) this.authorizationProbe = null
     }
-    if (unauthorized) this.handleUnauthorized()
+    if (!controller.signal.aborted) this.handleUnauthorized()
   }
 
   private handleUnauthorized() {
@@ -447,7 +458,7 @@ export class MemoSyncSocket {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+    if (!this.ws) {
       this.connect()
       return
     }

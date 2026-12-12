@@ -578,8 +578,9 @@ export function deriveEffectiveChatStatus(
 export function findPendingInteractiveToolId(
   entries: TranscriptEntry[],
   runtimeStatus: ChatActivityStatus | undefined,
+  pendingToolId?: string | null,
 ): string | null {
-  if (runtimeStatus !== "waiting_for_user") return null
+  if (runtimeStatus !== "waiting_for_user" || pendingToolId === null) return null
   const answered = new Set<string>()
   for (const entry of entries) {
     if (isToolResultEntry(entry)) answered.add(entry.toolId)
@@ -587,15 +588,15 @@ export function findPendingInteractiveToolId(
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]
     if (!entry) continue
-    if (entry.kind === "user_prompt" || entry.kind === "result" || entry.kind === "interrupted") {
+    if (pendingToolId === undefined && (entry.kind === "user_prompt" || entry.kind === "result" || entry.kind === "interrupted")) {
       return null
     }
-    if (entry.kind !== "tool_call") continue
+    if (entry.hidden || entry.kind !== "tool_call") continue
     const toolEntry = entry as ToolCallEntry
     const kind = normalizedToolKind(toolEntry)
     if (kind !== "ask_user_question" && kind !== "exit_plan_mode") continue
     const toolId = toolEntry.tool.toolId ?? toolEntry._id
-    if (!answered.has(toolId)) return toolId
+    if ((pendingToolId === undefined || toolId === pendingToolId) && !answered.has(toolId)) return toolId
   }
   return null
 }
@@ -640,6 +641,7 @@ export function wasSendCommittedInSnapshot(
   entries: TranscriptEntry[],
   queuedMessages: QueuedChatMessage[],
   clientRequestId?: string,
+  supportsClientRequestId = false,
 ): boolean {
   if (clientRequestId) {
     for (const entry of entries) {
@@ -652,6 +654,7 @@ export function wasSendCommittedInSnapshot(
         return true
       }
     }
+    if (supportsClientRequestId) return false
   }
   const normalized = content.trim()
   for (const entry of entries) {
@@ -660,11 +663,12 @@ export function wasSendCommittedInSnapshot(
     // must not count as delivery of the new send.
     if (entry.kind !== "user_prompt" || baseline.promptIds.has(entry._id) || baseline.queueIds.has(entry._id)) continue
     const prompt = entry as UserPromptEntry
+    if (clientRequestId && prompt.clientRequestId) continue
     const text = (prompt.participantContent ?? prompt.content).trim()
     if (text === normalized) return true
   }
   for (const item of queuedMessages) {
-    if (baseline.queueIds.has(item.id)) continue
+    if (baseline.queueIds.has(item.id) || (clientRequestId && item.clientRequestId)) continue
     if (item.content.trim() === normalized) return true
   }
   return false
@@ -708,6 +712,13 @@ export interface PendingDequeueRestore {
   queuedMessageId: string
   content: string
   mode: "restore_empty" | "replace"
+  /** Exact draft the user agreed to replace, without storing a duplicate of its text. */
+  replaceDraftHash?: string
+}
+
+interface ParkedDraft {
+  content: string
+  retry?: Pick<PendingRetryKey, "clientRequestId" | "action">
 }
 
 export interface PersistedDraftState {
@@ -716,9 +727,8 @@ export interface PersistedDraftState {
   sendError: string | null
   /** Unacked send currently in flight or awaiting cold-start snapshot reconciliation. Kept separate from visible `draft`. */
   inFlightSend?: InFlightSendState | null
-  /** Already-dequeued expired slash command preserved across unmount/navigation until user decides. */
-  pendingRestoredCommand?: string | null
-  pendingRestoredCommandRetry?: PendingRetryKey | null
+  /** Recovered messages or expired commands that could not replace the visible draft. */
+  parkedDrafts?: readonly ParkedDraft[]
   /** In-flight or ambiguous-error expired-command dequeue awaiting ack or snapshot reconciliation. */
   pendingDequeueRestore?: PendingDequeueRestore | null
 }
@@ -843,10 +853,7 @@ function normalizePersistedDraftState(state: PersistedDraftState): PersistedDraf
     sendError: state.sendError,
   }
   if (state.inFlightSend) normalized.inFlightSend = state.inFlightSend
-  if (state.pendingRestoredCommand) {
-    normalized.pendingRestoredCommand = state.pendingRestoredCommand
-    if (state.pendingRestoredCommandRetry) normalized.pendingRestoredCommandRetry = state.pendingRestoredCommandRetry
-  }
+  if (state.parkedDrafts?.length) normalized.parkedDrafts = state.parkedDrafts
   if (state.pendingDequeueRestore) normalized.pendingDequeueRestore = state.pendingDequeueRestore
   return normalized
 }
@@ -857,7 +864,7 @@ export function isDraftStateEmpty(state: PersistedDraftState): boolean {
     !state.pendingRetry &&
     !state.sendError &&
     !state.inFlightSend &&
-    !state.pendingRestoredCommand &&
+    !state.parkedDrafts?.length &&
     !state.pendingDequeueRestore
   )
 }
@@ -876,10 +883,11 @@ export function mergeHydratedDraftState(
     if (merged === live) merged = { ...live }
     merged.pendingDequeueRestore = hydrated.pendingDequeueRestore
   }
-  if (!live.pendingRestoredCommand && hydrated.pendingRestoredCommand) {
+  if (hydrated.parkedDrafts?.length) {
     if (merged === live) merged = { ...live }
-    merged.pendingRestoredCommand = hydrated.pendingRestoredCommand
-    if (hydrated.pendingRestoredCommandRetry) merged.pendingRestoredCommandRetry = hydrated.pendingRestoredCommandRetry
+    merged.parkedDrafts = live.parkedDrafts?.length
+      ? [...hydrated.parkedDrafts, ...live.parkedDrafts]
+      : hydrated.parkedDrafts
   }
   return merged
 }
@@ -910,16 +918,8 @@ export function wasInFlightSendCommittedInSnapshot(
   entries: readonly TranscriptEntry[],
   queuedMessages: readonly QueuedChatMessage[],
   hasOlderHistory = false,
+  supportsClientRequestId = false,
 ): boolean {
-  const targetTrimmed = inFlight.content.trim()
-  const targetHash = inFlight.contentHash ?? (targetTrimmed ? hashDraftContent(targetTrimmed) : "")
-  const matchesText = (candidate: string): boolean => {
-    const trimmed = candidate.trim()
-    if (!trimmed) return false
-    if (targetTrimmed) return trimmed === targetTrimmed
-    return Boolean(targetHash && hashDraftContent(trimmed) === targetHash)
-  }
-
   for (const entry of entries) {
     if (entry.kind === "user_prompt" && (entry as UserPromptEntry).clientRequestId === inFlight.clientRequestId) {
       return true
@@ -929,6 +929,16 @@ export function wasInFlightSendCommittedInSnapshot(
     if (item.clientRequestId === inFlight.clientRequestId) {
       return true
     }
+  }
+  if (supportsClientRequestId) return false
+
+  const targetTrimmed = inFlight.content.trim()
+  const targetHash = inFlight.contentHash
+  const matchesText = (candidate: string): boolean => {
+    const trimmed = candidate.trim()
+    if (!trimmed) return false
+    if (targetTrimmed) return trimmed === targetTrimmed
+    return Boolean(targetHash && hashDraftContent(trimmed) === targetHash)
   }
 
   const baselineQueueSet = new Set(inFlight.baseline.queueIds)
@@ -962,11 +972,11 @@ export function wasInFlightSendCommittedInSnapshot(
       continue
     }
     const prompt = entry as UserPromptEntry
-    if (matchesText(prompt.participantContent ?? prompt.content)) return true
+    if (!prompt.clientRequestId && matchesText(prompt.participantContent ?? prompt.content)) return true
   }
 
   for (const item of queuedMessages) {
-    if (baselineQueueSet.has(item.id)) continue
+    if (baselineQueueSet.has(item.id) || item.clientRequestId) continue
     if (matchesText(item.content)) return true
   }
 
@@ -1086,39 +1096,31 @@ export function clearInFlightSendState(
   })
 }
 
-/** Restore an unacked or failed send. Keep the retry key only when retrying
- * the original content. If the user already started typing another draft:
- * - For slash commands (`/...`), never merge into the nonempty composer (owner
- *   decision 2B — merging would submit the user's draft as command arguments);
- *   preserve `state.draft` untouched and park the command with its retry key.
- * - For ordinary text, concatenate and clear the retry key because the merged
- *   body is new content. */
+/** Keep uncertain sends separate from newer edits so a late commit can remove
+ * only the original, and any retry keeps its original ID. Also never turn a
+ * newer draft into slash-command arguments. */
 export function applyFailedSendRestore(
   state: PersistedDraftState,
   failedContent: string,
   errorMessage: string,
   clientRequestId?: string,
   action?: SendRetryAction,
+  delivery?: "uncertain",
 ): PersistedDraftState {
   const trimmed = failedContent.trim()
   const retry = clientRequestId && trimmed
-    ? { clientRequestId, content: trimmed, ...(action ? { action } : {}) }
-    : null
+    ? { clientRequestId, ...(action ? { action } : {}) }
+    : undefined
   if (!state.draft.trim()) {
     return normalizePersistedDraftState({
       ...state,
       draft: failedContent,
-      pendingRetry: retry,
+      pendingRetry: retry ? { ...retry, content: trimmed } : null,
       sendError: errorMessage,
     })
   }
-  if (failedContent.trimStart().startsWith("/")) {
-    return normalizePersistedDraftState({
-      ...state,
-      pendingRestoredCommand: failedContent,
-      pendingRestoredCommandRetry: retry,
-      sendError: errorMessage,
-    })
+  if (delivery === "uncertain" || failedContent.trimStart().startsWith("/")) {
+    return parkRestoredDraft({ ...state, sendError: errorMessage }, failedContent, retry)
   }
   return normalizePersistedDraftState({
     ...state,
@@ -1135,11 +1137,12 @@ export function reconcileColdStartInFlightSend(
   entries: readonly TranscriptEntry[],
   queuedMessages: readonly QueuedChatMessage[],
   hasOlderHistory = false,
+  supportsClientRequestId = false,
 ): { state: PersistedDraftState; reconciled: boolean; committed: boolean } {
   const inFlight = state.inFlightSend
   if (!inFlight) return { state, reconciled: false, committed: false }
   const withoutInFlight = clearInFlightSendState(state, inFlight.clientRequestId)
-  if (wasInFlightSendCommittedInSnapshot(inFlight, entries, queuedMessages, hasOlderHistory)) {
+  if (wasInFlightSendCommittedInSnapshot(inFlight, entries, queuedMessages, hasOlderHistory, supportsClientRequestId)) {
     const clearStaleRetry = withoutInFlight.pendingRetry?.clientRequestId === inFlight.clientRequestId
     const next = normalizePersistedDraftState({
       ...withoutInFlight,
@@ -1158,6 +1161,7 @@ export function reconcileColdStartInFlightSend(
         errorMessage,
         inFlight.clientRequestId,
         inFlight.action,
+        "uncertain",
       ),
       reconciled: true,
       committed: false,
@@ -1190,12 +1194,10 @@ export function reconcilePendingRetryAgainstSnapshot(
   queuedMessages: readonly QueuedChatMessage[] = [],
 ): PersistedDraftState {
   const retry = state.pendingRetry
-  const parkedRetry = state.pendingRestoredCommandRetry
   const isCommitted = (id: string) =>
     entries.some((entry) =>
       entry.kind === "user_prompt" && (entry as UserPromptEntry).clientRequestId === id
     ) || queuedMessages.some((item) => item.clientRequestId === id)
-  const parkedCommitted = Boolean(parkedRetry && isCommitted(parkedRetry.clientRequestId))
   let next = state
   if (retry && isCommitted(retry.clientRequestId)) {
     const trimmed = state.draft.trim()
@@ -1206,33 +1208,56 @@ export function reconcilePendingRetryAgainstSnapshot(
       ...state,
       draft: draftUnedited ? "" : state.draft,
       pendingRetry: null,
-      sendError: draftUnedited && !state.pendingRestoredCommand ? null : state.sendError,
+      sendError: draftUnedited && !state.parkedDrafts?.length ? null : state.sendError,
     })
   }
-  if (parkedCommitted) {
-    next = clearPendingRestoredCommand(next)
-    if (!next.pendingRetry && next.sendError) next = { ...next, sendError: null }
+  if (state.parkedDrafts) {
+    let remaining: ParkedDraft[] | undefined
+    for (let index = 0; index < state.parkedDrafts.length; index += 1) {
+      const parked = state.parkedDrafts[index]!
+      if (parked.retry && isCommitted(parked.retry.clientRequestId)) {
+        remaining ??= state.parkedDrafts.slice(0, index)
+      } else {
+        remaining?.push(parked)
+      }
+    }
+    if (remaining) {
+      next = normalizePersistedDraftState({
+        ...next,
+        parkedDrafts: remaining,
+        sendError: next.pendingRetry || remaining.length ? next.sendError : null,
+      })
+    }
   }
   return next
 }
 
-export function applyPendingRestoredCommand(
+export function parkRestoredDraft(
   state: PersistedDraftState,
-  commandContent: string,
+  content: string,
+  retry?: ParkedDraft["retry"],
 ): PersistedDraftState {
-  return normalizePersistedDraftState({
-    ...state,
-    pendingRestoredCommand: commandContent,
-    pendingRestoredCommandRetry: null,
-  })
+  const parked: ParkedDraft = { content, ...(retry ? { retry } : {}) }
+  return { ...state, parkedDrafts: [...(state.parkedDrafts ?? []), parked] }
 }
 
-export function clearPendingRestoredCommand(state: PersistedDraftState): PersistedDraftState {
-  if (!state.pendingRestoredCommand && !state.pendingRestoredCommandRetry) return state
+/** Apply a decision to the item the user saw, not the next item in the list if
+ * a snapshot removed that original item while the button was being tapped. */
+export function resolveParkedDraft(
+  state: PersistedDraftState,
+  parked: ParkedDraft,
+  decision: "replace" | "discard",
+): PersistedDraftState {
+  if (state.parkedDrafts?.[0] !== parked) return state
+  const remaining = state.parkedDrafts.slice(1)
   return normalizePersistedDraftState({
     ...state,
-    pendingRestoredCommand: null,
-    pendingRestoredCommandRetry: null,
+    parkedDrafts: remaining,
+    ...(decision === "replace" ? {
+      draft: parked.content,
+      pendingRetry: parked.retry ? { ...parked.retry, content: parked.content.trim() } : null,
+      sendError: null,
+    } : {}),
   })
 }
 
@@ -1263,14 +1288,16 @@ export function clearPendingDequeueRestore(
 export function completePendingDequeueRestore(
   state: PersistedDraftState,
   queuedMessageId: string,
-  content: string,
-  mode: PendingDequeueRestore["mode"],
 ): PersistedDraftState {
+  const pending = state.pendingDequeueRestore
+  if (!pending || pending.queuedMessageId !== queuedMessageId) return state
   const withoutPending = clearPendingDequeueRestore(state, queuedMessageId)
-  if (mode === "replace" || !withoutPending.draft.trim()) {
-    return applyRestoredCommandReplace(content, withoutPending)
+  const approvedDraftUnchanged = pending.mode === "replace" && pending.replaceDraftHash !== undefined &&
+    pending.replaceDraftHash === hashExactString(state.draft)
+  if (approvedDraftUnchanged || !state.draft.trim()) {
+    return { ...withoutPending, draft: pending.content, pendingRetry: null, sendError: null }
   }
-  return applyPendingRestoredCommand(withoutPending, content)
+  return parkRestoredDraft(withoutPending, pending.content)
 }
 
 /** Reconcile a persisted `pendingDequeueRestore` after an ambiguous disconnect /
@@ -1284,7 +1311,7 @@ export function reconcilePendingDequeueRestoreAgainstSnapshot(
   const stillQueued = queuedMessages.some((item) => item.id === pending.queuedMessageId)
   if (!stillQueued) {
     return {
-      state: completePendingDequeueRestore(state, pending.queuedMessageId, pending.content, pending.mode),
+      state: completePendingDequeueRestore(state, pending.queuedMessageId),
       reconciled: true,
       restored: true,
     }
@@ -1314,6 +1341,7 @@ interface SerializedDequeueRestoreV2 {
   id: string
   c: string
   m: PendingDequeueRestore["mode"]
+  h?: string
 }
 
 interface SerializedDraftV2 {
@@ -1324,6 +1352,8 @@ interface SerializedDraftV2 {
   ra?: SendRetryAction
   e?: string
   f?: SerializedInFlightV2
+  pd?: readonly ParkedDraft[]
+  // Legacy v2 single parked command, read-only migration.
   p?: string
   pr?: string
   pa?: SendRetryAction
@@ -1379,14 +1409,7 @@ function buildSerializedDraftV2(
     payload.f = compact
   }
 
-  if (state.pendingRestoredCommand) {
-    payload.p = state.pendingRestoredCommand
-    const retry = state.pendingRestoredCommandRetry
-    if (retry?.clientRequestId.trim() && retry.content === payload.p.trim()) {
-      payload.pr = retry.clientRequestId.trim()
-      if (retry.action) payload.pa = retry.action
-    }
-  }
+  if (state.parkedDrafts?.length) payload.pd = state.parkedDrafts
 
   if (
     state.pendingDequeueRestore &&
@@ -1397,18 +1420,19 @@ function buildSerializedDraftV2(
       id: state.pendingDequeueRestore.queuedMessageId.trim(),
       c: state.pendingDequeueRestore.content,
       m: state.pendingDequeueRestore.mode,
+      ...(state.pendingDequeueRestore.replaceDraftHash ? { h: state.pendingDequeueRestore.replaceDraftHash } : {}),
     }
   }
 
   if (omitLarge && payload.r && !payload.d && !payload.f) {
     payload.e = OVERSIZED_UNCOMMITTED_SEND_ERROR
   } else if (state.sendError && state.sendError.trim()) {
-    if (!omitLarge || payload.r || payload.f || payload.p || payload.dr) {
+    if (!omitLarge || payload.r || payload.f || payload.pd || payload.dr) {
       payload.e = omitLarge ? state.sendError.trim().slice(0, 180) : state.sendError.trim()
     }
   }
 
-  if (!payload.d && !payload.r && !payload.e && !payload.f && !payload.p && !payload.dr) return null
+  if (!payload.d && !payload.r && !payload.e && !payload.f && !payload.pd && !payload.dr) return null
   return payload
 }
 
@@ -1432,9 +1456,7 @@ export function serializePersistedDraftStateForStorage(
   if (!compact) return null
   let encoded = JSON.stringify(compact)
   if (utf8ByteLength(encoded) <= maxBytes) return encoded
-  delete compact.p
-  delete compact.pr
-  delete compact.pa
+  delete compact.pd
   delete compact.e
   if (compact.f) {
     delete compact.f.e
@@ -1501,17 +1523,25 @@ export function parsePersistedDraftState(raw: string | null | undefined): Persis
           }
         }
       }
-      const pendingRestoredCommand =
-        typeof v2.p === "string" && v2.p.trim() ? v2.p : null
-      const parkedRetryId = typeof v2.pr === "string" ? v2.pr.trim() : ""
-      const parkedRetryAction = isValidSendRetryAction(v2.pa) ? v2.pa : undefined
-      const pendingRestoredCommandRetry = pendingRestoredCommand && parkedRetryId
-        ? {
-            clientRequestId: parkedRetryId,
-            content: pendingRestoredCommand.trim(),
-            ...(parkedRetryAction ? { action: parkedRetryAction } : {}),
-          }
-        : null
+      const parkedDrafts: ParkedDraft[] = []
+      if (Array.isArray(v2.pd)) {
+        for (const item of v2.pd) {
+          if (!item || typeof item.content !== "string" || !item.content.trim()) continue
+          const clientRequestId = typeof item.retry?.clientRequestId === "string" ? item.retry.clientRequestId.trim() : ""
+          const action = isValidSendRetryAction(item.retry?.action) ? item.retry.action : undefined
+          parkedDrafts.push({
+            content: item.content,
+            ...(clientRequestId ? { retry: { clientRequestId, ...(action ? { action } : {}) } } : {}),
+          })
+        }
+      } else if (typeof v2.p === "string" && v2.p.trim()) {
+        const clientRequestId = typeof v2.pr === "string" ? v2.pr.trim() : ""
+        const action = isValidSendRetryAction(v2.pa) ? v2.pa : undefined
+        parkedDrafts.push({
+          content: v2.p,
+          ...(clientRequestId ? { retry: { clientRequestId, ...(action ? { action } : {}) } } : {}),
+        })
+      }
       let pendingDequeueRestore: PendingDequeueRestore | null = null
       if (v2.dr && typeof v2.dr === "object" && !Array.isArray(v2.dr)) {
         const dr = v2.dr as Partial<SerializedDequeueRestoreV2>
@@ -1526,6 +1556,7 @@ export function parsePersistedDraftState(raw: string | null | undefined): Persis
             queuedMessageId: dr.id.trim(),
             content: dr.c,
             mode: dr.m,
+            ...(typeof dr.h === "string" && dr.h ? { replaceDraftHash: dr.h } : {}),
           }
         }
       }
@@ -1534,8 +1565,7 @@ export function parsePersistedDraftState(raw: string | null | undefined): Persis
         pendingRetry,
         sendError,
         inFlightSend,
-        pendingRestoredCommand,
-        pendingRestoredCommandRetry,
+        parkedDrafts,
         pendingDequeueRestore,
       })
       return isDraftStateEmpty(state) ? null : state
@@ -1576,21 +1606,6 @@ export function shouldConfirmStaleCommandRestore(
   currentDraft: string,
 ): boolean {
   return isStaleNativeCommandRestore(message) && currentDraft.trim().length > 0
-}
-
-export function applyRestoredCommandReplace(
-  commandContent: string,
-  existingState?: PersistedDraftState,
-): PersistedDraftState {
-  return normalizePersistedDraftState({
-    draft: commandContent,
-    pendingRetry: existingState?.pendingRestoredCommand === commandContent
-      ? existingState.pendingRestoredCommandRetry ?? null
-      : null,
-    sendError: null,
-    ...(existingState?.inFlightSend ? { inFlightSend: existingState.inFlightSend } : {}),
-    ...(existingState?.pendingDequeueRestore ? { pendingDequeueRestore: existingState.pendingDequeueRestore } : {}),
-  })
 }
 
 /** Append live entries without dropping rows that fall out of the host's

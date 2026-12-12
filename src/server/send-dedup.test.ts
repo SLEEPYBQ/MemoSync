@@ -1448,7 +1448,7 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
       expect(h.startedPrompts.at(-1)).toBe("$audit src/")
       expect(
         h.store.getMessages(slashChat.id).filter((m) => m.kind === "user_prompt").at(-1),
-      ).toMatchObject({ content: "$audit src/", clientRequestId: "K-skill-restart-1" })
+      ).toMatchObject({ content: "$audit src/", participantContent: "/audit src/", clientRequestId: "K-skill-restart-1" })
 
       // Simulate full host restart by reloading EventStore from disk with a fresh coordinator + ws-router.
       h.finishAllTurns()
@@ -1508,6 +1508,13 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
         expect(wsRestart.sent).toContainEqual(
           expect.objectContaining({ type: "ack", id: "cmd-skill-restart-retry", result: { chatId: slashChat.id } }),
         )
+        await expect(reloadedCoordinator.send({
+          type: "chat.send",
+          chatId: slashChat.id,
+          provider: "pi",
+          content: "$audit src/",
+          clientRequestId: "K-skill-restart-1",
+        })).rejects.toThrow("different message payload")
         expect(restartedPrompts).toHaveLength(0)
       } finally {
         reloadedRouter.dispose()
@@ -1710,14 +1717,15 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
       })
       const cancelDirect = h.coordinator.cancel(h.chat.id)
       releaseSetPlanMode()
-      await Promise.all([firstSend, cancelDirect])
+      await expect(firstSend).rejects.toThrow("Send stopped before the message was submitted")
+      await cancelDirect
       await Promise.all([concurrentRetry, concurrentRetry2])
       // Wait for settleStartupReservation -> wakeQueue if concurrentRetry queued while cancel was settling.
       const wakeDeadline = Date.now() + 2000
       while (h.startedPrompts.length === 0 && Date.now() < wakeDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
-      // Attempt 1 returned without appending user_prompt; concurrentRetry fell through and ran it once!
+      // Attempt 1 was refused before appending user_prompt; the concurrent retries re-admitted it once.
       expect(h.startedPrompts).toEqual(["Direct prompt cancelled before append"])
       expect(
         h.store.getMessages(h.chat.id).filter((m) => m.kind === "user_prompt" && m.clientRequestId === "K-f1-direct"),
@@ -1755,7 +1763,8 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
       await seqEntered
       const cancelSeq = h.coordinator.cancel(h.chat.id)
       releaseSeq()
-      await Promise.all([cancelledDirect, cancelSeq])
+      await expect(cancelledDirect).rejects.toThrow("Send stopped before the message was submitted")
+      await cancelSeq
       expect(
         h.store.getMessages(h.chat.id).filter((m) => m.kind === "user_prompt" && m.clientRequestId === "K-f1-direct-seq"),
       ).toHaveLength(0)
@@ -1830,6 +1839,49 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
         h.store.getMessages(h.chat.id).filter((m) => m.kind === "user_prompt" && m.clientRequestId === "K-f1-tombstone"),
       ).toHaveLength(1)
     } finally {
+      await h.cleanup()
+    }
+  })
+
+  test("an expired prompt cannot make a cancelled reuse of its key look committed", async () => {
+    const now = Date.now()
+    const h = await createDedupHarness({ clientRequestTtlMs: 1_000, now: () => now })
+    const setPlanMode = h.store.setPlanMode.bind(h.store)
+    const { promise: entered, resolve: markEntered } = Promise.withResolvers<void>()
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    try {
+      const command = {
+        type: "chat.send" as const,
+        chatId: h.chat.id,
+        provider: "pi" as const,
+        content: "Try this again",
+        clientRequestId: "reused-after-expiry",
+      }
+      await h.store.appendMessage(h.chat.id, {
+        _id: "expired-turn",
+        createdAt: now - 1_000,
+        kind: "user_prompt",
+        content: command.content,
+        clientRequestId: command.clientRequestId,
+      })
+      h.store.setPlanMode = async (...args) => {
+        markEntered()
+        await gate
+        return setPlanMode(...args)
+      }
+      const cancelled = h.coordinator.send(command)
+      await entered
+      const stop = h.coordinator.cancel(h.chat.id)
+      release()
+      await expect(cancelled).rejects.toThrow("Send stopped before the message was submitted")
+      await stop
+      await h.coordinator.send(command)
+      expect(h.startedPrompts).toEqual([command.content])
+      expect(h.store.getMessages(h.chat.id).filter((entry) =>
+        entry.kind === "user_prompt" && entry.clientRequestId === command.clientRequestId,
+      )).toHaveLength(2)
+    } finally {
+      release()
       await h.cleanup()
     }
   })
@@ -1950,6 +2002,15 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
         }),
       ).rejects.toThrow("different message payload")
 
+      // Another chat may legitimately have used the same key independently.
+      // A more recent chat-scoped prompt must not shadow project admission.
+      await h.store.appendMessage(h.chat.id, {
+        _id: "unrelated-chat-turn",
+        createdAt: Date.now() + 1_000,
+        kind: "user_prompt",
+        content: "Unrelated chat-scoped prompt",
+        clientRequestId: "K-f3-proj-1",
+      })
       // Simulate full host restart (cold in-memory dedup cache).
       h.finishAllTurns()
       await new Promise((resolve) => setTimeout(resolve, 30))
@@ -2112,6 +2173,40 @@ describe("send & enqueue deduplication (clientRequestId)", () => {
         h.coordinator.steer = originalSteer
       }
     } finally {
+      await h.cleanup()
+    }
+  })
+
+  test("a refused steer upgrade cannot reject an already accepted enqueue", async () => {
+    const h = await createDedupHarness()
+    const { promise: entered, resolve: markEntered } = Promise.withResolvers<void>()
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    try {
+      await h.coordinator.send({
+        type: "chat.send", chatId: h.chat.id, provider: "pi", content: "Still running",
+      })
+      const command = {
+        type: "message.enqueue" as const,
+        chatId: h.chat.id,
+        provider: "pi" as const,
+        content: "Already queued",
+        clientRequestId: "pending-steer-upgrade",
+      }
+      const { queuedMessageId } = await h.coordinator.enqueue(command)
+      h.coordinator.steer = async () => {
+        markEntered()
+        await gate
+        throw new Error("Native interrupt failed")
+      }
+      const upgrade = h.coordinator.enqueueWithSteer({ ...command, steer: true })
+      await entered
+      const plainRetry = await h.coordinator.enqueue(command)
+      expect(plainRetry.queuedMessageId).toBe(queuedMessageId)
+      release()
+      await expect(upgrade).resolves.toEqual({ queuedMessageId })
+      expect(h.store.getQueuedMessages(h.chat.id).map((row) => row.id)).toEqual([queuedMessageId])
+    } finally {
+      release()
       await h.cleanup()
     }
   })

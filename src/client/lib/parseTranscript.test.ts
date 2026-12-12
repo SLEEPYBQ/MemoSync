@@ -335,6 +335,20 @@ describe("processTranscriptMessages", () => {
     })
   })
 
+  test("clears the Transfer spinner when cancelled before a final result", () => {
+    const transferId = "cancelled-scan"
+    const messages = processTranscriptMessages([
+      entry({ kind: "memory_transfer", transferId, turn: 2, pending: true, suggestions: [] }),
+      entry({ kind: "memory_transfer_result", transferId, done: false, suggestions: [] }),
+      entry({ kind: "memory_transfer_decision", transferId, decision: "cancelled" }),
+    ])
+
+    expect(messages.find((message) => message.kind === "memory_transfer")).toMatchObject({
+      pending: false,
+      decision: "cancelled",
+    })
+  })
+
   test("preserves structured Claude ask-user-question results when a later echoed tool result arrives", () => {
     const messages = processTranscriptMessages([
       entry({

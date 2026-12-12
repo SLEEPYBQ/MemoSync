@@ -62,9 +62,8 @@ export function processTranscriptMessages(entries: TranscriptEntry[]): HydratedT
   const checkupDecisions = new Map<string, Extract<TranscriptEntry, { kind: "memory_checkup_decision" }>["decision"]>()
   const transferDecisions = new Map<string, Extract<TranscriptEntry, { kind: "memory_transfer_decision" }>["decision"]>()
   // Streaming: result entries are cumulative (each carries everything so
-  // far); the last one wins, and only a `done` result clears the scan state.
+  // far); the last one wins, and decisions or resets can also end a scan.
   const transferResults = new Map<string, Extract<TranscriptEntry, { kind: "memory_transfer_result" }>["suggestions"]>()
-  const transferResultsDone = new Set<string>()
   const transferScanning = new Set<string>()
   const checkupResetStates = new Map<string, "waiting" | "pending">()
   // Audit skeletons: a pending memory_trace is superseded by the terminal
@@ -111,13 +110,8 @@ export function processTranscriptMessages(entries: TranscriptEntry[]): HydratedT
       // A recomputation invalidates the prior decision even before its final
       // result lands, so a settled card cannot remain live while scanning.
       transferDecisions.delete(entry.transferId)
-      if (entry.done) {
-        transferResultsDone.add(entry.transferId)
-        transferScanning.delete(entry.transferId)
-      } else {
-        transferResultsDone.delete(entry.transferId)
-        transferScanning.add(entry.transferId)
-      }
+      if (entry.done) transferScanning.delete(entry.transferId)
+      else transferScanning.add(entry.transferId)
     }
     if (entry.kind === "memory_preparation_reset") {
       if (entry.previewId) {
@@ -385,7 +379,7 @@ export function processTranscriptMessages(entries: TranscriptEntry[]): HydratedT
           turn: entry.turn,
           // Pending until the live search's FINAL result lands — streamed
           // partial results render as rows with the scan still running.
-          pending: transferScanning.has(entry.transferId) || Boolean(entry.pending && !transferResultsDone.has(entry.transferId)),
+          pending: transferScanning.has(entry.transferId),
           decision: transferDecisions.get(entry.transferId),
         })
         break

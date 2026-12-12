@@ -8,6 +8,7 @@ import type { UiTextReference } from "../shared/ui-copy"
 import { STORE_VERSION } from "../shared/types"
 import {
   type ChatEvent,
+  type ChatRecord,
   type ProjectEvent,
   type QueuedMessageEvent,
   type SnapshotFile,
@@ -262,6 +263,8 @@ function isValidStoreEvent(event: unknown): event is StoreEvent {
     case "chat_created":
       return hasChatId() && isString(event.projectId) && isString(event.title)
         && (event.draft === undefined || typeof event.draft === "boolean")
+        && (event.creationRequest === undefined || (isObject(event.creationRequest)
+          && isString(event.creationRequest.clientRequestId) && isString(event.creationRequest.turnId)))
     case "chat_renamed":
       return hasChatId() && isString(event.title)
     case "chat_deleted":
@@ -743,6 +746,7 @@ export class EventStore {
           id: event.chatId,
           projectId: event.projectId,
           ...(event.draft ? { draft: true } : {}),
+          ...(event.creationRequest ? { creationRequest: event.creationRequest } : {}),
           title: event.title,
           ...(event.titleUiText ? { titleUiText: event.titleUiText } : {}),
           createdAt: event.timestamp,
@@ -1298,7 +1302,7 @@ export class EventStore {
     })
   }
 
-  async createChat(projectId: string) {
+  async createChat(projectId: string, creationRequest?: ChatRecord["creationRequest"]) {
     const project = this.state.projectsById.get(projectId)
     if (!project || project.deletedAt) {
       throw new Error("Project not found")
@@ -1313,6 +1317,7 @@ export class EventStore {
       title: "New Chat",
       titleUiText: { code: "newChat" },
       executionPolicyVersion: 1,
+      ...(creationRequest ? { creationRequest } : {}),
     }
     await this.append(this.chatsLogPath, event)
     return this.state.chatsById.get(chatId)!

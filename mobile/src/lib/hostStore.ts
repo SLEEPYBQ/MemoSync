@@ -2,7 +2,6 @@ import * as SecureStore from "expo-secure-store"
 import { create } from "zustand"
 import type { PairingCredentials } from "../types"
 import { clearAllPersistedDrafts } from "./draftStore"
-import { validateDeviceToken } from "./pairing"
 import { ensureSocket, teardownSocket } from "./socket"
 
 /**
@@ -17,12 +16,24 @@ const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
 }
 
 let forgetPromise: Promise<void> | null = null
+let revocationWipe: Promise<void> | null = null
+
+function dropPairing() {
+  // Invalidate queued draft writes before unmounting the chat screens.
+  const wipe = clearAllPersistedDrafts()
+  teardownSocket()
+  useHostStore.setState({ credentials: null })
+  return wipe
+}
 
 /** Drop only the exact pairing whose token was revoked. A late probe from an
  * older socket must not erase a newer pairing that happens to be in flight. */
 function forgetIfCurrentToken(token: string) {
   const state = useHostStore.getState()
   if (state.credentials?.token !== token) return
+  // A revoked socket is no longer usable, even if the keychain is locked
+  // or manual removal is already waiting on it.
+  revocationWipe = dropPairing()
   void state.forget()
 }
 
@@ -60,12 +71,6 @@ export const useHostStore = create<HostState>((set) => ({
           // navigator's effect on the first paired cold start.
           ensurePairedSocket(parsed)
           set({ credentials: parsed, hydrated: true })
-          // WebSocket handshake failures do not reliably expose HTTP 401 in
-          // React Native, so validate a restored token once out of band. Only
-          // an explicit 401 forgets it; every network failure keeps the pairing.
-          void validateDeviceToken(parsed.host, parsed.port, parsed.token, parsed.secure).then((validation) => {
-            if (validation === "invalid") forgetIfCurrentToken(parsed.token)
-          })
           return
         }
       }
@@ -86,17 +91,16 @@ export const useHostStore = create<HostState>((set) => ({
 
   forget: () => {
     if (forgetPromise) return forgetPromise
-    // Start the draft wipe synchronously so wipeEpoch bumps and RAM drafts
-    // clear before set({ credentials: null }) triggers unmount flushes.
-    const deleteCreds = SecureStore.deleteItemAsync(SECURE_STORE_KEY, SECURE_STORE_OPTIONS)
-    const wipeDrafts = clearAllPersistedDrafts()
-    let pending!: Promise<void>
-    pending = Promise.allSettled([deleteCreds, wipeDrafts]).then(() => undefined).finally(() => {
-      if (forgetPromise === pending) forgetPromise = null
-    })
-    forgetPromise = pending
-    teardownSocket()
-    set({ credentials: null })
-    return pending
+    forgetPromise = SecureStore.deleteItemAsync(SECURE_STORE_KEY, SECURE_STORE_OPTIONS)
+      .catch(error => {
+        // A failed manual removal must not discard a usable pairing or its drafts.
+        if (!revocationWipe) throw error
+      })
+      .then(() => revocationWipe ?? dropPairing())
+      .finally(() => {
+        revocationWipe = null
+        forgetPromise = null
+      })
+    return forgetPromise
   },
 }))

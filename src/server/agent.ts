@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { CaptureQueue, type CaptureJob } from './memory/capture-queue'
 import { snapshotParentLaunch, type ParentLaunch, type ClaudeParentLaunch } from './memory/parent-launch'
 import { isRuntimeCommandSelection, runtimeCommandSelectionKey, type ChatCommandCatalog, type CodexReviewTarget, type ExecuteRuntimeCommand, type RuntimeCommand, type RuntimeCommandSelection } from '../shared/runtime-commands'
-import { CommandRegistry, type NativeCommandRuntime } from './command-registry'
+import { CommandRegistry, type CommandExecutionOptions, type NativeCommandRuntime } from './command-registry'
 import { CODEX_INIT_PROMPT, createClaudeCommandRuntime, parseCodexReviewTarget, supportsClaudeInputReplay } from './native-command-drivers'
 import { compileContext, contextIdentity, HOST_CONTRACT, renderCompiledContext, type ContextBaseline, type NativeContextTarget, type PreparedNativeContext, type StableToolSchema } from './context-compiler'
 import type { NativeExecutionPolicy, PolicyCallScope } from '../shared/harness-capabilities'
@@ -363,6 +363,8 @@ interface StartTurnArgs {
   queuedMessageId?: string
   /** Optional client-generated idempotency key for restart/wake dedup. */
   clientRequestId?: string
+  /** Original spelling of a native command before its runtime rewrite. */
+  submittedContent?: string
   nativeCommand?: boolean
   /**
    * Called only after Claude accepts the prompt, with the exact focused ids
@@ -622,27 +624,29 @@ interface RecentClientRequestEntry {
   expiresAt: number
   payloadDigest?: string
   inFlight?: Promise<RecentClientRequestOutcome>
+  steering?: Promise<void>
   outcome?: RecentClientRequestOutcome
 }
 
-function normalizeClientRequestContent(content: string): string {
-  const trimmed = content.trim()
-  // Native skills rewrite `/name args` to `$name args` (collapsing separator whitespace).
-  const slashOrSkill = trimmed.match(/^([/$])([^\s]+)(?:\s+([\s\S]*))?$/)
-  if (!slashOrSkill) return trimmed
-  return `/${slashOrSkill[2]}${slashOrSkill[3] ? ` ${slashOrSkill[3]}` : ""}`
+interface SendAdmission {
+  turnId: string
+  chatId?: string
+  submittedContent?: string
+  onOperationSettled?: CommandExecutionOptions["onOperationSettled"]
 }
 
 function computeClientRequestPayloadDigest(content: string, attachments?: readonly ChatAttachment[]): string {
   const normalizedAttachments = (attachments ?? []).map((attachment) => [
     attachment.kind,
     attachment.uploadSha256 ?? attachment.id,
+    attachment.absolutePath,
     attachment.relativePath,
+    attachment.displayName,
     attachment.mimeType,
     attachment.size,
   ])
   return createHash("sha256")
-    .update(JSON.stringify([normalizeClientRequestContent(content), normalizedAttachments]))
+    .update(JSON.stringify([content, normalizedAttachments]))
     .digest("hex")
 }
 
@@ -2990,17 +2994,9 @@ export class AgentCoordinator {
     ))
   }
 
-  private hasDurablyAppendedPromptForQueueRow(
-    chatId: string,
-    queuedMessageId: string,
-    clientRequestId?: string,
-  ): boolean {
-    const messages = this.store.getMessages?.(chatId)
-    if (!messages?.length) return false
-    return messages.some(
-      (entry) =>
-        entry.kind === "user_prompt"
-        && (entry._id === queuedMessageId || (Boolean(clientRequestId) && entry.clientRequestId === clientRequestId)),
+  private hasDurablyAppendedPrompt(chatId: string, turnId: string): boolean {
+    return this.store.getMessages(chatId).some(
+      (entry) => entry.kind === "user_prompt" && entry._id === turnId,
     )
   }
 
@@ -3710,7 +3706,7 @@ export class AgentCoordinator {
       restoreText: () => this.prepareCurrentContext(chatId, { nativeSession: native.session, nativeInstance: native.instance, version: native.version }).text,
       contextAccepted: () => this.prepareCurrentContext(chatId, { nativeSession: native.session, nativeInstance: native.instance, version: native.version }).accepted(),
       invalidateContext: () => this.invalidateNativeContext(chatId),
-      submit: (entry, args, hostClientId, clientRequestId, dedupManagedByCaller) => {
+      submit: (entry, args, hostClientId, submission) => {
         const sendCommand: Extract<ClientCommand, { type: 'chat.send' }> = {
           type: 'chat.send',
           chatId,
@@ -3719,10 +3715,12 @@ export class AgentCoordinator {
           model: selection?.model ?? runtime?.model,
           modelOptions: selection?.modelOptions ?? (runtime?.connectionId ? { connectionId: runtime.connectionId } : undefined),
           planMode: selection?.planMode ?? chat.planMode,
-          ...(clientRequestId ? { clientRequestId } : {}),
         }
-        return dedupManagedByCaller
-          ? this.performSend(sendCommand, clientRequestId, hostClientId, entry)
+        return submission
+          ? this.performSend(sendCommand, submission.clientRequestId, hostClientId, entry, {
+              turnId: submission.turnId,
+              submittedContent: submission.content,
+            })
           : this.send(sendCommand, hostClientId, entry)
       },
     })
@@ -3926,11 +3924,7 @@ export class AgentCoordinator {
   async executeCommand(
     command: ExecuteRuntimeCommand,
     hostClientId?: string,
-    options?: {
-      dedupManagedByCaller?: boolean
-      clientRequestId?: string
-      onOperationSettled?: (operation: import("../shared/runtime-commands").CommandOperation) => void
-    },
+    options?: CommandExecutionOptions,
   ) {
     const chat = this.store.requireChat(command.chatId)
     this.getCommandCatalog(command.chatId)
@@ -4557,10 +4551,11 @@ export class AgentCoordinator {
     chatId: string,
     content: string,
     attachments: ChatAttachment[],
-    options: SendMessageOptions & { hostClientId?: string; steer?: boolean; clientRequestId?: string },
+    options: SendMessageOptions & { hostClientId?: string; steer?: boolean; clientRequestId?: string; turnId?: string },
   ) {
     if (content.trimStart().startsWith('/')) throw new AttachmentsNotAdmittedError('Native commands require an idle session and its current command catalog')
     const write = this.store.enqueueMessage(chatId, {
+      id: options.turnId,
       content,
       attachments,
       provider: options.provider,
@@ -4859,7 +4854,7 @@ export class AgentCoordinator {
             kind: "user_prompt",
             content: args.content,
             // Retain the stored field name for compatibility with older transcripts.
-            participantContent: args.memoryUserText ?? args.content,
+            participantContent: args.submittedContent ?? args.memoryUserText ?? args.content,
             attachments: args.attachments,
             steered: args.steered,
             ...(args.clientRequestId ? { clientRequestId: args.clientRequestId } : {}),
@@ -8200,7 +8195,7 @@ export class AgentCoordinator {
     const entries = this.recentClientRequests.get(scopeKey)
     if (!entries) return undefined
     for (const [key, entry] of entries) {
-      if (!entry.inFlight && entry.expiresAt <= now) {
+      if (!entry.inFlight && !entry.steering && entry.expiresAt <= now) {
         entries.delete(key)
       }
     }
@@ -8223,7 +8218,7 @@ export class AgentCoordinator {
     while (this.recentClientRequests.size > this.maxClientRequestScopes) {
       let evicted = false
       for (const [scopeKey, entries] of this.recentClientRequests) {
-        const hasInFlight = [...entries.values()].some((entry) => Boolean(entry.inFlight))
+        const hasInFlight = [...entries.values()].some((entry) => entry.inFlight || entry.steering)
         if (!hasInFlight) {
           this.recentClientRequests.delete(scopeKey)
           evicted = true
@@ -8263,7 +8258,7 @@ export class AgentCoordinator {
     while (entries.size >= this.maxClientRequestsPerChat) {
       let evicted = false
       for (const [candidateKey, candidate] of entries) {
-        if (!candidate.inFlight) {
+        if (!candidate.inFlight && !candidate.steering) {
           entries.delete(candidateKey)
           evicted = true
           break
@@ -8314,24 +8309,25 @@ export class AgentCoordinator {
     this.clearClientRequest(chatId, clientRequestId)
   }
 
-  private isQueuedOnlyOutcomeValid(outcome: RecentClientRequestOutcome, clientRequestId?: string): boolean {
-    if (outcome.uncommitted) return false
+  private isQueuedOnlyOutcomeValid(outcome: RecentClientRequestOutcome): boolean {
+    if (outcome.uncommitted || this.closedChats.has(outcome.chatId)) return false
     if (outcome.sendResult?.operationId) {
       const opStatus = this.commandRegistry.getOperationStatus(outcome.chatId, outcome.sendResult.operationId)
       return opStatus !== "failed" && opStatus !== "cancelled"
     }
     if (!outcome.queuedMessageId) return true
-    if (this.hasDurablyAppendedPromptForQueueRow(outcome.chatId, outcome.queuedMessageId, clientRequestId)) return true
-    if (this.isCancelledQueueRow(outcome.chatId, outcome.queuedMessageId)) return false
-    if (this.store.getQueuedMessage(outcome.chatId, outcome.queuedMessageId)) return true
-    const reservation = this.startupReservations.get(outcome.chatId)
-    if (reservation?.queuedMessageId === outcome.queuedMessageId && !reservation.cancelled && !reservation.superseded) return true
-    return false
+    const row = this.store.getQueuedMessage(outcome.chatId, outcome.queuedMessageId)
+    let cancelled = false
+    for (const entry of this.store.getMessages(outcome.chatId)) {
+      if (entry.kind === "user_prompt" && entry._id === outcome.queuedMessageId) return true
+      if (entry.kind === "interrupted" && entry.cancelledQueuedMessageId === outcome.queuedMessageId) cancelled = true
+    }
+    return Boolean(row && !row.rejection && !cancelled)
   }
 
   private findQueuedByClientRequestId(chatId: string, clientRequestId: string): StoredQueuedMessage | undefined {
     return this.store.getQueuedMessages?.(chatId)?.find(
-      (item) => item.clientRequestId === clientRequestId && !this.isCancelledQueueRow(chatId, item.id),
+      (item) => item.clientRequestId === clientRequestId && !item.rejection && !this.isCancelledQueueRow(chatId, item.id),
     )
   }
 
@@ -8339,23 +8335,18 @@ export class AgentCoordinator {
     projectId: string,
     clientRequestId: string,
   ): { outcome: RecentClientRequestOutcome; payloadDigest: string; expiresAt: number } | undefined {
-    const projectChats = [...this.store.state.chatsById.values()]
-      .filter((chat) => chat.projectId === projectId && !chat.deletedAt)
-      .sort((a, b) => Math.max(b.lastMessageAt ?? 0, b.updatedAt, b.createdAt) - Math.max(a.lastMessageAt ?? 0, a.updatedAt, a.createdAt))
-      .slice(0, 64)
-
-    for (const chat of projectChats) {
-      const queued = this.findQueuedByClientRequestId(chat.id, clientRequestId)
-      if (queued) {
+    for (const chat of this.store.state.chatsById.values()) {
+      if (chat.projectId !== projectId || chat.deletedAt || chat.creationRequest?.clientRequestId !== clientRequestId) continue
+      const { turnId } = chat.creationRequest
+      const queued = this.store.getQueuedMessage(chat.id, turnId)
+      if (queued && !queued.rejection && !this.isCancelledQueueRow(chat.id, turnId)) {
         return {
           outcome: { chatId: chat.id, queuedMessageId: queued.id, queued: true },
           payloadDigest: computeClientRequestPayloadDigest(queued.content, queued.attachments),
           expiresAt: this.now() + this.clientRequestTtlMs,
         }
       }
-    }
-    for (const chat of projectChats) {
-      const persistedPrompt = this.findPersistedPromptByClientRequestId(chat.id, clientRequestId)
+      const persistedPrompt = this.findPersistedPromptByClientRequestId(chat.id, clientRequestId, turnId)
       if (persistedPrompt) {
         return {
           outcome: { chatId: chat.id },
@@ -8373,34 +8364,24 @@ export class AgentCoordinator {
   private findPersistedPromptByClientRequestId(
     chatId: string,
     clientRequestId: string,
-    options?: { enforceWindow?: boolean },
+    turnId?: string,
   ): Extract<TranscriptEntry, { kind: "user_prompt" }> | undefined {
     const messages = this.store.getMessages?.(chatId)
     if (!messages?.length) return undefined
-    const enforceWindow = options?.enforceWindow !== false
     const now = this.now()
-    const newerKeys = new Set<string>()
-    if (enforceWindow) {
-      const activeEntries = this.pruneRecentClientRequests(chatId, now)
-      if (activeEntries) {
-        for (const key of activeEntries.keys()) newerKeys.add(key)
-      }
-      for (const queued of this.store.getQueuedMessages?.(chatId) ?? []) {
-        if (queued.clientRequestId && !this.isCancelledQueueRow(chatId, queued.id)) newerKeys.add(queued.clientRequestId)
-      }
-      if (newerKeys.size >= this.maxClientRequestsPerChat && !newerKeys.has(clientRequestId)) {
-        return undefined
-      }
+    const newerKeys = new Set(this.pruneRecentClientRequests(chatId, now)?.keys())
+    for (const queued of this.store.getQueuedMessages?.(chatId) ?? []) {
+      if (queued.clientRequestId && !queued.rejection && !this.isCancelledQueueRow(chatId, queued.id)) newerKeys.add(queued.clientRequestId)
     }
+    if (newerKeys.size >= this.maxClientRequestsPerChat && !newerKeys.has(clientRequestId)) return undefined
+
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const entry = messages[index]
       if (!entry || entry.kind !== "user_prompt" || !entry.clientRequestId) continue
-      if (enforceWindow && now - entry.createdAt >= this.clientRequestTtlMs) break
-      if (entry.clientRequestId === clientRequestId) return entry
-      if (enforceWindow) {
-        newerKeys.add(entry.clientRequestId)
-        if (newerKeys.size >= this.maxClientRequestsPerChat) break
-      }
+      if (now - entry.createdAt >= this.clientRequestTtlMs) break
+      if (entry.clientRequestId === clientRequestId && (!turnId || entry._id === turnId)) return entry
+      newerKeys.add(entry.clientRequestId)
+      if (newerKeys.size >= this.maxClientRequestsPerChat) break
     }
     return undefined
   }
@@ -8420,6 +8401,8 @@ export class AgentCoordinator {
     const clientRequestId = validateClientRequestId(command.clientRequestId)
     const dedupScopeKey = command.chatId ?? (command.projectId ? `project:${command.projectId}` : undefined)
     if (clientRequestId && dedupScopeKey) {
+      const projectId = command.chatId ? this.store.requireChat(command.chatId).projectId : command.projectId!
+      if (this.projectUnavailable(projectId)) throw new Error("Project not found")
       const payloadDigest = computeClientRequestPayloadDigest(command.content, command.attachments)
       // Multiple retry waiters can wake from the same uncommitted inFlight
       // promise. Re-read the registry after every wakeup: the first waiter may
@@ -8427,7 +8410,7 @@ export class AgentCoordinator {
       for (;;) {
         const existing = this.getRecentClientRequest(dedupScopeKey, clientRequestId)
         if (!existing) break
-        if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome, clientRequestId)) {
+        if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome)) {
           this.clearClientRequest(dedupScopeKey, clientRequestId, existing)
           if (existing.outcome.chatId !== dedupScopeKey) {
             this.clearSettledClientRequestOutcome(existing.outcome.chatId, clientRequestId, existing.outcome)
@@ -8436,7 +8419,7 @@ export class AgentCoordinator {
         }
         assertClientRequestPayloadMatches(existing.payloadDigest, payloadDigest)
         const outcome = existing.inFlight ? await existing.inFlight : existing.outcome!
-        if (this.isQueuedOnlyOutcomeValid(outcome, clientRequestId)) {
+        if (this.isQueuedOnlyOutcomeValid(outcome)) {
           return this.formatDeduplicatedSendResult(outcome)
         }
         this.clearClientRequest(dedupScopeKey, clientRequestId, existing)
@@ -8493,18 +8476,19 @@ export class AgentCoordinator {
           return this.formatDeduplicatedSendResult(foundInProject.outcome)
         }
       }
-      const admittedRef: { chatId?: string } = {}
       const entry: RecentClientRequestEntry = {
         expiresAt: this.now() + this.clientRequestTtlMs,
         payloadDigest,
       }
-      const onOperationSettled = (operation: import("../shared/runtime-commands").CommandOperation) => {
-        if (operation.status !== "failed" && operation.status !== "cancelled") return
-        this.clearClientRequest(dedupScopeKey, clientRequestId, entry)
-        const settledChatId = entry.outcome?.chatId ?? admittedRef.chatId ?? command.chatId
-        if (settledChatId && settledChatId !== dedupScopeKey) {
-          this.clearClientRequest(settledChatId, clientRequestId)
-        }
+      const admission: SendAdmission = {
+        turnId: crypto.randomUUID(),
+        onOperationSettled: (operation) => {
+          if (operation.status !== "failed" && operation.status !== "cancelled") return
+          this.clearClientRequest(dedupScopeKey, clientRequestId, entry)
+          if (entry.outcome && entry.outcome.chatId !== dedupScopeKey) {
+            this.clearSettledClientRequestOutcome(entry.outcome.chatId, clientRequestId, entry.outcome)
+          }
+        },
       }
       const execution = (async (): Promise<RecentClientRequestOutcome> => {
         try {
@@ -8513,17 +8497,13 @@ export class AgentCoordinator {
             clientRequestId,
             hostClientId,
             nativeCommandValidated,
-            admittedRef,
-            onOperationSettled,
+            admission,
           )
           const hasQueuedRow = "queuedMessageId" in result && typeof result.queuedMessageId === "string" && result.queuedMessageId.length > 0
           const hasOperation = "operationId" in result && typeof result.operationId === "string" && result.operationId.length > 0
-          if (!hasQueuedRow && !hasOperation) {
-            const persistedPrompt = this.findPersistedPromptByClientRequestId(result.chatId, clientRequestId, { enforceWindow: false })
-            if (!persistedPrompt) {
-              this.clearClientRequest(dedupScopeKey, clientRequestId, entry)
-              return { chatId: result.chatId, sendResult: result, uncommitted: true }
-            }
+          if (!hasQueuedRow && !hasOperation && !this.hasDurablyAppendedPrompt(result.chatId, admission.turnId)) {
+            this.clearClientRequest(dedupScopeKey, clientRequestId, entry)
+            return { chatId: result.chatId, sendResult: result, uncommitted: true }
           }
           if (hasOperation) {
             const opStatus = this.commandRegistry.getOperationStatus(result.chatId, result.operationId as string)
@@ -8540,12 +8520,8 @@ export class AgentCoordinator {
           this.settleClientRequest(dedupScopeKey, clientRequestId, entry, outcome)
           return outcome
         } catch (error) {
-          const resolvedChatId = admittedRef.chatId ?? command.chatId
-          const promptDurablyAppended = Boolean(
-            resolvedChatId
-            && this.findPersistedPromptByClientRequestId(resolvedChatId, clientRequestId, { enforceWindow: false }),
-          )
-          if (promptDurablyAppended && resolvedChatId) {
+          const resolvedChatId = admission.chatId ?? command.chatId
+          if (resolvedChatId && this.hasDurablyAppendedPrompt(resolvedChatId, admission.turnId)) {
             this.settleClientRequest(dedupScopeKey, clientRequestId, entry, { chatId: resolvedChatId })
           } else {
             this.clearClientRequest(dedupScopeKey, clientRequestId, entry)
@@ -8556,6 +8532,9 @@ export class AgentCoordinator {
       entry.inFlight = execution
       this.upsertClientRequestEntry(dedupScopeKey, clientRequestId, entry)
       const outcome = await execution
+      if (outcome.uncommitted && !outcome.sendResult?.operationId) {
+        throw new AttachmentsNotAdmittedError("Send stopped before the message was submitted.")
+      }
       return this.formatDeduplicatedSendResult(outcome)
     }
     return await this.performSend(command, clientRequestId, hostClientId, nativeCommandValidated)
@@ -8566,8 +8545,7 @@ export class AgentCoordinator {
     clientRequestId: string | undefined,
     hostClientId?: string,
     nativeCommandValidated: boolean | RuntimeCommand = false,
-    admittedRef?: { chatId?: string },
-    onOperationSettled?: (operation: import("../shared/runtime-commands").CommandOperation) => void,
+    admission?: SendAdmission,
   ) {
     const profile = command.clientTraceId
       ? { traceId: command.clientTraceId, startedAt: performance.now() }
@@ -8583,7 +8561,8 @@ export class AgentCoordinator {
       if (!command.projectId) {
         throw new Error("Missing projectId for new chat")
       }
-      const created = await this.store.createChat(command.projectId)
+      const creationRequest = clientRequestId && admission ? { clientRequestId, turnId: admission.turnId } : undefined
+      const created = await this.store.createChat(command.projectId, creationRequest)
       chatId = created.id
       if (command.memoryDisabled !== undefined) {
         await this.store.setMemoryDisabled(chatId, command.memoryDisabled)
@@ -8593,7 +8572,7 @@ export class AgentCoordinator {
         projectId: command.projectId,
       })
     }
-    if (admittedRef) admittedRef.chatId = chatId
+    if (admission) admission.chatId = chatId
 
     const chat = this.store.requireChat(chatId)
     if (this.projectUnavailable(chat.projectId)) throw new Error("Project not found")
@@ -8627,8 +8606,11 @@ export class AgentCoordinator {
           arguments: match?.[2] ?? '',
         },
         hostClientId,
-        clientRequestId
-          ? { dedupManagedByCaller: true, clientRequestId, onOperationSettled }
+        clientRequestId && admission
+          ? {
+              submission: { clientRequestId, turnId: admission.turnId, content: command.content },
+              onOperationSettled: admission.onOperationSettled,
+            }
           : undefined,
       )
     }
@@ -8655,6 +8637,7 @@ export class AgentCoordinator {
         planMode: command.planMode,
         hostClientId,
         clientRequestId,
+        turnId: admission?.turnId,
       })
       return { chatId, queuedMessageId: queuedMessage.id, queued: true as const }
     }
@@ -8680,6 +8663,8 @@ export class AgentCoordinator {
       hostClientId,
       profile,
       clientRequestId,
+      turnId: admission?.turnId,
+      submittedContent: admission?.submittedContent,
       nativeCommand: Boolean(nativeCommandValidated),
     }, checkOnStart)
 
@@ -8705,13 +8690,13 @@ export class AgentCoordinator {
       for (;;) {
         const existing = this.getRecentClientRequest(command.chatId, clientRequestId)
         if (!existing) break
-        if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome, clientRequestId)) {
+        if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome)) {
           this.clearClientRequest(command.chatId, clientRequestId, existing)
           continue
         }
         assertClientRequestPayloadMatches(existing.payloadDigest, payloadDigest)
         const outcome = existing.inFlight ? await existing.inFlight : existing.outcome!
-        if (this.isQueuedOnlyOutcomeValid(outcome, clientRequestId)) {
+        if (this.isQueuedOnlyOutcomeValid(outcome)) {
           return { queuedMessageId: outcome.queuedMessageId ?? "", deduplicated: true }
         }
         this.clearClientRequest(command.chatId, clientRequestId, existing)
@@ -8794,7 +8779,7 @@ export class AgentCoordinator {
         },
         steer: (value) => this.steer(value),
         isQueued: (chatId, messageId) => Boolean(this.store.getQueuedMessage(chatId, messageId)),
-        isRunning: (chatId) => this.getActiveStatuses().has(chatId),
+        hasPrompt: (chatId, queuedMessageId) => this.hasDurablyAppendedPrompt(chatId, queuedMessageId),
         remove: async (chatId, queuedMessageId) => {
           await this.store.removeQueuedMessage(chatId, queuedMessageId)
           this.emitStateChange(chatId)
@@ -8809,34 +8794,25 @@ export class AgentCoordinator {
       targetEntry: RecentClientRequestEntry,
       outcome: RecentClientRequestOutcome,
     ) => {
-      if (targetEntry.inFlight) {
-        await targetEntry.inFlight
-        return
-      }
+      if (targetEntry.steering) return targetEntry.steering
       const queuedId = outcome.queuedMessageId
       if (!queuedId) return
       if (!this.store.getQueuedMessage(command.chatId, queuedId)) return
       if (this.startupReservations.get(command.chatId)?.queuedMessageId === queuedId) return
       if (this.isConsumedQueueRow(command.chatId, queuedId)) return
       if (!this.getActiveStatuses().has(command.chatId) && !this.hasPendingPreviewActivity(command.chatId)) return
-      let steerUpgrade: Promise<RecentClientRequestOutcome> | undefined
-      steerUpgrade = (async (): Promise<RecentClientRequestOutcome> => {
+      targetEntry.steering = Promise.resolve().then(async () => {
         try {
-          try {
-            await this.steer({ type: "message.steer", chatId: command.chatId, queuedMessageId: queuedId })
-          } catch (error) {
-            const stillQueued = Boolean(this.store.getQueuedMessage(command.chatId, queuedId))
-            if (stillQueued && error instanceof Error && error.message === "Chat is still running") return outcome
-            if (!stillQueued && this.getActiveStatuses().has(command.chatId)) return outcome
-            throw error
-          }
-          return outcome
+          await this.steer({ type: "message.steer", chatId: command.chatId, queuedMessageId: queuedId })
+        } catch (error) {
+          // The original admission already succeeded. A failed upgrade cannot
+          // turn a still-queued or delivered message into a refused submission.
+          if (!this.isQueuedOnlyOutcomeValid(outcome)) throw error
         } finally {
-          if (targetEntry.inFlight === steerUpgrade) targetEntry.inFlight = undefined
+          targetEntry.steering = undefined
         }
-      })()
-      targetEntry.inFlight = steerUpgrade
-      await steerUpgrade
+      })
+      return targetEntry.steering
     }
 
     // As in send/enqueue, every waiter must re-read the registry after an
@@ -8844,13 +8820,13 @@ export class AgentCoordinator {
     for (;;) {
       const existing = this.getRecentClientRequest(command.chatId, clientRequestId)
       if (!existing) break
-      if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome, clientRequestId)) {
+      if (!existing.inFlight && existing.outcome && !this.isQueuedOnlyOutcomeValid(existing.outcome)) {
         this.clearClientRequest(command.chatId, clientRequestId, existing)
         continue
       }
       assertClientRequestPayloadMatches(existing.payloadDigest, payloadDigest)
       const outcome = existing.inFlight ? await existing.inFlight : existing.outcome!
-      if (this.isQueuedOnlyOutcomeValid(outcome, clientRequestId)) {
+      if (this.isQueuedOnlyOutcomeValid(outcome)) {
         await maybeSteerQueuedRow(existing, outcome)
         return { queuedMessageId: outcome.queuedMessageId ?? "" }
       }
@@ -8900,18 +8876,13 @@ export class AgentCoordinator {
           queuedMessageId: result.queuedMessageId,
           queued: true,
         }
+        if (!this.isQueuedOnlyOutcomeValid(outcome)) throw new Error("Queued message was removed before it was submitted.")
         this.settleClientRequest(command.chatId, clientRequestId, entry, outcome)
         return outcome
       } catch (error) {
         const durablyCommitted = Boolean(
-          this.findPersistedPromptByClientRequestId(command.chatId, clientRequestId, { enforceWindow: false })
-          || (createdQueuedMessageId && (
-            this.hasDurablyAppendedPromptForQueueRow(command.chatId, createdQueuedMessageId, clientRequestId)
-            || (
-              !this.isCancelledQueueRow(command.chatId, createdQueuedMessageId)
-              && Boolean(this.store.getQueuedMessage(command.chatId, createdQueuedMessageId))
-            )
-          )),
+          createdQueuedMessageId
+          && this.isQueuedOnlyOutcomeValid({ chatId: command.chatId, queuedMessageId: createdQueuedMessageId }),
         )
         if (durablyCommitted) {
           this.settleClientRequest(command.chatId, clientRequestId, entry, {
@@ -9018,8 +8989,11 @@ export class AgentCoordinator {
     }
 
     await this.store.removeQueuedMessage(command.chatId, command.queuedMessageId)
-    if (queuedMessage.clientRequestId && !this.hasDurablyAppendedPromptForQueueRow(command.chatId, queuedMessage.id, queuedMessage.clientRequestId)) {
-      this.clearClientRequest(command.chatId, queuedMessage.clientRequestId)
+    if (queuedMessage.clientRequestId && !this.hasDurablyAppendedPrompt(command.chatId, queuedMessage.id)) {
+      const entry = this.recentClientRequests.get(command.chatId)?.get(queuedMessage.clientRequestId)
+      if (entry?.outcome?.queuedMessageId === queuedMessage.id) {
+        this.clearClientRequest(command.chatId, queuedMessage.clientRequestId, entry)
+      }
     }
     this.emitStateChange(command.chatId)
   }

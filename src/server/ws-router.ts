@@ -972,7 +972,8 @@ export function createWsRouter({
           agent.getStreamingAssistantTexts(),
           agent.getCommandCatalog?.(topic.chatId),
           agent.getHarnessSnapshot?.(topic.chatId),
-          agent.getPendingMemoryPreviewId?.(topic.chatId)
+          agent.getPendingMemoryPreviewId?.(topic.chatId),
+          agent.getPendingTool?.(topic.chatId)?.toolUseId ?? null,
         ),
       },
     }
@@ -2046,7 +2047,7 @@ export function createWsRouter({
                 enqueue: (value) => agent.enqueue(value, hostClientId),
                 steer: (value) => agent.steer(value),
                 isQueued: (chatId, messageId) => Boolean(store.getQueuedMessage(chatId, messageId)),
-                isRunning: (chatId) => agent.getActiveStatuses().has(chatId),
+                hasPrompt: (chatId, messageId) => store.getMessages(chatId).some(entry => entry.kind === "user_prompt" && entry._id === messageId),
                 remove: async (chatId, queuedMessageId) => {
                   agent.forgetClientRequestId?.(chatId, clientRequestId)
                   await agent.dequeue({ type: "message.dequeue", chatId, queuedMessageId })

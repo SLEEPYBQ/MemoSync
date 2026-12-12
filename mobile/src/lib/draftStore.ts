@@ -185,7 +185,8 @@ function planOverPriorDraft(
   const recoverable = parsePersistedDraftState(compact)
   if (!compact || !recoverable ||
       (state.inFlightSend && !recoverable.inFlightSend) ||
-      (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore)) {
+      (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore) ||
+      (state.parkedDrafts?.length ?? 0) !== (recoverable.parkedDrafts?.length ?? 0)) {
     return requireRecovery ? "failed" : "retained"
   }
   return { kind: "single", payload: compact }
