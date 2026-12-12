@@ -10,7 +10,6 @@ import {
   parsePersistedDraftState,
   registerClientRequestIdGenerator,
   serializePersistedDraftState,
-  serializePersistedDraftStateForStorage,
   splitStringByUtf8Bytes,
   utf8ByteLength,
   type PersistedDraftState,
@@ -181,15 +180,21 @@ function planOverPriorDraft(
     }
   }
 
-  const compact = serializePersistedDraftStateForStorage(state, MAX_SECURE_STORE_DRAFT_BYTES)
-  const recoverable = parsePersistedDraftState(compact)
-  if (!compact || !recoverable ||
-      (state.inFlightSend && !recoverable.inFlightSend) ||
-      (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore) ||
-      (state.parkedDrafts?.length ?? 0) !== (recoverable.parkedDrafts?.length ?? 0)) {
-    return requireRecovery ? "failed" : "retained"
+  // Only compact the sent text, never the parked drafts or a dequeue in
+  // progress. Even a hash-only marker can need more than one SecureStore key.
+  for (const format of ["compact", "minimal"] as const) {
+    const compact = serializePersistedDraftState(state, format)
+    if (!compact) break
+    const plan = planForStorable(compact)
+    if (!plan) continue
+    const recoverable = parsePersistedDraftState(compact)
+    if (!recoverable ||
+        (state.inFlightSend && !recoverable.inFlightSend) ||
+        (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore) ||
+        (state.parkedDrafts?.length ?? 0) !== (recoverable.parkedDrafts?.length ?? 0)) break
+    return plan
   }
-  return { kind: "single", payload: compact }
+  return requireRecovery ? "failed" : "retained"
 }
 
 function bumpMutationVersion(chatId: string): void {

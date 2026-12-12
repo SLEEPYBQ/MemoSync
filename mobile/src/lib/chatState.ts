@@ -1436,39 +1436,22 @@ function buildSerializedDraftV2(
   return payload
 }
 
-/** Compact serialization that never duplicates `draft` text inside `pendingRetry`. */
-export function serializePersistedDraftState(state: PersistedDraftState): string | null {
-  const payload = buildSerializedDraftV2(state)
-  return payload ? JSON.stringify(payload) : null
-}
-
-/** Serialize for `expo-secure-store` within its per-entry byte ceiling. If the
- * full draft exceeds `maxBytes`, falls back to a compact hash-only metadata
- * payload so `clientRequestId` and cold-start reconciliation still survive. */
-export function serializePersistedDraftStateForStorage(
+/** Storage chooses the first representation that fits its actual UTF-8 chunks.
+ * Parked messages and pending dequeues have no other durable copy on the phone. */
+export function serializePersistedDraftState(
   state: PersistedDraftState,
-  maxBytes = MAX_SECURE_STORE_DRAFT_BYTES,
+  format: "full" | "compact" | "minimal" = "full",
 ): string | null {
-  const full = serializePersistedDraftState(state)
-  if (!full) return null
-  if (utf8ByteLength(full) <= maxBytes) return full
-  const compact = buildSerializedDraftV2(state, { omitLargeContent: true })
-  if (!compact) return null
-  let encoded = JSON.stringify(compact)
-  if (utf8ByteLength(encoded) <= maxBytes) return encoded
-  delete compact.pd
-  delete compact.e
-  if (compact.f) {
-    delete compact.f.e
-    compact.f.q = compact.f.q.slice(-6)
+  const payload = buildSerializedDraftV2(state, { omitLargeContent: format !== "full" })
+  if (!payload) return null
+  if (format === "minimal") {
+    delete payload.e
+    if (payload.f) {
+      delete payload.f.e
+      payload.f.q = payload.f.q.slice(-6)
+    }
   }
-  if (!compact.dr && !compact.f && !compact.r) return null
-  encoded = JSON.stringify(compact)
-  if (utf8ByteLength(encoded) <= maxBytes) return encoded
-  if (!compact.dr || (!compact.f && !compact.r)) return null
-  delete compact.dr
-  encoded = JSON.stringify(compact)
-  return utf8ByteLength(encoded) <= maxBytes ? encoded : null
+  return JSON.stringify(payload)
 }
 
 export function parsePersistedDraftState(raw: string | null | undefined): PersistedDraftState | null {

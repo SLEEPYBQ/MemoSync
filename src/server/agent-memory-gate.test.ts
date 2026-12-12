@@ -141,7 +141,7 @@ function createFakeStore(
       chat.pendingForkSessionToken = t
     },
     async enqueueMessage(_c: string, message: any) {
-      const queued = { id: `queued-${this.queuedMessages.length + 1}`, ...message }
+      const queued = { ...message, id: message.id ?? crypto.randomUUID() }
       this.queuedMessages.push(queued)
       return queued
     },
