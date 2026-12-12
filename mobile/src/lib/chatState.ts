@@ -1141,8 +1141,15 @@ export function reconcileColdStartInFlightSend(
 ): { state: PersistedDraftState; reconciled: boolean; committed: boolean } {
   const inFlight = state.inFlightSend
   if (!inFlight) return { state, reconciled: false, committed: false }
+  const committed = wasInFlightSendCommittedInSnapshot(inFlight, entries, queuedMessages, hasOlderHistory, supportsClientRequestId)
+  // Absence from a partial window is not a negative receipt. Use the pre-send
+  // prompt rather than comparing clocks across the phone and host.
+  const anchor = inFlight.baseline.lastPromptId
+  if (!committed && hasOlderHistory && (!anchor || !entries.some(entry => entry._id === anchor))) {
+    return { state, reconciled: false, committed: false }
+  }
   const withoutInFlight = clearInFlightSendState(state, inFlight.clientRequestId)
-  if (wasInFlightSendCommittedInSnapshot(inFlight, entries, queuedMessages, hasOlderHistory, supportsClientRequestId)) {
+  if (committed) {
     const clearStaleRetry = withoutInFlight.pendingRetry?.clientRequestId === inFlight.clientRequestId
     const next = normalizePersistedDraftState({
       ...withoutInFlight,

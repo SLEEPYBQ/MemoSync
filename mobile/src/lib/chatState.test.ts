@@ -1376,6 +1376,69 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("a cold send outside the 200-entry tail stays reserved until older history supplies its receipt", async () => {
+    const chatId = "chat-archived-send"
+    const disk = new Map<string, string>()
+    const anchor: TranscriptEntry = { kind: "user_prompt", _id: "previous", createdAt: 1, content: "Start" }
+    const sent = applyStartInFlightSend(EMPTY_DRAFT_STATE, {
+      content: "/review", clientRequestId: "sent-before-restart", action: "send",
+      baseline: captureColdStartBaseline([anchor], []), sentAt: 2,
+    })
+    const tail: TranscriptEntry[] = Array.from({ length: 200 }, (_, i) => ({
+      kind: "assistant_text", text: "progress", _id: `after-${i}`, createdAt: 1_000_000 + i,
+    }))
+    const backend = mapStorage(disk)
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, sent)
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting(backend)
+      await store.loadPersistedDraftState(chatId)
+      const latest = makeSnapshot()
+      latest.runtime.supportsClientRequestId = true
+      latest.history = { hasOlder: true, olderCursor: "older", recentLimit: 200 }
+      latest.messages = tail
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, latest)
+      await store.flushAllDraftWrites()
+      expect(store.getCachedDraftState(chatId)).toEqual(sent)
+      // A failed fetch or another restart must not offer a retry either.
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(sent)
+      const receipt: TranscriptEntry = {
+        kind: "user_prompt", content: "Expanded review command", _id: "submitted",
+        createdAt: 3, clientRequestId: "sent-before-restart",
+      }
+      actions.reconcilePersistedDraftAgainstChatSnapshot(chatId, latest, [receipt, ...tail])
+      await store.flushAllDraftWrites()
+      expect(store.getCachedDraftState(chatId)).toBeNull()
+      expect(disk.size).toBe(0)
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  test("a missing receipt is retryable only after covering the pre-send prompt or exhausting history", () => {
+    const anchor: TranscriptEntry = { kind: "user_prompt", _id: "before", createdAt: 10, content: "Prior" }
+    for (const baseline of [[anchor], []]) {
+      const state = applyStartInFlightSend(EMPTY_DRAFT_STATE, {
+        content: "Not delivered", clientRequestId: "unreceived", action: "send",
+        baseline: captureColdStartBaseline(baseline, []), sentAt: 1,
+      })
+      for (const supportsIds of [true, false]) {
+        const partial = reconcileColdStartInFlightSend(state, [], [], true, supportsIds)
+        expect(partial.reconciled).toBe(false)
+        expect(partial.state).toBe(state)
+        const complete = reconcileColdStartInFlightSend(state, baseline, [], baseline.length > 0, supportsIds)
+        expect(complete.reconciled).toBe(true)
+        expect(complete.state.draft).toBe("Not delivered")
+        expect(complete.state.pendingRetry?.clientRequestId).toBe("unreceived")
+      }
+      const queued = [{ id: "new", content: "Not delivered", createdAt: 2, clientRequestId: "unreceived" }]
+      expect(reconcileColdStartInFlightSend(state, [], queued, true, true).committed).toBe(true)
+    }
+  })
+
   test("an interrupted send keeps the saved draft even when the queue baseline crosses the draft limit", async () => {
     const chatId = "chat-saved-send"
     const disk = new Map<string, string>()

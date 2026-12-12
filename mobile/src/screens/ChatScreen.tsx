@@ -1064,21 +1064,6 @@ export function ChatScreen({ route, navigation }: Props) {
     [olderEntries, knownEntries],
   )
 
-  useEffect(() => {
-    // The previous screen can time out after this one has already subscribed.
-    // In that case there may be no further snapshot to release the send slot.
-    const inFlight = draftState.inFlightSend
-    if (!inFlight?.errorMessage || isInFlightSendActive(chatId, inFlight.clientRequestId) ||
-        !snapshot || !canUseChatSnapshot()) return
-    commitDraftState((current) => current.inFlightSend === inFlight
-      ? reconcileColdStartInFlightSend(
-          current, transcriptEntries, snapshot.queuedMessages, snapshot.history.hasOlder,
-          snapshot.runtime.supportsClientRequestId,
-        ).state
-      : current,
-    )
-  }, [canUseChatSnapshot, chatId, chatReady, commitDraftState, draftState.inFlightSend, snapshot, transcriptEntries])
-
   const wireStatus = snapshot?.runtime.status
   const pendingMemoryPreviewId = snapshot?.runtime.pendingMemoryPreviewId
   const memoryGateState = useMemo(
@@ -1330,6 +1315,26 @@ export function ChatScreen({ route, navigation }: Props) {
       }
     }
   }, [canUseChatSnapshot, chatId, hasOlderHistory, historyCursor])
+
+  useEffect(() => {
+    // Either hydration or the previous screen's timeout may finish after the
+    // subscription. Keep the send reserved until we see its receipt, the
+    // pre-send prompt, or the beginning of history. A failed page is retried
+    // through the existing Load older control, never by resending the prompt.
+    const inFlight = draftState.inFlightSend
+    if (!inFlight || historyLoading || isInFlightSendActive(chatId, inFlight.clientRequestId) ||
+        !snapshot || !canUseChatSnapshot() || draftStateRef.current !== draftState) return
+    const result = reconcileColdStartInFlightSend(
+      draftState, transcriptEntries, snapshot.queuedMessages, hasOlderHistory,
+      snapshot.runtime.supportsClientRequestId,
+    )
+    if (!result.reconciled) {
+      if (!historyError) void loadOlderHistory()
+      return
+    }
+    commitDraftState(current => current === draftState ? result.state : current)
+  }, [canUseChatSnapshot, chatId, chatReady, commitDraftState, draftState, hasOlderHistory,
+      historyError, historyLoading, loadOlderHistory, snapshot, transcriptEntries])
 
   const composerModelSelection = useMemo(() => {
     // Prefer the host-published command selection: unlike transcript
