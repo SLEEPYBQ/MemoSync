@@ -26,8 +26,8 @@ registerClientRequestIdGenerator(() => Crypto.randomUUID())
  * - Serializes all `expo-secure-store` operations per chat via promise chains so
  *   rapid save -> clear transitions and multi-chunk writes can never interleave.
  * - Chunks serialized payloads exceeding the ~1,900-byte single-entry SecureStore
- *   ceiling across up to `MAX_DRAFT_STORAGE_CHUNKS` keys (~15 KB), falling back to
- *   compact hash-only metadata only past the multi-chunk cap.
+ *   ceiling. A send and its retry use a separate budget from the composer
+ *   but share its atomic chunk manifest, so neither can evict the other.
  * - Debounces keystroke persistence while flushing immediately on send/blur/unmount.
  * - Maintains a compact index key so `hostStore.forget()` purges every user draft
  *   (and every chunk) from RAM and the OS Keychain/Keystore on device unpair or token revocation.
@@ -46,6 +46,9 @@ const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
 }
 const KEYSTROKE_DEBOUNCE_MS = 250
 const MAX_INDEXED_CHATS = 40
+// One ordinary draft, one recoverable send, and a chunk for the request ID,
+// snapshot cursor and other metadata. Both slots are committed together.
+const MAX_RECORD_CHUNKS = 2 * MAX_DRAFT_STORAGE_CHUNKS + 1
 
 type DraftWritePlan =
   | { kind: "single"; payload: string }
@@ -105,7 +108,7 @@ function parseChunkManifest(raw: string | null): ChunkManifest | null {
       typeof parsed.n === "number" &&
       Number.isInteger(parsed.n) &&
       parsed.n >= 1 &&
-      parsed.n <= MAX_DRAFT_STORAGE_CHUNKS &&
+      parsed.n <= MAX_RECORD_CHUNKS &&
       typeof parsed.l === "number" &&
       Number.isInteger(parsed.l) &&
       parsed.l > 0 &&
@@ -126,21 +129,61 @@ function parseChunkManifest(raw: string | null): ChunkManifest | null {
   return null
 }
 
-function planForStorable(payload: string): DraftWritePlan | null {
-  const bytes = utf8ByteLength(payload)
+function fitsDraftBudget(payload: string, bytes = utf8ByteLength(payload)): boolean {
+  const limit = MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS
+  if (bytes > limit) return false
+  // Splitting on a code point can leave up to three unused bytes per boundary.
+  return bytes <= limit - 3 * (MAX_DRAFT_STORAGE_CHUNKS - 1)
+    || splitStringByUtf8Bytes(payload, MAX_SECURE_STORE_DRAFT_BYTES).length <= MAX_DRAFT_STORAGE_CHUNKS
+}
+
+function fitsAsDraft(content: string): boolean {
+  return content.length <= MAX_DRAFT_STORAGE_CHUNKS * MAX_SECURE_STORE_DRAFT_BYTES
+    && fitsDraftBudget(serializePersistedDraftState({ ...EMPTY_DRAFT_STATE, draft: content })!)
+}
+
+function planForStorable(
+  state: PersistedDraftState,
+  payload = serializePersistedDraftState(state),
+): DraftWritePlan | null {
+  if (!payload) return null
+  let bytes = utf8ByteLength(payload)
+  let limit = MAX_DRAFT_STORAGE_CHUNKS
+  if (!fitsDraftBudget(payload, bytes)) {
+    // A retry can move from in-flight to the composer or a parked entry on
+    // restart. Keep its budget through those transitions, not just until ACK.
+    const retryingDraft = state.pendingRetry?.content && state.pendingRetry.content === state.draft.trim()
+    const parkedRetries = state.parkedDrafts?.some(item => item.retry)
+    if (!state.inFlightSend && !retryingDraft && !parkedRetries) return null
+    if (retryingDraft && !fitsAsDraft(state.draft)) return null
+    const ordinary = serializePersistedDraftState({
+      ...EMPTY_DRAFT_STATE,
+      draft: retryingDraft ? "" : state.draft,
+      parkedDrafts: parkedRetries ? state.parkedDrafts?.filter(item => !item.retry) : state.parkedDrafts,
+      pendingDequeueRestore: state.pendingDequeueRestore,
+    })
+    if (ordinary && !fitsDraftBudget(ordinary)) return null
+    // Hash only text that could not have been saved even as a standalone
+    // draft. Extra metadata or a second draft must never cause a downgrade.
+    const content = state.inFlightSend?.content.trim()
+    if (content && !fitsAsDraft(content)) {
+      payload = serializePersistedDraftState(state, "compact")
+      if (!payload) return null
+      bytes = utf8ByteLength(payload)
+    }
+    limit = MAX_RECORD_CHUNKS
+    if (bytes > limit * MAX_SECURE_STORE_DRAFT_BYTES) return null
+  }
   if (bytes <= MAX_SECURE_STORE_DRAFT_BYTES) return { kind: "single", payload }
-  if (bytes > MAX_SECURE_STORE_DRAFT_BYTES * MAX_DRAFT_STORAGE_CHUNKS) return null
   const chunks = splitStringByUtf8Bytes(payload, MAX_SECURE_STORE_DRAFT_BYTES)
-  return chunks.length > MAX_DRAFT_STORAGE_CHUNKS
+  return chunks.length > limit
     ? null
     : { kind: "chunked", chunks, length: payload.length, checksum: hashExactString(payload) }
 }
 
 function prepareStoragePlan(state: PersistedDraftState, requireRecovery = false): StoragePlan | null {
   if (isDraftStateEmpty(state)) return { kind: "delete" }
-  const payload = serializePersistedDraftState(state)
-  if (!payload) return null
-  return planForStorable(payload) ?? { kind: "merge_over_prior_draft", state, requireRecovery }
+  return planForStorable(state) ?? { kind: "merge_over_prior_draft", state, requireRecovery }
 }
 
 function planOverPriorDraft(
@@ -148,8 +191,13 @@ function planOverPriorDraft(
   requireRecovery: boolean,
   diskPayload: string | null,
 ): DraftWritePlan | "delete" | "retained" | "failed" {
+  // Only an oversized edit may fall back to older composer text. If the
+  // recovery data itself cannot fit, leave the previous transaction intact.
+  const refused = requireRecovery ? "failed" : "retained"
+  if (!state.draft) return refused
   const disk = parsePersistedDraftState(diskPayload)
-  const draft = state.draft ? (disk?.draft ?? "") : ""
+  if (disk?.pendingDequeueRestore?.content === state.draft && !state.pendingDequeueRestore) return refused
+  const draft = disk?.draft ?? ""
   const priorRetry = disk?.pendingRetry
   const matchingPriorRetry = draft && !state.pendingRetry && priorRetry &&
     (!priorRetry.content || priorRetry.content === draft.trim()) ? priorRetry : null
@@ -160,41 +208,9 @@ function planOverPriorDraft(
     sendError: state.sendError ?? (matchingPriorRetry ? disk?.sendError ?? null : null),
   }
   if (isDraftStateEmpty(merged)) return requireRecovery ? "failed" : "delete"
-  const mergedPayload = serializePersistedDraftState(merged)
-  if (mergedPayload) {
-    if (!requireRecovery && mergedPayload === diskPayload) return "retained"
-    const plan = planForStorable(mergedPayload)
-    if (plan) return plan
-  }
-
-  // Never silently erase a previously saved draft to make room for a new
-  // durable recovery marker: refuse the destructive operation so both the
-  // saved draft and the host queue row remain intact until the user shrinks
-  // or clears the draft.
-  if (requireRecovery && draft) return "failed"
-  if (draft) {
-    const recoveryPayload = serializePersistedDraftState({ ...state, draft: "" })
-    if (recoveryPayload) {
-      const plan = planForStorable(recoveryPayload)
-      if (plan) return plan
-    }
-  }
-
-  // Only compact the sent text, never the parked drafts or a dequeue in
-  // progress. Even a hash-only marker can need more than one SecureStore key.
-  for (const format of ["compact", "minimal"] as const) {
-    const compact = serializePersistedDraftState(state, format)
-    if (!compact) break
-    const plan = planForStorable(compact)
-    if (!plan) continue
-    const recoverable = parsePersistedDraftState(compact)
-    if (!recoverable ||
-        (state.inFlightSend && !recoverable.inFlightSend) ||
-        (state.pendingDequeueRestore && !recoverable.pendingDequeueRestore) ||
-        (state.parkedDrafts?.length ?? 0) !== (recoverable.parkedDrafts?.length ?? 0)) break
-    return plan
-  }
-  return requireRecovery ? "failed" : "retained"
+  const payload = serializePersistedDraftState(merged)
+  if (!requireRecovery && payload === diskPayload) return "retained"
+  return planForStorable(merged, payload) ?? refused
 }
 
 function bumpMutationVersion(chatId: string): void {
@@ -293,7 +309,7 @@ async function deleteDraftUnlocked(key: string, epoch?: number): Promise<boolean
     if (deleted) persistedChunks.delete(key)
     // A crash can leave chunks in either slot that are not referenced by the manifest.
     for (const gen of ["0", "1", null]) {
-      if (!await deleteChunkKeysUnlocked(key, { gen, count: MAX_DRAFT_STORAGE_CHUNKS })) deleted = false
+      if (!await deleteChunkKeysUnlocked(key, { gen, count: gen === null ? MAX_DRAFT_STORAGE_CHUNKS : MAX_RECORD_CHUNKS })) deleted = false
     }
     return deleted
   } catch {

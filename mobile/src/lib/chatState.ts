@@ -1360,22 +1360,22 @@ interface SerializedDraftV2 {
   dr?: SerializedDequeueRestoreV2
 }
 
-function buildSerializedDraftV2(
+/** An oversized send can use a digest, but that must never omit the current
+ * composer, a restored command, or any parked text. */
+export function serializePersistedDraftState(
   state: PersistedDraftState,
-  options?: { omitLargeContent?: boolean },
-): SerializedDraftV2 | null {
-  const omitLarge = Boolean(options?.omitLargeContent)
+  format: "full" | "compact" = "full",
+): string | null {
+  const hashSend = format === "compact"
   const payload: SerializedDraftV2 = { v: 2 }
 
-  if (!omitLarge && state.draft) {
-    payload.d = state.draft
-  }
+  if (state.draft) payload.d = state.draft
 
   if (state.pendingRetry && state.pendingRetry.clientRequestId.trim()) {
     const trimmedDraft = state.draft.trim()
     const matchesVerbatim = Boolean(state.pendingRetry.content && trimmedDraft === state.pendingRetry.content)
     const hasHash = Boolean(state.pendingRetry.contentHash || state.pendingRetry.content)
-    if (!omitLarge && matchesVerbatim) {
+    if (matchesVerbatim) {
       payload.r = state.pendingRetry.clientRequestId.trim()
       if (state.pendingRetry.action) payload.ra = state.pendingRetry.action
     } else if (hasHash) {
@@ -1394,17 +1394,17 @@ function buildSerializedDraftV2(
       a: f.action,
       lp: f.baseline.lastPromptId,
       lt: f.baseline.lastPromptCreatedAt,
-      q: f.baseline.queueIds.slice(omitLarge ? -10 : -24),
+      q: f.baseline.queueIds.slice(-24),
       t: f.sentAt,
     }
-    if (!omitLarge && trimmed) {
+    if (!hashSend && trimmed) {
       compact.c = trimmed
     } else {
       const digest = f.contentHash ?? (trimmed ? hashDraftContent(trimmed) : "")
       if (digest) compact.ch = digest
     }
     if (f.errorMessage && f.errorMessage.trim()) {
-      compact.e = omitLarge ? f.errorMessage.trim().slice(0, 180) : f.errorMessage.trim()
+      compact.e = f.errorMessage.trim()
     }
     payload.f = compact
   }
@@ -1424,33 +1424,8 @@ function buildSerializedDraftV2(
     }
   }
 
-  if (omitLarge && payload.r && !payload.d && !payload.f) {
-    payload.e = OVERSIZED_UNCOMMITTED_SEND_ERROR
-  } else if (state.sendError && state.sendError.trim()) {
-    if (!omitLarge || payload.r || payload.f || payload.pd || payload.dr) {
-      payload.e = omitLarge ? state.sendError.trim().slice(0, 180) : state.sendError.trim()
-    }
-  }
-
+  if (state.sendError?.trim()) payload.e = state.sendError.trim()
   if (!payload.d && !payload.r && !payload.e && !payload.f && !payload.pd && !payload.dr) return null
-  return payload
-}
-
-/** Storage chooses the first representation that fits its actual UTF-8 chunks.
- * Parked messages and pending dequeues have no other durable copy on the phone. */
-export function serializePersistedDraftState(
-  state: PersistedDraftState,
-  format: "full" | "compact" | "minimal" = "full",
-): string | null {
-  const payload = buildSerializedDraftV2(state, { omitLargeContent: format !== "full" })
-  if (!payload) return null
-  if (format === "minimal") {
-    delete payload.e
-    if (payload.f) {
-      delete payload.f.e
-      payload.f.q = payload.f.q.slice(-6)
-    }
-  }
   return JSON.stringify(payload)
 }
 

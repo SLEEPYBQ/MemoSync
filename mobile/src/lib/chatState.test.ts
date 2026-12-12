@@ -1284,7 +1284,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
-  test("full parked recovery survives when it cannot fit alongside the prior draft", async () => {
+  test("parked retry text gets recovery space without displacing the prior saved draft", async () => {
     const chatId = "chat-recovery-budget"
     const disk = new Map<string, string>()
     const backend = mapStorage(disk)
@@ -1299,7 +1299,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       await store.flushAllDraftWrites()
 
       store.setDraftStorageBackendForTesting(backend)
-      expect(await store.loadPersistedDraftState(chatId)).toEqual({ ...parked, draft: "" })
+      expect(await store.loadPersistedDraftState(chatId)).toEqual({ ...parked, draft: saved.draft })
     } finally {
       await store.flushAllDraftWrites()
       store.setDraftStorageBackendForTesting()
@@ -1360,10 +1360,9 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       store.setDraftStorageBackendForTesting(mapStorage(atDispatch))
       const restored = (await store.loadPersistedDraftState(chatId))!
       expect(restored.parkedDrafts).toEqual(initial.parkedDrafts)
-      expect(restored.inFlightSend).toMatchObject({
-        clientRequestId: outbound.clientRequestId, content: "", contentHash: hashDraftContent(content),
-      })
+      expect(restored.inFlightSend).toMatchObject({ clientRequestId: outbound.clientRequestId, content })
       const unconfirmed = reconcileColdStartInFlightSend(restored, [], [], false, true)
+      expect(unconfirmed.state.draft).toBe(content)
       expect(resolveSendClientRequestId(content, unconfirmed.state.pendingRetry)).toBe(outbound.clientRequestId)
       const delivered = reconcileColdStartInFlightSend(restored, [
         { kind: "user_prompt", _id: "new", content, createdAt: 1, clientRequestId: outbound.clientRequestId },
@@ -1377,6 +1376,90 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     }
   })
 
+  test("an interrupted send keeps the saved draft even when the queue baseline crosses the draft limit", async () => {
+    const chatId = "chat-saved-send"
+    const disk = new Map<string, string>()
+    const backend = mapStorage(disk)
+    const content = "a".repeat(7_000)
+    const initial = parkRestoredDraft(applyDraftEdit(EMPTY_DRAFT_STATE, content), "b".repeat(8_010))
+    const baselineQueue = Array.from({ length: 4 }, (_, i) => ({
+      id: `uuid-${i}-${"x".repeat(29)}`, content: "earlier", createdAt: i, attachments: [],
+    }))
+    let snapshot: Map<string, string> | undefined
+    store.setDraftStorageBackendForTesting(backend)
+    try {
+      store.savePersistedDraftState(chatId, initial)
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting(backend)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(initial)
+      await actions.performChatSendAction(sendArgs({
+        command: async () => {
+          snapshot = new Map(disk)
+          return undefined as never
+        },
+      }, { chatId, content, baselineQueue }))
+      await store.flushAllDraftWrites()
+      if (!snapshot) throw new Error("Send was not dispatched")
+      const restarted = mapStorage(snapshot)
+      store.setDraftStorageBackendForTesting(restarted)
+      const hydrated = (await store.loadPersistedDraftState(chatId))!
+      expect(hydrated.inFlightSend?.baseline.queueIds).toEqual(baselineQueue.map(row => row.id))
+      const retry = reconcileColdStartInFlightSend(hydrated, [], baselineQueue, false, true)
+      expect(retry.state.draft).toBe(content)
+      expect(retry.state.parkedDrafts).toEqual(initial.parkedDrafts)
+      expect(retry.state.pendingRetry?.clientRequestId).toBe("K-durable")
+      store.savePersistedDraftState(chatId, retry.state)
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting(restarted)
+      expect(await store.loadPersistedDraftState(chatId)).toEqual(retry.state)
+      await store.clearAllPersistedDrafts()
+      expect(snapshot.size).toBe(0)
+    } finally {
+      await store.flushAllDraftWrites()
+      store.setDraftStorageBackendForTesting()
+    }
+  })
+
+  for (const sendBytes of [14_000, 25_000]) {
+    test(`a restored command survives acknowledgement and restart during a ${sendBytes}-byte send`, async () => {
+      const chatId = "chat-dequeue-on-send"
+      const backend = mapStorage(new Map())
+      const content = "/review " + "x".repeat(1_992)
+      const send = applyStartInFlightSend(EMPTY_DRAFT_STATE, {
+        content: "s".repeat(sendBytes), clientRequestId: "K-other", action: "send",
+        baseline: captureColdStartBaseline([], []), sentAt: 100,
+      })
+      store.setDraftStorageBackendForTesting(backend)
+      try {
+        store.savePersistedDraftState(chatId, send)
+        await store.flushAllDraftWrites()
+        const commands: ClientCommand[] = []
+        await actions.performQueuedMessageDequeueAction({
+          chatId, mode: "restore_empty", isMounted: () => true, getLatestSnapshot: () => null,
+          message: { id: "expired", content, createdAt: 1, rejection: "stale_native_command" },
+          socket: { command: async command => { commands.push(command); return undefined as never } },
+        })
+        expect(commands).toEqual([{ type: "message.dequeue", chatId, queuedMessageId: "expired" }])
+        await store.flushAllDraftWrites()
+        store.setDraftStorageBackendForTesting(backend)
+        const recovered = (await store.loadPersistedDraftState(chatId))!
+        expect(recovered.draft).toBe(content)
+        expect(recovered.pendingDequeueRestore).toBeUndefined()
+        expect(recovered.inFlightSend?.clientRequestId).toBe("K-other")
+        if (sendBytes === 14_000) expect(recovered.inFlightSend?.content).toBe(send.inFlightSend!.content)
+        else expect(recovered.inFlightSend?.contentHash).toBe(hashDraftContent(send.inFlightSend!.content))
+        const retry = reconcileColdStartInFlightSend(recovered, [], [], false, true).state
+        store.savePersistedDraftState(chatId, retry)
+        await store.flushAllDraftWrites()
+        store.setDraftStorageBackendForTesting(backend)
+        expect(await store.loadPersistedDraftState(chatId)).toEqual(retry)
+      } finally {
+        await store.flushAllDraftWrites()
+        store.setDraftStorageBackendForTesting()
+      }
+    })
+  }
+
   test("compact recovery cannot discard parked messages or a pending dequeue to admit a send", async () => {
     const chatId = "chat-compact-cap"
     const disk = new Map<string, string>()
@@ -1385,7 +1468,7 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
     const state = parkRestoredDraft({ ...EMPTY_DRAFT_STATE, pendingDequeueRestore: pending }, "a".repeat(8_000))
     store.setDraftStorageBackendForTesting(backend)
     try {
-      const inFlight = { clientRequestId: "new", content: "b".repeat(8_000), action: "send" as const,
+      const inFlight = { clientRequestId: "new", content: "b".repeat(25_000), action: "send" as const,
         baseline: captureColdStartBaseline([], []), sentAt: 1 }
       const saved = await store.updatePersistedDraftStateDurable(chatId, () => applyStartInFlightSend(state, inFlight))
       expect(saved.persisted).toBe(true)
