@@ -4,7 +4,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path"
 import type { EngineId, EngineSetup, ExecutableStatus } from "../../shared/model-access"
 import { knownInstallDirectories, type ExecutableEnvironment } from "./discovery-paths"
 import { executableLauncher } from "./launcher"
-import { meetsMinimumVersion, parseExecutableVersion, runExecutableProbe } from "./probe"
+import { ANTIGRAVITY_MINIMUM_VERSION, meetsMinimumVersion, parseExecutableVersion, runExecutableProbe } from "./probe"
 import { readSdkInstallation, type SdkInstallation } from "./sdk-installation"
 import { PI_SDK_MINIMUM, PiVersionError, readPiInstallation } from "./pi-installation"
 
@@ -75,11 +75,17 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
           if (!version) return { state: "broken", detail: "--version did not return a semantic version" }
           if (engine === "claude" && minimumVersion && !meetsMinimumVersion(version, minimumVersion))
             return { state: "incompatible", version, belowMinimum: true, detail: `Claude ${version} is below the SDK minimum ${minimumVersion}` }
-          if (engine === "opencode" && minimumVersion && !meetsMinimumVersion(version, minimumVersion))
-            return { state: "incompatible", version, belowMinimum: true, detail: `OpenCode ${version} is below the minimum ${minimumVersion}` }
+          if ((engine === "opencode" || engine === "antigravity") && minimumVersion && !meetsMinimumVersion(version, minimumVersion)) {
+            const name = engine === "antigravity" ? "Antigravity" : "OpenCode"
+            return { state: "incompatible", version, belowMinimum: true, detail: `${name} ${version} is below the minimum ${minimumVersion}` }
+          }
           if (engine === "codex") {
             const capability = await runExecutableProbe(launcher, ["app-server", "--help"], env, timeoutMs)
             if (!capability.ok) return { state: "incompatible", version, detail: `Codex app-server is unavailable: ${capability.detail}` }
+          }
+          if (engine === "antigravity") {
+            const capability = await runExecutableProbe(launcher, ["acp", "--help"], env, timeoutMs)
+            if (!capability.ok) return { state: "incompatible", version, detail: `Antigravity ACP is unavailable: ${capability.detail}` }
           }
           return { state: "ready", version }
         })()
@@ -103,7 +109,10 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
       try { sdk = sdkInstallation() }
       catch (error) { return { state: "broken", detail: `Claude Agent SDK: ${errorDetail(error)}` } }
     }
-    const minimumVersion = engine === "pi" ? PI_SDK_MINIMUM : engine === "opencode" ? "1.17.4" : sdk?.minimumVersion
+    const minimumVersion = engine === "pi" ? PI_SDK_MINIMUM
+      : engine === "opencode" ? "1.17.4"
+      : engine === "antigravity" ? ANTIGRAVITY_MINIMUM_VERSION
+      : sdk?.minimumVersion
     const expand = (file: string) => resolve(file.startsWith("~/") && (env.HOME || env.USERPROFILE)
       ? join((env.HOME || env.USERPROFILE)!, file.slice(2)) : file)
     if (setup?.executablePath != null) {
@@ -125,7 +134,13 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
       const result = await candidate(expand(env.CLAUDE_EXECUTABLE.trim()), "configured")
       if (result) return result
     }
-    const names = process.platform === "win32" ? [`${engine}.exe`, `${engine}.cmd`, engine] : [engine]
+    const agyPath = env.AGY_PATH ?? (process.platform === "win32" ? Object.entries(env).find(([key]) => key.toUpperCase() === "AGY_PATH")?.[1] : undefined)
+    if (engine === "antigravity" && agyPath?.trim()) {
+      const result = await candidate(expand(agyPath.trim()), "configured")
+      if (result) return result
+    }
+    const binary = engine === "antigravity" ? "agy" : engine
+    const names = process.platform === "win32" ? [`${binary}.exe`, `${binary}.cmd`, binary] : [binary]
     const inDirectories = async (dirs: readonly string[], source: Source) => {
       for (const dir of dirs) for (const name of names) {
         const result = await candidate(resolve(dir.replace(/^"|"$/g, ""), name), source)

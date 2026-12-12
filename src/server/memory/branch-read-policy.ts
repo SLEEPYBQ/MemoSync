@@ -52,6 +52,7 @@ export function isOpencodeBranchRead(name: string, input: Record<string, unknown
   return true
 }
 
+
 /** Match Pi's path normalization and read-tool filename fallbacks before checking
  * realpath. Otherwise a missing ASCII name could select an outside curly/NFD link.
  */
