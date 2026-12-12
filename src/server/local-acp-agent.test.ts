@@ -41,6 +41,7 @@ function localCliScript(config: {
   capabilities?: Record<string, unknown>
   name?: string
   version?: string
+  onInitialize?: string
   onPrompt?: string
   onRestore?: string
   onSetConfig?: string
@@ -69,7 +70,7 @@ process.stdin.on('data', c => { b += c
     if (!m.method) { if (m.id !== undefined) { log({ replyTo: m.id, result: m.result }); ${config.onReply ?? ""} } continue }
     const params = m.params || {}
     log({ id: m.id, method: m.method, params })
-    if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentInfo: { name: ${JSON.stringify(config.name ?? "local-cli")}, version: ${JSON.stringify(config.version ?? "1.0.0")} }, agentCapabilities: ${JSON.stringify(capabilities)} } })
+    if (m.method === 'initialize') { ${config.onInitialize ?? `send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentInfo: { name: ${JSON.stringify(config.name ?? "local-cli")}, version: ${JSON.stringify(config.version ?? "1.0.0")} }, agentCapabilities: ${JSON.stringify(capabilities)} } })`} }
     else if (m.method === 'session/new') { const sid = 'local-session-' + (++created); send({ jsonrpc: '2.0', id: m.id, result: { sessionId: sid, configOptions: [modelOpt(), modeOpt()] } }) }
     else if (m.method === 'session/load' || m.method === 'session/resume') { ${config.onRestore ?? `send({ jsonrpc: '2.0', id: m.id, result: { sessionId: params.sessionId, cwd: params.cwd, configOptions: [modelOpt(), modeOpt()] } })`} }
     else if (m.method === 'session/set_config_option') { ${config.onSetConfig ?? `if (params.configId === 'mode') currentMode = params.value; if (params.configId === 'model') currentModel = params.value;`} send({ jsonrpc: '2.0', id: m.id, result: { configOptions: [modelOpt(), modeOpt()] } }) }
@@ -336,18 +337,19 @@ if (promptText.includes('second')) { update({ sessionUpdate: 'agent_message_chun
 
   it("devin/omp: missing persisted session never falls back to session/new; a foreign restored session is closed and rejected", async () => {
     for (const engine of ["devin", "omp"] as const) {
+      const label = engine === "devin" ? "Devin Local" : "OMP"
       const root = mkdtempSync(join(tmpdir(), `memosync-${engine}-norestore-`)); roots.push(root)
       const log = join(root, "wire.jsonl")
       const cli = writeLocalCli(root, engine, localCliScript({
         log,
-        onRestore: `send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'session not found' } })`,
+        onRestore: `send({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: '${label} SYNTHETIC_PRIVATE_DIAGNOSTIC' } })`,
       }))
       const runtime = localRuntime(engine, cli, "m1")
       const manager = new AcpAgentManager(engine)
       try {
         await expect(manager.startTurn({
           chatId: `${engine}-missing`, cwd: root, content: "hi", model: "m1", runtime, sessionToken: "gone-1",
-        })).rejects.toThrow()
+        })).rejects.toThrow(`${label} could not restore the saved session. Check the CLI account and project.`)
         const methods = readLog(log).filter(e => e.method).map(e => e.method)
         expect(methods).not.toContain("session/new")
         expect(methods).not.toContain("session/prompt")
@@ -399,6 +401,61 @@ if (promptText.includes('second')) { update({ sessionUpdate: 'agent_message_chun
       await expect(manager2.startTurn({ chatId: "bad-mode", cwd: root2, content: "hi", model: "swe-2-high", runtime: runtime2 }))
         .rejects.toThrow("did not confirm the requested session mode")
       expect(readLog(log2).filter(e => e.method === "session/prompt")).toHaveLength(0)
+    } finally { await manager2.dispose() }
+  }, 20000)
+
+  it("a brand-new session with an empty catalog is model-unavailable — the stub never sees the requested id", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-emptycatalog-")); roots.push(root)
+    const log = join(root, "wire.jsonl")
+    const cli = writeLocalCli(root, "devin", localCliScript({ log, models: [] }))
+    const runtime = localRuntime("devin", cli, "swe-2-high")
+    const manager = new AcpAgentManager("devin")
+    try {
+      await expect(manager.startTurn({ chatId: "empty-catalog", cwd: root, content: "hi", model: "swe-2-high", runtime }))
+        .rejects.toThrow("model-unavailable")
+      // the stub would echo any requested model — it must never be asked
+      const methods = readLog(log).filter(e => e.method).map(e => e.method)
+      expect(methods).not.toContain("session/set_config_option")
+      expect(methods).not.toContain("session/prompt")
+    } finally { await manager.dispose() }
+  }, 20000)
+
+  it("peer diagnostics never reach the transcript: initialize, restore and prompt errors surface fixed manager messages", async () => {
+    // initialize JSON-RPC error → fixed startup failure
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-initerr-")); roots.push(root)
+    const log = join(root, "wire.jsonl")
+    const cli = writeLocalCli(root, "devin", localCliScript({
+      log,
+      onInitialize: `send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'Devin Local SYNTHETIC_PRIVATE_DIAGNOSTIC' } })`,
+    }))
+    const runtime = localRuntime("devin", cli, "swe-2-high")
+    const manager = new AcpAgentManager("devin")
+    try {
+      await expect(manager.startTurn({ chatId: "init-err", cwd: root, content: "hi", model: "swe-2-high", runtime }))
+        .rejects.toThrow("Devin Local session startup failed")
+      const methods = readLog(log).filter(e => e.method).map(e => e.method)
+      expect(methods).toEqual(["initialize"])
+    } finally { await manager.dispose() }
+
+    // session/prompt JSON-RPC error → fixed "OMP prompt failed", marker never in events
+    const root2 = mkdtempSync(join(tmpdir(), "memosync-omp-prompterr-")); roots.push(root2)
+    const log2 = join(root2, "wire.jsonl")
+    const cli2 = writeLocalCli(root2, "omp", localCliScript({
+      log: log2,
+      models: [{ value: "omp-model", name: "OMP Model" }],
+      onPrompt: `send({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'OMP SYNTHETIC_PRIVATE_DIAGNOSTIC' } })`,
+    }))
+    const runtime2 = localRuntime("omp", cli2, "omp-model")
+    const manager2 = new AcpAgentManager("omp")
+    try {
+      const turn = await manager2.startTurn({ chatId: "prompt-err", cwd: root2, content: "hi", model: "omp-model", runtime: runtime2 })
+      const events = []
+      for await (const event of turn.stream) events.push(event)
+      const result = events.find(e => e.type === "transcript" && e.entry?.kind === "result")?.entry
+      if (result?.kind !== "result") throw new Error("missing result event")
+      expect(result.subtype).toBe("error")
+      expect(result.result).toBe("OMP prompt failed")
+      expect(JSON.stringify(events)).not.toContain("SYNTHETIC_PRIVATE_DIAGNOSTIC")
     } finally { await manager2.dispose() }
   }, 20000)
 

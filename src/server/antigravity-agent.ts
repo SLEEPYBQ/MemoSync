@@ -258,8 +258,8 @@ export interface StartAntigravityTurnArgs {
 }
 
 const DEFAULT_SYSTEM_PROMPT = "Use the memory context supplied with the current user message for that turn. Earlier memory blocks are historical snapshots and may have been updated."
-// Errors this manager (or the shared ACP layer) throws with safe, fixed text;
-// anything else from a local peer's startup is replaced before it can surface.
+// Only manager-owned errors and fixed codes may reach the local chat transcript.
+class AcpSessionValidationError extends Error {}
 const SAFE_LOCAL_STARTUP_ERRORS = new Set([
   "model-unavailable",
   "Stale execution policy acknowledgement",
@@ -396,7 +396,7 @@ export class AcpAgentManager {
     }
     for (const option of options) {
       const id = text(option.id)
-      if (id) merged.set(id, option)
+      if (id) merged.set(id, { ...merged.get(id), ...option })
     }
     chat.configOptions = [...merged.values()]
   }
@@ -404,7 +404,7 @@ export class AcpAgentManager {
   private async verifySessionCwdOwnership(chat: ChatAcp, sessionId: string, cwd: string, signal: AbortSignal) {
     const known = this.sessionCwds.get(sessionId)
     if (known && !sameCwd(known, cwd)) {
-      throw new Error(`${this.label} session belongs to a different project directory`)
+      throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
     }
     if (known && sameCwd(known, cwd)) return
     const listCap = record(record(chat.agentCapabilities).sessionCapabilities).list
@@ -421,7 +421,7 @@ export class AcpAgentManager {
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
             this.rememberSessionCwd(id, resolvedItemCwd)
             if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
-              throw new Error(`${this.label} session belongs to a different project directory`)
+              throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
             }
           }
           if (id === sessionId) listedInCwd = true
@@ -440,7 +440,7 @@ export class AcpAgentManager {
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
             this.rememberSessionCwd(id, resolvedItemCwd)
             if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
-              throw new Error(`${this.label} session belongs to a different project directory`)
+              throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
             }
           }
           allCursor = text(allListed.nextCursor) || undefined
@@ -448,7 +448,7 @@ export class AcpAgentManager {
         }
       }
     } catch (error) {
-      if (error instanceof Error && error.message.includes("different project directory")) throw error
+      if (error instanceof AcpSessionValidationError) throw error
       signal.throwIfAborted()
       // Ignore optional session/list errors (-32601 etc.) on servers that do not implement listing.
     }
@@ -560,7 +560,10 @@ export class AcpAgentManager {
     const pending = { controller: startController, promise: this.ensureConnection({ ...args, signal: signalForStart }, runtime) }
     this.pending.set(args.chatId, pending)
     let chat: ChatAcp
-    try { chat = await pending.promise } finally { if (this.pending.get(args.chatId) === pending) this.pending.delete(args.chatId) }
+    try { chat = await pending.promise } catch (error) {
+      args.signal?.throwIfAborted()
+      throw this.sanitizedLocalStartupError(error)
+    } finally { if (this.pending.get(args.chatId) === pending) this.pending.delete(args.chatId) }
     startController.signal.throwIfAborted()
     assertCurrent()
     if (chat.closed) throw new Error(`${this.label} start cancelled`)
@@ -603,6 +606,7 @@ export class AcpAgentManager {
           if (createdId) chat.initializingSessionId = createdId
           return createdId
         }
+        const creatingSession = !sessionId
         if (sessionId) {
           await this.verifySessionCwdOwnership(chat, sessionId, args.cwd, initSignal)
           if (sessionId !== chat.sessionId || chat.systemPrompt !== systemPrompt) {
@@ -637,14 +641,14 @@ export class AcpAgentManager {
                   // Never close a foreign OMP thread — it may be live in
                   // another client; dropping the connection releases it.
                   if (this.engine !== "omp") await chat.connection.request("session/close", { sessionId: foreignId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
-                  throw new Error(`${this.label} session belongs to a different project directory`)
+                  throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
                 }
               }
               const restoredId = text(resumed.sessionId)
               // A restore may never land on a different session for local engines.
               if (isLocalAcpProvider(this.engine) && restoredId && restoredId !== sessionId) {
                 if (this.engine !== "omp") await chat.connection.request("session/close", { sessionId: restoredId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
-                throw new Error(`${this.label} returned a different session identifier`)
+                throw new AcpSessionValidationError(`${this.label} returned a different session identifier`)
               }
               // The restored session's own options replace — never merge with —
               // what a different session announced.
@@ -654,7 +658,7 @@ export class AcpAgentManager {
                 // silently widened to an editing mode.
                 const reportedMode = text(chat.configOptions.find(option => text(option.id) === "mode")?.currentValue)
                 const restrictive = reportedMode === "plan" || (this.engine === "devin" && reportedMode === "ask")
-                if (restrictive) throw new Error(`${this.label} session is in ${reportedMode} mode; a restrictive mode is never widened`)
+                if (restrictive) throw new AcpSessionValidationError(`${this.label} session is in ${reportedMode} mode; a restrictive mode is never widened`)
               }
               sessionId = restoredId || sessionId
               chat.initializingSessionId = sessionId
@@ -665,7 +669,10 @@ export class AcpAgentManager {
               // fallback; any advertised restore must fail rather than silently
               // substitute a new session for the persisted conversation. Local
               // engines never fall back to unadvertised resume or session/new.
-              if (isLocalAcpProvider(this.engine) || load || resume || args.allowResumeFallback === false || !isRecoverableAntigravityResumeError(error)) {
+              if (isLocalAcpProvider(this.engine)) {
+                throw this.sanitizedLocalStartupError(error, `${this.label} could not restore the saved session. Check the CLI account and project.`)
+              }
+              if (load || resume || args.allowResumeFallback === false || !isRecoverableAntigravityResumeError(error)) {
                 throw error
               }
               sessionId = await createNewSession()
@@ -676,7 +683,7 @@ export class AcpAgentManager {
         }
         initSignal.throwIfAborted()
         assertCurrent()
-        if (!sessionId) throw new Error(`${this.label} did not return a session identifier`)
+        if (!sessionId) throw new AcpSessionValidationError(`${this.label} did not return a session identifier`)
         this.rememberSessionCwd(sessionId, args.cwd)
         // Devin runs accept-edits (native Code), OMP default — a restrictive
         // user choice is never silently switched to a broader mode.
@@ -688,7 +695,7 @@ export class AcpAgentManager {
           // session that omitted its listing relies on the native ack alone.
           const catalog = localAcpCatalog({ configOptions: chat.configOptions ?? [] })
           const requested = confirmedModel || catalog.accountDefaultModel || ""
-          if (!requested) throw new Error("model-unavailable")
+          if (!requested || (creatingSession && !catalog.accountDefaultModel)) throw new Error("model-unavailable")
           if (catalog.accountModels.length && !catalog.accountModels.some(m => m.id === requested)) throw new Error("model-unavailable")
           const result = await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: requested }, 10_000, initSignal)
           initSignal.throwIfAborted()
@@ -707,7 +714,7 @@ export class AcpAgentManager {
         const options = array(modeResult.configOptions)
         this.trackConfigOptions(chat, options)
         const mode = options.find(option => option.id === "mode")
-        if (!mode || mode.currentValue !== desiredMode) throw new Error(`${this.label} did not confirm the requested session mode`)
+        if (!mode || mode.currentValue !== desiredMode) throw new AcpSessionValidationError(`${this.label} did not confirm the requested session mode`)
         if (isLocalAcpProvider(this.engine)) {
           const echoed = options.find(option => option.id === "model")
           if (echoed && text(echoed.currentValue) && text(echoed.currentValue) !== confirmedModel) throw new Error("model-unavailable")
@@ -740,11 +747,10 @@ export class AcpAgentManager {
 
   // Peer error text can carry account details — only this manager's own
   // messages reach the transcript for local engines.
-  private sanitizedLocalStartupError(error: unknown): unknown {
-    if (!isLocalAcpProvider(this.engine) || !(error instanceof Error)) return error
-    const message = error.message
-    if (message.startsWith(`${this.label} `) || SAFE_LOCAL_STARTUP_ERRORS.has(message)) return error
-    return new Error(`${this.label} session startup failed`)
+  private sanitizedLocalStartupError(error: unknown, fallback?: string): unknown {
+    if (!isLocalAcpProvider(this.engine)) return error
+    if (error instanceof AcpSessionValidationError || (error instanceof Error && SAFE_LOCAL_STARTUP_ERRORS.has(error.message))) return error
+    return new AcpSessionValidationError(fallback ?? `${this.label} session startup failed`)
   }
 
   async startTurn(args: StartAntigravityTurnArgs): Promise<HarnessTurn> {
@@ -1141,7 +1147,7 @@ export class AcpAgentManager {
           else void answerPermission(id, params)
         } else try { chat.connection.respondError(id, -32601, `Method not found: ${method}`) } catch {}
       },
-      fail: message => finalize(message, true),
+      fail: message => finalize(isLocalAcpProvider(this.engine) ? `${this.label} connection failed` : message, true),
       cancel: () => finalize("", false, true),
     }
     args.signal?.addEventListener("abort", onAbort, { once: true })
@@ -1195,6 +1201,7 @@ export class AcpAgentManager {
             const reason = stop === "max_tokens" ? "reached the token limit"
               : stop === "max_turn_requests" ? "reached the model request limit"
               : stop === "refusal" ? "refused to continue"
+              : isLocalAcpProvider(this.engine) ? "stopped unexpectedly"
               : `stopped unexpectedly (${stop || "missing stop reason"})`
             return finalize(`${this.label} ${reason}.`, true)
           }
@@ -1228,7 +1235,7 @@ export class AcpAgentManager {
         })
         .catch(error => {
           resolvePromptSettled()
-          finalize(error instanceof Error ? error.message : `${this.label} prompt failed`, true)
+          finalize(!isLocalAcpProvider(this.engine) && error instanceof Error ? error.message : `${this.label} prompt failed`, true)
           // A prompt whose reply boundary was lost (timeout, abort) leaves the
           // session quarantined; retire so a retry opens a fresh connection.
           if (chat.connection.requiresReconnect(sessionId)) void this.retire(args.chatId, chat)
