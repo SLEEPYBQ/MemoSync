@@ -66,7 +66,7 @@ for (const { engine, command } of [
         ComSpec: join(systemRoot, 'System32', 'cmd.exe'), PATHEXT: '.COM;.EXE;.BAT;.CMD',
         CLAUDE_CODE_GIT_BASH_PATH: join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe') } : {}),
       APPDATA: join(root, 'AppData', 'Roaming'), LOCALAPPDATA: join(root, 'AppData', 'Local'),
-      XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'native-data'), XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),
+      XDG_CONFIG_HOME: (engine === 'opencode' && process.env.MEMOSYNC_OPENCODE_TEST_CONFIG_HOME) || join(root, 'config'), XDG_DATA_HOME: join(root, 'native-data'), XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),
       CLAUDE_CONFIG_DIR: join(root, 'claude'), ANTHROPIC_BASE_URL: baseURL, ANTHROPIC_API_KEY: 'synthetic-loopback-only', ANTHROPIC_AUTH_TOKEN: 'synthetic-loopback-only',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', MEMOSYNC_MODEL_API_KEY: 'synthetic-loopback-only',
       OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
