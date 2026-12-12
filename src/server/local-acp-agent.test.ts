@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test"
 import { spawn, type ChildProcess } from "node:child_process"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { AcpAgentManager } from "./antigravity-agent"
@@ -198,7 +199,7 @@ if (m.id === 'p1' || m.id === 'p2') { globalThis.__pendingReplies = (globalThis.
       for await (const event of turn.stream) events.push(event)
       // exact argv: [fixture, acp, --process-model, in-process]
       expect(calls).toHaveLength(1)
-      expect(calls[0]!.args).toEqual([realpathSync(cli), "acp", "--process-model", "in-process"])
+      expect(calls[0]!.args).toEqual([await realpath(cli), "acp", "--process-model", "in-process"])
       expect(events.filter(e => e.type === "assistant_delta").map(e => e.delta).join("")).toBe("Hello")
       expect(events[0]).toMatchObject({ type: "session_token", sessionToken: "local-session-1" })
       // wire order: initialize → session/new → model → mode → prompt; never a fallback session/new
@@ -433,7 +434,7 @@ if (['e1', 'e2', 'e3', 'e4'].includes(m.id)) { globalThis.__r = (globalThis.__r 
         },
       })
       for await (const _e of turn.stream) { /* drain */ }
-      expect(calls[0]!.args).toEqual([realpathSync(cli), "acp", "--approval-mode", "always-ask"])
+      expect(calls[0]!.args).toEqual([await realpath(cli), "acp", "--approval-mode", "always-ask"])
       // only the two well-formed write forms reached the host; e3/e4 were cancelled by the shape gate
       expect(asks).toHaveLength(2)
       expect(asks[0]).toMatchObject({ name: "OMP file write" })
@@ -689,7 +690,7 @@ describe("local ACP coordinator integration (reviewed memory only)", () => {
       expect(prompts()).toHaveLength(4)
       expect(prompts().some(p => p.includes("QUEUED_TEXT_LOCAL") && p.includes("KEPT_LOCAL_RULE_ALPHA"))).toBe(true)
       // one session per chat — the account probe's session/new runs in its own scratch cwd
-      const localPath = realpathSync(project.localPath)
+      const localPath = await realpath(project.localPath)
       expect(readLog(log).filter(e => e.method === "session/new" && (e.params as { cwd?: string }).cwd === localPath).length).toBe(2)
 
       // 5. provider + session token persisted; survive a store reopen
