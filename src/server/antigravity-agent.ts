@@ -8,7 +8,8 @@ import { discovery, type NativeCommandRuntime } from "./command-registry"
 import type { HarnessEvent, HarnessToolRequest, HarnessTurn } from "./harness-types"
 import { resolveEngineRuntime, type EngineRuntime } from "./model-access/runtime"
 import { executableLauncher } from "./model-access/launcher"
-import { AcpConnection, boundedWait, terminateAcpProcess } from "./acp-client"
+import { acpV1Capabilities, boundedWait, terminateAcpProcess } from "./acp-client"
+import { AcpSessionConnection } from "./acp-session"
 import type { NativeExecutionPolicy } from "../shared/harness-capabilities"
 import type { AntigravityParentLaunch } from "./memory/parent-launch"
 
@@ -191,7 +192,7 @@ function unwrapAcpContentBlocks(blocks: unknown[]): unknown[] {
   })
 }
 
-export class AntigravityAcpConnection extends AcpConnection {
+export class AntigravityAcpConnection extends AcpSessionConnection {
   constructor(child: ChildProcess) { super(child, "Antigravity") }
 }
 
@@ -559,13 +560,21 @@ export class AntigravityAgentManager {
               chat.commands.clear()
               for (const listener of chat.commandListeners) listener()
             }
+            const capabilities = record(chat.agentCapabilities)
+            const { load, resume } = acpV1Capabilities(capabilities)
+            const restoreParams = {
+              sessionId,
+              cwd: args.cwd,
+              mcpServers: [],
+              ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
+            }
             try {
-              const resumed = await chat.connection.request("session/resume", {
-                sessionId,
-                cwd: args.cwd,
-                mcpServers: [],
-                ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
-              }, 15_000, initSignal)
+              // Capability-gated shared restore quarantines replayed history;
+              // legacy peers advertising neither still accept the adapter's
+              // historical session/resume.
+              const resumed = load || resume
+                ? await chat.connection.restoreSession(capabilities, restoreParams, initSignal)
+                : await chat.connection.request("session/resume", restoreParams, 15_000, initSignal)
               const resumedCwd = text(resumed.cwd) || text(record(resumed._meta).cwd)
               if (resumedCwd) {
                 const resolvedResumedCwd = await realpath(resumedCwd).catch(() => resumedCwd)
@@ -581,7 +590,10 @@ export class AntigravityAgentManager {
             } catch (error) {
               initSignal.throwIfAborted()
               assertCurrent()
-              if (args.allowResumeFallback === false || !isRecoverableAntigravityResumeError(error)) {
+              // Only the legacy, unadvertised resume path retains missing-draft
+              // fallback; any advertised restore must fail rather than silently
+              // substitute a new session for the persisted conversation.
+              if (load || resume || args.allowResumeFallback === false || !isRecoverableAntigravityResumeError(error)) {
                 throw error
               }
               sessionId = await createNewSession()
@@ -623,7 +635,9 @@ export class AntigravityAgentManager {
       }
       return { chat, runtime, sessionId }
     } catch (error) {
-      if (initSignal.aborted || this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) {
+      // An uncorrelated restore or prompt boundary quarantines the session on
+      // this connection, so the chat is retired and a retry opens a fresh one.
+      if (initSignal.aborted || this.disposed || generation !== (this.generations.get(args.chatId) ?? 0) || chat.connection.requiresReconnect(sessionId)) {
         await this.retire(args.chatId, chat)
       }
       throw error
@@ -778,6 +792,12 @@ export class AntigravityAgentManager {
       const options = array(request.options)
       const call = record(request.toolCall)
       const toolId = text(call.toolCallId)
+      // A permission for a tool that already finished (or was rejected) is
+      // stale: never merge or ask again, just decline it.
+      if (toolId && tools.get(toolId)?.result) {
+        respondCancelled(id)
+        return
+      }
       const trackedBefore = toolId ? mergeTrackedTool(toolId, call) : undefined
       const callName = trackedBefore && trackedBefore.name !== "unknown"
         ? trackedBefore.name
@@ -892,7 +912,10 @@ export class AntigravityAgentManager {
           }
         }
         const allowed = await permissionOutcome(id, request, trackedBefore)
-        if (finished) {
+        // The tracked call may have reached a terminal state or the turn may
+        // have been aborted while the host was deciding; a late approval must
+        // not resurrect it.
+        if (finished || args.signal?.aborted || trackedBefore?.result) {
           respondCancelled(id)
           return
         }
@@ -1093,6 +1116,9 @@ export class AntigravityAgentManager {
         .catch(error => {
           resolvePromptSettled()
           finalize(error instanceof Error ? error.message : "Antigravity prompt failed", true)
+          // A prompt whose reply boundary was lost (timeout, abort) leaves the
+          // session quarantined; retire so a retry opens a fresh connection.
+          if (chat.connection.requiresReconnect(sessionId)) void this.retire(args.chatId, chat)
         })
     } else {
       resolvePromptSettled()

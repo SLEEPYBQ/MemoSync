@@ -1435,6 +1435,117 @@ if(m.method==='session/prompt'){
     }
   })
 
+  it.each(["load", "resume"] as const)("restores via session/%s on advertised peers without replaying history or approving stale permissions", async mode => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-agy-load-")); roots.push(root)
+    const wireLog = join(root, "wire.json")
+    const restoreMethod = `session/${mode}`
+    const otherMethod = mode === "load" ? "session/resume" : "session/load"
+    const capabilities = mode === "resume"
+      ? { loadSession: true, sessionCapabilities: { resume: {} } }
+      : { loadSession: true }
+    const runtime = writeAcpFixture(root, `
+const fs = require('node:fs')
+const readline = require('node:readline')
+const seen = []
+const send = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const log = m => { seen.push(m); fs.writeFileSync(${JSON.stringify(wireLog)}, JSON.stringify(seen)) }
+const RESTORE = ${JSON.stringify(restoreMethod)}
+let livePromptId
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (!m.method) {
+    log({ reply: m.id, result: m.result ?? null })
+    // Hold the prompt response until the live permission has been answered.
+    if (m.id === 'live-perm' && livePromptId !== undefined) send({ jsonrpc: '2.0', id: livePromptId, result: { stopReason: 'end_turn' } })
+    return
+  }
+  log({ method: m.method, id: m.id, sessionId: m.params?.sessionId, configId: m.params?.configId, value: m.params?.value })
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: ${JSON.stringify(capabilities)} } })
+  if (m.method === RESTORE && m.params.sessionId === 'sess-ok') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-ok', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HISTORICAL MESSAGE' } } } })
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-ok', update: { sessionUpdate: 'tool_call', toolCallId: 't-old', status: 'completed', name: 'run_command', rawInput: { command: 'old' } } } })
+    send({ jsonrpc: '2.0', id: 'stale-perm', method: 'session/request_permission', params: { sessionId: 'sess-ok', toolCall: { toolCallId: 't-old' }, options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }] } })
+    send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-ok', configOptions: [{ id: 'model', currentValue: 'previous-model' }] } })
+  }
+  if (m.method === RESTORE && m.params.sessionId === 'sess-gone') send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Session not found' } })
+  if (m.method === 'session/set_config_option') send({ jsonrpc: '2.0', id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: m.params.value }] } })
+  if (m.method === 'session/prompt') {
+    livePromptId = m.id
+    // One write: a live tool, its id-only permission request, the tool's
+    // terminal update (delivered while the host is still deciding), then the
+    // live assistant chunk. The prompt reply waits for the live-perm answer.
+    process.stdout.write([
+      { jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 't-live', status: 'pending', name: 'run_command', title: 'Run command', rawInput: { command: 'printf live', workdir: '/tmp' } } } },
+      { jsonrpc: '2.0', id: 'live-perm', method: 'session/request_permission', params: { sessionId: m.params.sessionId, toolCall: { toolCallId: 't-live' }, options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }] } },
+      { jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 't-live', status: 'completed' } } },
+      { jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LIVE ANSWER' } } } },
+    ].map(o => JSON.stringify(o)).join('\\n') + '\\n')
+  }
+})
+setInterval(() => {}, 60000)
+`)
+    const manager = new AntigravityAgentManager()
+    const askedInputs: Record<string, unknown>[] = []
+    try {
+      const turn = await manager.startTurn({
+        chatId: "load-chat",
+        cwd: root,
+        content: "hello",
+        model: runtime.model,
+        runtime,
+        sessionToken: "sess-ok",
+        onPermissionRequest: async (_request, tool) => {
+          askedInputs.push(tool?.input ?? {})
+          await new Promise(resolve => setTimeout(resolve, 30))
+          return true
+        },
+      })
+      const entries = []
+      for await (const event of turn.stream) if (event.type === "transcript" && event.entry) entries.push(event.entry)
+      const assistantText = entries.filter(e => e.kind === "assistant_text").map(e => e.text).join("\n")
+      expect(assistantText).toContain("LIVE ANSWER")
+      expect(assistantText).not.toContain("HISTORICAL MESSAGE")
+      // Exactly the one live tool call reached the transcript; the replayed
+      // historical tool was quarantined.
+      const toolIds = entries.filter(e => e.kind === "tool_call").map(e => e.tool.toolId)
+      expect(toolIds).toEqual(["t-live"])
+      // The host was asked once, for the live tool carrying its merged input.
+      expect(askedInputs).toEqual([{ command: "printf live", workdir: "/tmp" }])
+
+      const wire = JSON.parse(readFileSync(wireLog, "utf8"))
+      const methods = wire.filter((m: any) => m.method).map((m: any) => m.method)
+      expect(methods).toContain(restoreMethod)
+      expect(methods).not.toContain(otherMethod)
+      expect(methods).not.toContain("session/new")
+      const replies = wire.filter((m: any) => "reply" in m)
+      // Stale restore permission: cancelled without a host callback. Live
+      // permission: cancelled too — its tool finished while the host decided.
+      expect(replies.find((r: any) => r.reply === "stale-perm")?.result).toEqual({ outcome: { outcome: "cancelled" } })
+      expect(replies.find((r: any) => r.reply === "live-perm")?.result).toEqual({ outcome: { outcome: "cancelled" } })
+      const modelWrite = wire.find((m: any) => m.method === "session/set_config_option" && m.configId === "model")
+      const promptIndex = wire.findIndex((m: any) => m.method === "session/prompt")
+      // The peer-reported model is overridden with the runtime model before
+      // the first prompt goes out.
+      expect(modelWrite?.value).toBe(runtime.model)
+      expect(wire.indexOf(modelWrite)).toBeLessThan(promptIndex)
+
+      await expect(manager.startTurn({
+        chatId: "load-chat",
+        cwd: root,
+        content: "again",
+        model: runtime.model,
+        runtime,
+        sessionToken: "sess-gone",
+      })).rejects.toThrow("Session not found")
+      const after = JSON.parse(readFileSync(wireLog, "utf8"))
+      expect(after.filter((m: any) => m.method === "session/new")).toHaveLength(0)
+      expect(after.filter((m: any) => m.method === restoreMethod && m.sessionId === "sess-gone")).toHaveLength(1)
+    } finally {
+      await manager.dispose()
+    }
+  }, 10000)
+
   it("rejects Antigravity deny-all execution policy without acknowledging or spawning ACP", async () => {
     const root = mkdtempSync(join(tmpdir(), "memosync-agy-deny-")); roots.push(root)
     let spawned = false
