@@ -36,6 +36,7 @@ import {
   SettingsSelect,
 } from "./shared"
 import { BrandTile, ENGINE_BRANDS } from "../../components/brand/BrandIcon"
+import { SETTINGS_ROWS } from "./registry"
 import { cn } from "../../lib/utils"
 import { CONNECTION_FIELD_CLASS, Hint, MODEL_ACCESS_FOCUS_CLASS } from "./modelAccessUi"
 
@@ -368,6 +369,7 @@ export function EngineCard({
           {localEngine ? (
             <>
               <SettingsRow
+                {...(!status?.ready ? { def: engine === "devin" ? SETTINGS_ROWS.devinDefaults : SETTINGS_ROWS.ompDefaults } : {})}
                 title={t("modelAccess:localAcpAccount")}
                 description={t(engine === "devin" ? "modelAccess:devinNative" : "modelAccess:ompNative")}
               >

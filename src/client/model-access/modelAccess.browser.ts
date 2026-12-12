@@ -780,6 +780,9 @@ test("local ACP engines opt in from their card, search their account catalog, an
     expect(await card.getByRole("radio", { name: "API connection" }).count()).toBe(0)
     expect(await card.getByLabel("API connection").count()).toBe(0)
     expect(await card.getByRole("button", { name: "Default model" }).count()).toBe(0)
+    // While disabled the Defaults anchor lives on the CLI account row so its
+    // deep link has a real target.
+    expect(await card.locator(`#${engine}Defaults[data-settings-row]`).count()).toBe(1)
   }
   const devin = page.locator('[data-engine="devin"]')
   const omp = page.locator('[data-engine="omp"]')
@@ -861,7 +864,7 @@ test("local ACP engines opt in from their card, search their account catalog, an
   // The defaults row names the account's actual default rather than an
   // anonymous "Default model" — then lists the live catalog, searchable
   // beyond the first page of options, saving the exact wire id.
-  await devin.getByRole("button", { name: "Devin model 0", exact: true }).click()
+  await devin.locator("#devinDefaults").getByRole("button", { name: "Devin model 0", exact: true }).click()
   await page.getByPlaceholder("Search models").fill("devin-model-70")
   await page.getByRole("dialog").getByRole("button", { name: /^Devin model 70/ }).click()
   expect(await lastCommand()).toMatchObject({
