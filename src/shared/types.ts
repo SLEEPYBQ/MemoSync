@@ -776,6 +776,8 @@ export interface AskUserQuestionItem {
   header?: string
   options?: AskUserQuestionOption[]
   multiSelect?: boolean
+  /** false = closed choice: only a provided option label is a valid answer. */
+  allowCustomAnswer?: boolean
 }
 
 export type AskUserQuestionAnswerMap = Record<string, string[]>

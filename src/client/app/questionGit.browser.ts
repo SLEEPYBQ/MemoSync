@@ -46,6 +46,17 @@ describe("question ACK and git origin", () => {
     await target.getByText("Option A, Extra", { exact: true }).waitFor()
   })
 
+  test("a closed question submits only a provided option", async () => {
+    page = await harness.openPage("question-git")
+    const target = page
+    await target.getByTestId("fixed-choice").click()
+    expect(await target.getByPlaceholder("Other").count()).toBe(0)
+    await target.getByText("Option A", { exact: true }).click()
+    await target.getByRole("button", { name: "Submit" }).click()
+    await target.waitForFunction(() => (window as unknown as { __questionGitFixture: Fixture }).__questionGitFixture.answers().length === 1)
+    expect(await target.evaluate(() => (window as unknown as { __questionGitFixture: Fixture }).__questionGitFixture.answers())).toEqual([{ q: ["Option A"] }])
+  })
+
   test("a generated commit keeps its origin chat after navigation", async () => {
     page = await harness.openPage("question-git")
     const target = page

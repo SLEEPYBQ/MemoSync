@@ -1012,6 +1012,7 @@ export class AntigravityAgentManager {
                 id: effectiveToolId,
                 question,
                 header: "Question",
+                allowCustomAnswer: false,
                 multiSelect: false,
                 options: selectable.map(option => ({ label: option.label })),
               }],
@@ -1074,7 +1075,7 @@ export class AntigravityAgentManager {
               const firstEntry = Object.values(raw)[0]
               const candidateAnswer = record(raw[effectiveToolId]).answers ?? raw[effectiveToolId] ?? record(raw[question]).answers ?? raw[question] ?? record(firstEntry).answers ?? firstEntry
               const value = Array.isArray(candidateAnswer) ? text(candidateAnswer[0]) : text(candidateAnswer)
-              const chosen = selectable.find(candidate => candidate.optionId === value || candidate.label === value)
+              const chosen = selectable.find(candidate => candidate.label === value) ?? selectable.find(candidate => candidate.optionId === value)
               if (!chosen || args.isPolicyCurrent?.() === false) {
                 chat.connection.respond(id, { outcome: { outcome: "cancelled" } })
                 return

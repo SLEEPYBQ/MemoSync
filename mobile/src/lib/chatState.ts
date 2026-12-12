@@ -34,6 +34,36 @@ export function isActiveStatus(status: ChatActivityStatus | undefined): boolean 
   )
 }
 
+export type ProjectFilter = "all" | "waiting" | "unread"
+
+export function filterProjectSections<
+  T extends { status: ChatActivityStatus; unread: boolean },
+  S extends { data: T[] },
+>(sections: S[], filter: ProjectFilter): S[] {
+  if (filter === "all") return sections
+  return sections
+    .map((section) => ({
+      ...section,
+      data: section.data.filter((row) =>
+        filter === "waiting" ? row.status === "waiting_for_user" : row.unread,
+      ),
+    }))
+    .filter((section) => section.data.length > 0)
+}
+
+export const FOLLOWING_TRANSCRIPT = { atEnd: true, interacting: false } as const
+
+export function nextTranscriptPosition(
+  current: { atEnd: boolean; interacting: boolean },
+  phase: "begin" | "scroll" | "end",
+  distanceFromEnd: number,
+): { atEnd: boolean; interacting: boolean } {
+  if (phase === "begin") return { ...current, interacting: true }
+  // Layout during initial mounting or streaming must not unpin the transcript.
+  if (!current.interacting && current.atEnd) return current
+  return { atEnd: distanceFromEnd <= 96, interacting: current.interacting && phase !== "end" }
+}
+
 export function normalizedToolKind(entry: ToolCallEntry): string {
   if (entry.tool.toolKind) return entry.tool.toolKind
   const name = (entry.tool.toolName ?? "").toLowerCase()

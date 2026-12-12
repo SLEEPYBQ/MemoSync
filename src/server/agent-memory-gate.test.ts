@@ -1710,6 +1710,7 @@ describe("memory preview gate (coordinator)", () => {
       // While the gate is being set up the chat must not read as idle — a
       // reload during this window used to show nothing at all.
       await waitFor(() => h.coordinator.getActiveStatuses().get("chat-1") === "previewing_memory")
+      expect(h.coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1")).toBe("previewing_memory")
       expect(stateChanges).toContain("chat-1")
 
       releaseAppend()
@@ -1717,7 +1718,14 @@ describe("memory preview gate (coordinator)", () => {
       await sendPromise
       await waitFor(() => h.store.messages.some((m: any) => m.kind === "memory_preview"))
       const preview1 = h.store.messages.find((m: any) => m.kind === "memory_preview") as any
+      // A published park surfaces to the sidebar as waiting even once the
+      // chat-scoped status has already dropped the preparation phase.
+      await waitFor(() => h.coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1") === "waiting_for_user")
+      await waitFor(() => !h.coordinator.getActiveStatuses().has("chat-1"))
+      expect(h.coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1")).toBe("waiting_for_user")
       h.coordinator.respondMemoryPreview({ chatId: "chat-1", previewId: preview1.previewId, decision: "dismiss" })
+      // Dismiss settles the park; the sidebar waiting status clears with it.
+      await waitFor(() => h.coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1") !== "waiting_for_user")
       // The detached continuation releases the reservation after the park —
       // wait for the status to clear rather than racing its finally block.
       await waitFor(() => h.coordinator.getActiveStatuses().get("chat-1") === undefined)
@@ -3136,6 +3144,10 @@ describe("step-one proposals gate (redesign 2026-08-07)", () => {
       )
       await h.coordinator.send({ type: "chat.send", chatId: "chat-1", provider: "claude", content: "task" })
       await waitFor(() => h.store.messages.some((m) => m.kind === "memory_proposals"))
+      // The parked card is a sidebar waiting state even though the turn is
+      // still parked inside its preparation phase.
+      expect(h.coordinator.getActiveStatuses().get("chat-1")).toBe("previewing_memory")
+      await waitFor(() => h.coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1") === "waiting_for_user")
 
       await h.coordinator.cancel("chat-1")
       await waitFor(() => h.store.messages.some((m) => m.kind === "interrupted"))

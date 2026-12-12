@@ -318,7 +318,7 @@ if(m.method==='session/set_config_option') send({jsonrpc:'2.0',id:m.id,result:{c
 if(m.method==='session/prompt'){
   promptId = m.id
   send({jsonrpc:'2.0',method:'session/update',params:{sessionId:'q-session',update:{sessionUpdate:'tool_call',toolCallId:'interaction_1',status:'pending',title:'Choose target'}}})
-  send({jsonrpc:'2.0',id:'q1',method:'session/request_permission',params:{sessionId:'q-session',toolCall:{toolCallId:'interaction_1',title:'Choose target'},options:[{optionId:'opt_staging',name:'Staging'},{optionId:'opt_prod',name:'Production'}]}})
+  send({jsonrpc:'2.0',id:'q1',method:'session/request_permission',params:{sessionId:'q-session',toolCall:{toolCallId:'interaction_1',title:'Choose target'},options:[{optionId:'Production',name:'Staging'},{optionId:'opt_prod',name:'Production'}]}})
   send({jsonrpc:'2.0',id:'q2',method:'session/request_permission',params:{sessionId:'q-session',toolCall:{toolCallId:'interaction_2',title:'Empty options question'},options:[]}})
 }}})`)
     const manager = new AntigravityAgentManager()
@@ -345,7 +345,7 @@ if(m.method==='session/prompt'){
         tool: {
           toolKind: "ask_user_question",
           toolId: "interaction_1",
-          input: { questions: [{ id: "interaction_1", question: "Choose target", options: [{ label: "Staging" }, { label: "Production" }] }] },
+          input: { questions: [{ id: "interaction_1", question: "Choose target", allowCustomAnswer: false, options: [{ label: "Staging" }, { label: "Production" }] }] },
         },
       })
       const degradedResult = entries.find(e => e.kind === "tool_result" && e.toolId === "interaction_2")

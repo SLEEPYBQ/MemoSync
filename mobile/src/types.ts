@@ -301,6 +301,7 @@ export interface AskUserQuestionItem {
   header?: string
   options?: AskUserQuestionOption[]
   multiSelect?: boolean
+  allowCustomAnswer?: boolean
 }
 
 export interface ToolCallEntry extends TranscriptEntryBase {

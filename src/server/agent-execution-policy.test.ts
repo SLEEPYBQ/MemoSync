@@ -134,7 +134,7 @@ describe("coordinator execution policy", () => {
   })
 
   test("approval contains arguments and authorizes only one call; duplicate replies are rejected", async () => {
-    const { coordinator, chat, boot, launch } = await setup()
+    const { coordinator, store, chat, boot, launch } = await setup()
     await boot()
     const first = launch().beforeToolCall!("bash", { command: "touch exact-file" })
     const ui = await pending(coordinator, chat.id)
@@ -142,6 +142,10 @@ describe("coordinator execution policy", () => {
     const question = (ui.tool.input as any).questions[0].question
     expect(question).toContain("touch exact-file")
     const command = { type: "chat.respondTool" as const, chatId: chat.id, toolUseId: ui.toolUseId, result: { answers: { [question]: "Allow once" } } }
+    // A freeform value is not a provided option: rejected without settling so the prompt stays open.
+    await expect(coordinator.respondTool({ ...command, result: { answers: { [question]: ["Not a choice"] } } })).rejects.toThrow("Choose one of the provided options")
+    expect(store.getMessages(chat.id).filter((entry) => entry.kind === "tool_result" && entry.toolId === ui.toolUseId)).toEqual([])
+    expect(coordinator.activeTurns.get(chat.id)?.pendingTool?.toolUseId).toBe(ui.toolUseId)
     const responses = await Promise.allSettled([coordinator.respondTool(command), coordinator.respondTool(command)])
     expect(responses.map(r => r.status).sort()).toEqual(["fulfilled", "rejected"])
     expect(await first).toBeUndefined()

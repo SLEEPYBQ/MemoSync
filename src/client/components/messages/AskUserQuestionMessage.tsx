@@ -174,9 +174,9 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
   const submittingRef = useRef(false)
 
   const getEffectiveAnswers = (questionKey: string, question?: AskUserQuestionItem) => {
-    const custom = customInputs[questionKey]?.trim()
     const selected = answers[questionKey] ?? []
     const q = question || questions.find((candidate) => getQuestionKey(candidate) === questionKey)
+    const custom = q?.allowCustomAnswer === false ? undefined : customInputs[questionKey]?.trim()
 
     if (q?.multiSelect) {
       return [...selected, ...(custom ? [custom] : [])]
@@ -360,7 +360,7 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
   if (!currentQuestion) return null
 
   const selectedOptions = getSelectedOptions(currentQuestion)
-  const customInput = customInputs[getQuestionKey(currentQuestion)] || ""
+  const customInput = currentQuestion.allowCustomAnswer === false ? "" : customInputs[getQuestionKey(currentQuestion)] || ""
 
   return (
     <fieldset disabled={isSubmitting} className="w-full min-w-0 space-y-3">
@@ -381,23 +381,25 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
         ))}
 
         {/* Custom input */}
-        <div className="transition-all bg-background">
-          <div className="flex pr-5 items-center justify-between gap-3">
-            <input
-              type="text"
-              value={customInput}
-              onChange={(e) => handleCustomInputChange(currentQuestion, e.target.value)}
-              onKeyDown={handleCustomInputEnter}
-              placeholder={t("chat:other")}
-              className="flex-1 px-3 !py-1 pl-4 min-h-[55px] min-w-0 text-sm bg-transparent outline-none text-foreground placeholder:text-muted-foreground"
-            />
-            <Checkbox
-              selected={!!customInput}
-              multiSelect={currentQuestion.multiSelect}
-              onClick={currentQuestion.multiSelect && customInput ? () => clearCustomInput(currentQuestion) : undefined}
-            />
+        {currentQuestion.allowCustomAnswer !== false && (
+          <div className="transition-all bg-background">
+            <div className="flex pr-5 items-center justify-between gap-3">
+              <input
+                type="text"
+                value={customInput}
+                onChange={(e) => handleCustomInputChange(currentQuestion, e.target.value)}
+                onKeyDown={handleCustomInputEnter}
+                placeholder={t("chat:other")}
+                className="flex-1 px-3 !py-1 pl-4 min-h-[55px] min-w-0 text-sm bg-transparent outline-none text-foreground placeholder:text-muted-foreground"
+              />
+              <Checkbox
+                selected={!!customInput}
+                multiSelect={currentQuestion.multiSelect}
+                onClick={currentQuestion.multiSelect && customInput ? () => clearCustomInput(currentQuestion) : undefined}
+              />
+            </div>
           </div>
-        </div>
+        )}
       </QuestionCard>
 
       <div className="flex justify-end gap-2 mx-2">

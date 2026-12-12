@@ -29,6 +29,7 @@ const socket = {
 export function mountQuestionGitFixture(root: HTMLElement) {
   function Chat() {
     const [chatId, setChatId] = useState("chat-a")
+    const [fixed, setFixed] = useState(false)
     const actions = useChatPageSidebarActions({
       state: { activeChatId: chatId, socket, isProcessing: false } as unknown as AppState,
       projectId: null,
@@ -39,13 +40,14 @@ export function mountQuestionGitFixture(root: HTMLElement) {
       <AskUserQuestionMessage
         message={{
           toolId: "question", toolKind: "ask_user_question",
-          input: { questions: [{ id: "q", question: "Choose", multiSelect: true, options: [{ label: "Option A" }] }] },
+          input: { questions: [{ id: "q", question: "Choose", multiSelect: !fixed, allowCustomAnswer: fixed ? false : undefined, options: [{ label: "Option A" }] }] },
         } as never}
         isLatest
         onSubmit={(_id, _questions, answers) => new Promise<void>((resolve, reject) => {
           submissions.push({ answers, resolve, reject: () => reject(new Error("fixture rejected")) })
         })}
       />
+      <button data-testid="fixed-choice" onClick={() => setFixed(true)}>Fixed choice</button>
       <button data-testid="switch-chat" onClick={() => setChatId("chat-b")}>Switch</button>
       <button onClick={() => {
         holdGit = true

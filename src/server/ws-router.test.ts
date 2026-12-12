@@ -1284,11 +1284,13 @@ describe("ws-router", () => {
     })
 
     let activeStatusCalls = 0
+    const statusOptions: Array<{ forSidebar?: boolean } | undefined> = []
     const router = createWsRouter({
       store: { state } as never,
       agent: {
-        getActiveStatuses: () => {
+        getActiveStatuses: (options?: { forSidebar?: boolean }) => {
           activeStatusCalls += 1
+          statusOptions.push(options)
           return new Map()
         },
         getDrainingChatIds: () => new Set(),
@@ -1318,6 +1320,7 @@ describe("ws-router", () => {
     await router.broadcastSnapshots()
 
     expect(activeStatusCalls).toBe(1)
+    expect(statusOptions).toEqual([{ forSidebar: true }])
     expect(wsA.sent).toHaveLength(1)
     expect(wsB.sent).toHaveLength(1)
   })

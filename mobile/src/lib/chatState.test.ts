@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from "bun:test"
 import {
   EMPTY_DRAFT_STATE,
+  FOLLOWING_TRANSCRIPT,
   MAX_DRAFT_STORAGE_CHUNKS,
   MAX_SECURE_STORE_DRAFT_BYTES,
   OVERSIZED_UNCOMMITTED_SEND_ERROR,
@@ -14,12 +15,14 @@ import {
   createClientRequestId,
   deriveEffectiveChatStatus,
   deriveMemoryGateState,
+  filterProjectSections,
   findPendingInteractiveToolId,
   hashDraftContent,
   hashExactString,
   hasUnconsumedPlanApproval,
   isStaleNativeCommandRestore,
   mergeTranscriptEntries,
+  nextTranscriptPosition,
   parkRestoredDraft,
   parsePersistedDraftState,
   reconcileColdStartInFlightSend,
@@ -35,7 +38,7 @@ import {
   wasSendCommittedInSnapshot,
 } from "./chatState"
 import { formatPairingCode, isValidHost, normalizeHostInput, parsePairingUri } from "./pairing"
-import type { ChatSnapshot, ClientCommand, QueuedChatMessage, TranscriptEntry } from "../types"
+import type { ChatActivityStatus, ChatSnapshot, ClientCommand, QueuedChatMessage, TranscriptEntry } from "../types"
 import type { ChatCommandSocket, CommittedChatView, PendingSendReconciliation, PerformSendArgs, SnapshotCoordinatorRefs } from "./chatScreenActions"
 import type { DraftStorageBackend } from "./draftStore"
 
@@ -2758,5 +2761,99 @@ describe("Round-4 regressions: CSPRNG (F-3), queued reconciliation (F-4), chunke
       await draftStore.flushAllDraftWrites()
       draftStore.setDraftStorageBackendForTesting()
     }
+  })
+})
+
+describe("project list filters", () => {
+  test("Needs you keeps only waiting chats, Unread keeps only unread chats, and input is not mutated", () => {
+    const row = (chatId: string, status: ChatActivityStatus, unread: boolean) => ({ chatId, status, unread })
+    const empty = { key: "empty", title: "Empty project", data: [] as ReturnType<typeof row>[] }
+    const mixed = {
+      key: "mixed",
+      title: "Mixed project",
+      data: [
+        row("idle-unread", "idle", true),
+        row("waiting-read", "waiting_for_user", false),
+        row("waiting-unread", "waiting_for_user", true),
+        row("running-read", "running", false),
+      ],
+    }
+    const sections = [empty, mixed]
+
+    // "all" passes sections through untouched, including empty projects.
+    expect(filterProjectSections(sections, "all")).toBe(sections)
+
+    // Needs you: both waiting rows survive, order preserved, others dropped.
+    const waiting = filterProjectSections(sections, "waiting")
+    expect(waiting.map((s) => s.key)).toEqual(["mixed"])
+    expect(waiting[0]!.data.map((r) => r.chatId)).toEqual(["waiting-read", "waiting-unread"])
+
+    // Unread: both unread rows survive regardless of status.
+    const unread = filterProjectSections(sections, "unread")
+    expect(unread.map((s) => s.key)).toEqual(["mixed"])
+    expect(unread[0]!.data.map((r) => r.chatId)).toEqual(["idle-unread", "waiting-unread"])
+
+    // Sections with no surviving rows drop out entirely.
+    expect(filterProjectSections([empty], "waiting")).toEqual([])
+    expect(filterProjectSections([empty], "unread")).toEqual([])
+    const quiet = { key: "quiet", title: "Quiet", data: [row("idle-read", "idle", false)] }
+    expect(filterProjectSections([quiet], "waiting")).toEqual([])
+    expect(filterProjectSections([quiet], "unread")).toEqual([])
+
+    // The original sections and rows are not mutated.
+    expect(mixed.data.map((r) => r.chatId)).toEqual(["idle-unread", "waiting-read", "waiting-unread", "running-read"])
+    expect(sections[0]).toBe(empty)
+    expect(sections[1]).toBe(mixed)
+  })
+})
+
+describe("transcript position tracking", () => {
+  test("layout scroll while pinned never unpins", () => {
+    let position: { atEnd: boolean; interacting: boolean } = FOLLOWING_TRANSCRIPT
+    // Initial batch mounting produces large layout scrolls while not interacting.
+    position = nextTranscriptPosition(position, "scroll", 400)
+    expect(position).toEqual({ atEnd: true, interacting: false })
+  })
+
+  test("a slow drag unpins once the gap crosses the threshold and releases cleanly", () => {
+    let position: { atEnd: boolean; interacting: boolean } = FOLLOWING_TRANSCRIPT
+    position = nextTranscriptPosition(position, "begin", 0)
+    expect(position).toEqual({ atEnd: true, interacting: true })
+    position = nextTranscriptPosition(position, "scroll", 10)
+    expect(position).toEqual({ atEnd: true, interacting: true })
+    position = nextTranscriptPosition(position, "scroll", 120)
+    expect(position).toEqual({ atEnd: false, interacting: true })
+    position = nextTranscriptPosition(position, "end", 165)
+    expect(position).toEqual({ atEnd: false, interacting: false })
+  })
+
+  test("a streamed reply arriving while unpinned stays unpinned", () => {
+    let position: { atEnd: boolean; interacting: boolean } = { atEnd: false, interacting: false }
+    position = nextTranscriptPosition(position, "scroll", 300)
+    expect(position).toEqual({ atEnd: false, interacting: false })
+  })
+
+  test("dragging back inside the threshold repins and later layout scrolls stay pinned", () => {
+    let position: { atEnd: boolean; interacting: boolean } = { atEnd: false, interacting: false }
+    position = nextTranscriptPosition(position, "begin", 0)
+    position = nextTranscriptPosition(position, "end", 10)
+    expect(position).toEqual({ atEnd: true, interacting: false })
+    position = nextTranscriptPosition(position, "scroll", 400)
+    expect(position).toEqual({ atEnd: true, interacting: false })
+  })
+
+  test("a short drag that repins then momentum scrolls away stays unpinned until a jump", () => {
+    let position: { atEnd: boolean; interacting: boolean } = FOLLOWING_TRANSCRIPT
+    position = nextTranscriptPosition(position, "begin", 0)
+    position = nextTranscriptPosition(position, "end", 30)
+    expect(position).toEqual({ atEnd: true, interacting: false })
+    position = nextTranscriptPosition(position, "begin", 0)
+    position = nextTranscriptPosition(position, "scroll", 200)
+    expect(position).toEqual({ atEnd: false, interacting: true })
+    position = nextTranscriptPosition(position, "end", 250)
+    expect(position).toEqual({ atEnd: false, interacting: false })
+    // Layout churn while unpinned cannot re-pin; only the jump control can.
+    position = nextTranscriptPosition(position, "scroll", 400)
+    expect(position).toEqual({ atEnd: false, interacting: false })
   })
 })

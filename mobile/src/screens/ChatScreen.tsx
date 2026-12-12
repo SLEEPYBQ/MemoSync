@@ -17,6 +17,7 @@ import {
   type NativeSyntheticEvent,
 } from "react-native"
 import type { NativeStackScreenProps } from "@react-navigation/native-stack"
+import { useIsFocused } from "@react-navigation/native"
 import { useHeaderHeight } from "@react-navigation/elements"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { Ionicons } from "@expo/vector-icons"
@@ -27,6 +28,7 @@ import { useHostStore } from "../lib/hostStore"
 import { hostBaseUrl } from "../lib/pairing"
 import {
   EMPTY_DRAFT_STATE,
+  FOLLOWING_TRANSCRIPT,
   applyDraftEdit,
   commandCatalogModelSelection,
   createClientRequestId,
@@ -39,6 +41,7 @@ import {
   isToolResultEntry,
   latestSystemInitModelSelection,
   mergeTranscriptEntries,
+  nextTranscriptPosition,
   normalizedToolKind,
   reconcileColdStartInFlightSend,
   recoverConnectionModelSelection,
@@ -647,7 +650,7 @@ function InteractiveToolCard(props: {
               onChangeText={setPlanFeedback}
               onFocus={() => props.onInlineInputFocusChange(true)}
               onBlur={() => props.onInlineInputFocusChange(false)}
-              placeholder="Optional feedback if keeping plan mode"
+              placeholder="Optional feedback for the agent"
               placeholderTextColor={colors.mutedIcon}
               multiline
               selectionColor={colors.focus}
@@ -686,10 +689,11 @@ function InteractiveToolCard(props: {
       const key = questionKey(question)
       const customAnswer = freeformAnswer.trim()
       const executionApproval = isExecutionApprovalQuestion(question)
+      const allowCustom = question.allowCustomAnswer !== false && !executionApproval
       const executionParts = executionApproval ? splitExecutionApprovalQuestion(question.question) : null
       return (
         <PendingApprovalCard
-          eyebrow="Question"
+          eyebrow={executionApproval ? "Permission" : "Question"}
           title={question.header?.trim() || "The agent needs an answer"}
           body={
             <View style={styles.answerBody}>
@@ -713,17 +717,19 @@ function InteractiveToolCard(props: {
               ) : (
                 <MarkdownLight text={question.question} colors={colors} />
               )}
-              <TextInput
-                value={freeformAnswer}
-                onChangeText={setFreeformAnswer}
-                onFocus={() => props.onInlineInputFocusChange(true)}
-                onBlur={() => props.onInlineInputFocusChange(false)}
-                placeholder="Or type another answer"
-                placeholderTextColor={colors.mutedIcon}
-                multiline
-                selectionColor={colors.focus}
-                style={[styles.answerInput, { borderColor: colors.input, color: colors.foreground, backgroundColor: colors.background }]}
-              />
+              {allowCustom ? (
+                <TextInput
+                  value={freeformAnswer}
+                  onChangeText={setFreeformAnswer}
+                  onFocus={() => props.onInlineInputFocusChange(true)}
+                  onBlur={() => props.onInlineInputFocusChange(false)}
+                  placeholder="Or type another answer"
+                  placeholderTextColor={colors.mutedIcon}
+                  multiline
+                  selectionColor={colors.focus}
+                  style={[styles.answerInput, { borderColor: colors.input, color: colors.foreground, backgroundColor: colors.background }]}
+                />
+              ) : null}
             </View>
           }
           disabled={props.disabled}
@@ -734,22 +740,22 @@ function InteractiveToolCard(props: {
               key: `answer-${index}`,
               label: option.label,
               ...(option.description ? { description: option.description } : {}),
-              tone: (index === 0 ? "primary" : "secondary") as "primary" | "secondary",
+              tone: (index === 0 && !executionApproval ? "primary" : "secondary") as "primary" | "secondary",
               result: { questions, answers: { [key]: [option.label] } },
             })),
-            {
+            ...(allowCustom ? [{
               key: "custom-answer",
               label: "Send custom answer",
               tone: "secondary" as const,
               disabled: !customAnswer,
               result: { questions, answers: { [key]: [customAnswer] } },
-            },
+            }] : []),
           ]}
         />
       )
     }
 
-    if (question && !question.multiSelect && simpleOptions.length === 0) {
+    if (question && !question.multiSelect && simpleOptions.length === 0 && question.allowCustomAnswer !== false) {
       const key = questionKey(question)
       const answer = freeformAnswer.trim()
       return (
@@ -939,6 +945,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const { colors, dark } = useTheme()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
+  const focused = useIsFocused()
   const credentials = useHostStore((s) => s.credentials)
   const [chatView, setChatView] = useState<CommittedChatView>(EMPTY_CHAT_VIEW)
   const snapshot = chatView.snapshot
@@ -988,8 +995,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const historyLoadingRef = useRef(false)
   const pendingSendReconciliationRef = useRef<PendingSendReconciliation | null>(null)
   const listRef = useRef<FlatList<TranscriptEntry>>(null)
-  const atEndRef = useRef(true)
-  const userScrolledRef = useRef(false)
+  const positionRef = useRef<{ atEnd: boolean; interacting: boolean }>(FOLLOWING_TRANSCRIPT)
 
   const commitDraftState = useCallback(
     (
@@ -1115,8 +1121,7 @@ export function ChatScreen({ route, navigation }: Props) {
     historyInitializedRef.current = false
     snapshotRef.current = null
     knownEntriesRef.current = []
-    atEndRef.current = true
-    userScrolledRef.current = false
+    positionRef.current = FOLLOWING_TRANSCRIPT
     setAtEnd(true)
     setInlineInputFocused(false)
     // Navigation away must not forget a plan-approval override. Reload the
@@ -1246,11 +1251,11 @@ export function ChatScreen({ route, navigation }: Props) {
   // visible in the foreground. Unlike transcript length, that flag still changes
   // after the 200-entry live window fills.
   useEffect(() => {
-    if (!canUseChatSnapshot() || !sidebarUnread || !foregrounded) return
+    if (!canUseChatSnapshot() || !sidebarUnread || !foregrounded || !focused || !atEnd) return
     getSocket()
       ?.command({ type: "chat.markRead", chatId })
       .catch(() => {})
-  }, [canUseChatSnapshot, chatId, chatReady, sidebarUnread, foregrounded])
+  }, [canUseChatSnapshot, chatId, chatReady, sidebarUnread, foregrounded, focused, atEnd])
 
   const wirePendingToolId = snapshot?.runtime.pendingToolId
   const pendingToolId = useMemo(
@@ -1267,7 +1272,7 @@ export function ChatScreen({ route, navigation }: Props) {
   const handleInlineInputFocusChange = useCallback((focused: boolean) => {
     setInlineInputFocused(focused)
     if (focused) {
-      atEndRef.current = true
+      positionRef.current = FOLLOWING_TRANSCRIPT
       setAtEnd(true)
       setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80)
       setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 280)
@@ -1578,30 +1583,27 @@ export function ChatScreen({ route, navigation }: Props) {
     [canUseChatSnapshot, chatId],
   )
 
-  const handleScrollBeginDrag = useCallback(() => {
-    userScrolledRef.current = true
+  const beginScroll = useCallback(() => {
+    positionRef.current = nextTranscriptPosition(positionRef.current, "begin", 0)
   }, [])
 
-  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>, phase: "scroll" | "end" = "scroll") => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
-    const nearBottom = contentOffset.y + layoutMeasurement.height >= contentSize.height - 96
-    // Ignore non-user layout scroll events before the user has interacted so
-    // initial VirtualizedList batch mounting cannot unpin bottom auto-scroll.
-    if (!nearBottom && !userScrolledRef.current) return
-    if (nearBottom) userScrolledRef.current = false
-    if (atEndRef.current !== nearBottom) {
-      atEndRef.current = nearBottom
-      setAtEnd(nearBottom)
-    }
+    const previous = positionRef.current
+    const next = nextTranscriptPosition(previous, phase, contentSize.height - layoutMeasurement.height - contentOffset.y)
+    positionRef.current = next
+    if (previous.atEnd !== next.atEnd) setAtEnd(next.atEnd)
   }, [])
+
+  const endScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => handleScroll(event, "end"), [handleScroll])
 
   const scrollToEndIfPinned = useCallback(() => {
-    if (atEndRef.current) listRef.current?.scrollToEnd({ animated: false })
+    const { atEnd, interacting } = positionRef.current
+    if (atEnd && !interacting) listRef.current?.scrollToEnd({ animated: false })
   }, [])
 
   const jumpToBottom = useCallback(() => {
-    userScrolledRef.current = false
-    atEndRef.current = true
+    positionRef.current = FOLLOWING_TRANSCRIPT
     setAtEnd(true)
     listRef.current?.scrollToEnd({ animated: true })
   }, [])
@@ -1700,7 +1702,10 @@ export function ChatScreen({ route, navigation }: Props) {
             ) : null
           }
           onContentSizeChange={scrollToEndIfPinned}
-          onScrollBeginDrag={handleScrollBeginDrag}
+          onScrollBeginDrag={beginScroll}
+          onScrollEndDrag={endScroll}
+          onMomentumScrollBegin={beginScroll}
+          onMomentumScrollEnd={endScroll}
           onScroll={handleScroll}
           scrollEventThrottle={16}
           ListFooterComponent={
@@ -1731,7 +1736,7 @@ export function ChatScreen({ route, navigation }: Props) {
         {!atEnd && entries.length > 0 ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Jump to bottom"
+            accessibilityLabel={sidebarUnread ? "Jump to new reply" : "Jump to bottom"}
             hitSlop={8}
             onPress={jumpToBottom}
             style={({ pressed }) => [
@@ -1744,6 +1749,9 @@ export function ChatScreen({ route, navigation }: Props) {
               },
             ]}
           >
+            {sidebarUnread ? (
+              <Text style={[MOBILE_TYPOGRAPHY.label, { color: colors.foreground }]}>New reply</Text>
+            ) : null}
             <Ionicons name="arrow-down" size={18} color={colors.foreground} />
           </Pressable>
         ) : null}
@@ -1959,8 +1967,11 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: spacing.lg,
     bottom: spacing.md,
-    width: 40,
-    height: 40,
+    minWidth: 44,
+    minHeight: 44,
+    flexDirection: "row",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
     borderRadius: radius.full,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",

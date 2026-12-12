@@ -768,7 +768,7 @@ export function createWsRouter({
       return cache.sidebar
     }
 
-    const statuses = agent.getActiveStatuses()
+    const statuses = agent.getActiveStatuses({ forSidebar: true })
     const draining = agent.getDrainingChatIds()
     // Status and draining state live outside EventStore: memory gates must
     // invalidate immediately even if no transcript append has occurred yet.

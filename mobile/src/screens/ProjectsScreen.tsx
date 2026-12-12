@@ -6,6 +6,7 @@ import { radius, spacing, useTheme } from "../theme"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
 import { getSocket, type SocketStatus } from "../lib/socket"
 import { useHostStore } from "../lib/hostStore"
+import { filterProjectSections, type ProjectFilter } from "../lib/chatState"
 import { ListRow } from "../components/ui/ListRow"
 import { StatusPill, type StatusPillTone } from "../components/StatusPill"
 import type {
@@ -102,7 +103,7 @@ function chatAccessibilityLabel(chat: ChatListItem): string {
 
 function SectionPath({ path, colors }: { path: string; colors: ReturnType<typeof useTheme>["colors"] }) {
   return (
-    <Text style={[styles.sectionPath, { color: colors.mutedIcon }]} numberOfLines={1} ellipsizeMode="middle">
+    <Text style={[styles.sectionPath, { color: colors.mutedForeground }]} numberOfLines={1} ellipsizeMode="middle">
       {path}
     </Text>
   )
@@ -196,6 +197,16 @@ export function ProjectsScreen({ navigation }: Props) {
     return result
   }, [sidebar, localProjects])
 
+  const [filter, setFilter] = useState<ProjectFilter>("all")
+  const waiting = useMemo(() => filterProjectSections(sections, "waiting"), [sections])
+  const unread = useMemo(() => filterProjectSections(sections, "unread"), [sections])
+  const visibleSections = filter === "waiting" ? waiting : filter === "unread" ? unread : sections
+  const tabs = [
+    { id: "all", label: "All", count: 0 },
+    { id: "waiting", label: "Needs you", count: waiting.reduce((n, s) => n + s.data.length, 0) },
+    { id: "unread", label: "Unread", count: unread.reduce((n, s) => n + s.data.length, 0) },
+  ] as const
+
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
       {socketStatus !== "connected" ? (
@@ -208,23 +219,65 @@ export function ProjectsScreen({ navigation }: Props) {
         </View>
       ) : null}
 
+      {sidebar ? (
+        <View style={[styles.filterBar, { borderBottomColor: colors.border }]}>
+          {tabs.map((tab) => {
+            const selected = filter === tab.id
+            return (
+              <Pressable
+                key={tab.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                onPress={() => setFilter(tab.id)}
+                style={[styles.filterTab, { borderBottomColor: selected ? colors.logo : "transparent" }]}
+              >
+                <Text
+                  style={[
+                    MOBILE_TYPOGRAPHY.footnote,
+                    { color: selected ? colors.foreground : colors.mutedForeground, fontWeight: selected ? "600" : "400" },
+                  ]}
+                >
+                  {tab.label}{tab.count ? ` ${tab.count}` : ""}
+                </Text>
+              </Pressable>
+            )
+          })}
+        </View>
+      ) : null}
+
       <SectionList
-        sections={sections}
+        key={filter}
+        sections={visibleSections}
         keyExtractor={(item) => item.chatId}
         stickySectionHeadersEnabled={false}
-        contentContainerStyle={sections.length === 0 ? styles.emptyContainer : styles.listContent}
+        contentContainerStyle={visibleSections.length === 0 ? styles.emptyContainer : styles.listContent}
         ListEmptyComponent={
-          <View style={styles.emptyInner}>
-            <Image source={require("../../assets/memosync-icon.png")} style={styles.emptyIcon} resizeMode="contain" />
-            <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
-              {sidebar ? "No chats yet" : "Loading projects"}
-            </Text>
-            <Text style={[styles.emptyBody, { color: colors.mutedForeground }]}>
-              {sidebar
-                ? "Start a chat on your computer and it will appear here."
-                : "Reading the project list from your MemoSync host."}
-            </Text>
-          </View>
+          filter !== "all" && sidebar ? (
+            <View style={styles.emptyInner}>
+              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
+                {filter === "waiting" ? "No pending reviews" : "All caught up"}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setFilter("all")}
+                style={({ pressed }) => [styles.showAllButton, pressed && styles.headerButtonPressed]}
+              >
+                <Text style={[MOBILE_TYPOGRAPHY.footnote, { color: colors.focus }]}>Show all chats</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={styles.emptyInner}>
+              <Image source={require("../../assets/memosync-icon.png")} style={styles.emptyIcon} resizeMode="contain" />
+              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
+                {sidebar ? "No chats yet" : "Loading projects"}
+              </Text>
+              <Text style={[styles.emptyBody, { color: colors.mutedForeground }]}>
+                {sidebar
+                  ? "Start a chat on your computer and it will appear here."
+                  : "Reading the project list from your MemoSync host."}
+              </Text>
+            </View>
+          )
         }
         renderSectionHeader={({ section }) => (
           <View style={styles.sectionHeader}>
@@ -232,7 +285,7 @@ export function ProjectsScreen({ navigation }: Props) {
               <Text style={[styles.sectionTitle, { color: colors.sectionTitle }]} numberOfLines={1}>
                 {section.title}
               </Text>
-              <Text style={[styles.sectionCount, { color: colors.mutedIcon }]}>
+              <Text style={[styles.sectionCount, { color: colors.mutedForeground }]}>
                 {section.data.length === 1 ? "1 chat" : `${section.data.length} chats`}
               </Text>
             </View>
@@ -268,9 +321,11 @@ export function ProjectsScreen({ navigation }: Props) {
                 accessory={
                   <>
                     {item.unread ? (
-                      <View style={[styles.unreadDot, { backgroundColor: colors.success }]} />
+                      <View style={[styles.unreadDot, { backgroundColor: colors.focus }]} />
                     ) : null}
-                    <StatusPill label={statusLabel(item.status)} tone={statusTone(item.status)} size="compact" />
+                    {item.status !== "idle" ? (
+                      <StatusPill label={statusLabel(item.status)} tone={statusTone(item.status)} size="compact" showDot={false} />
+                    ) : null}
                   </>
                 }
                 accessibilityLabel={chatAccessibilityLabel(item)}
@@ -313,6 +368,23 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingTop: spacing.sm,
     paddingBottom: spacing.xs,
+  },
+  filterBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    marginHorizontal: spacing.lg,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  filterTab: {
+    minHeight: 44,
+    justifyContent: "center",
+    paddingHorizontal: spacing.sm,
+    borderBottomWidth: 2,
+  },
+  showAllButton: {
+    minHeight: 44,
+    justifyContent: "center",
+    paddingHorizontal: spacing.md,
   },
   listContent: {
     paddingTop: spacing.xs,

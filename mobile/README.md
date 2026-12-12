@@ -1,4 +1,4 @@
-# MemoSync Mobile
+# MemoSync Mobile (Preview)
 
 A React Native + Expo companion app that remote-controls a MemoSync host over
 LAN: browse projects and chats live, read transcripts as they stream, send and
@@ -7,7 +7,8 @@ queue messages, and interrupt running turns — all from your phone.
 ## Prerequisites
 
 - A MemoSync host running on your computer with **remote access enabled**
-  (MemoSync settings → sharing). The host shows a pairing QR code there.
+  (MemoSync settings → Sharing & access; restart MemoSync after turning the
+  toggle on). The host shows a pairing QR code there.
 - Phone and computer on the same network.
 - Node 18+ or Bun, plus Xcode (iOS) or Android Studio (Android) for the
   simulators — or a physical device with Expo Go / a development build.
@@ -86,12 +87,17 @@ src/
                            (degrades to manual entry when permission denied),
                            large grouped code display, 2 s status polling
     ProjectsScreen.tsx     sidebar + local-projects subscriptions, live
-                           busy/idle status dots per chat
+                           status dots per chat, and All / Needs you / Unread
+                           filter tabs with counts over the de-duplicated list
     ChatScreen.tsx         chat subscription with load-older pagination,
                            markdown-light transcript, collapsed tool calls,
                            replacement-style streaming text, plan-mode-preserving
                            composer (chat.send when idle, message.enqueue while
-                           a turn runs), Stop button, queue management
+                           a turn runs), Stop button, queue management; a chat
+                           is marked read only while the screen is focused and
+                           scrolled to the newest reply — a reply arriving
+                           while scrolled back shows a "New reply" jump button
+                           instead of marking read or force-scrolling
     SettingsScreen.tsx     paired host info, forget device (keychain delete)
   components/
     MarkdownLight.tsx      minimal markdown renderer — fenced code, headings,

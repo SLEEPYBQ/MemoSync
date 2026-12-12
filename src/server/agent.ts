@@ -4039,12 +4039,20 @@ export class AgentCoordinator {
     } : entry)
   }
 
-  getActiveStatuses() {
+  getActiveStatuses(options?: { forSidebar?: boolean }) {
     const statuses = new Map<string, ChatActivityStatus>()
     // Reservation phase first; a booted ActiveTurn (mutually exclusive by
     // invariant, but defensive) wins.
     for (const [chatId, status] of this.startingChats.entries()) {
       statuses.set(chatId, status)
+    }
+    // Only the list needs to surface review cards as waiting; chat snapshots keep the preparation phase.
+    if (options?.forSidebar) {
+      for (const gates of [this.pendingPreviews, this.pendingProposalGates, this.pendingTransferGates, this.pendingCheckupGates]) {
+        for (const [chatId, gate] of gates) {
+          if (gate.published) statuses.set(chatId, "waiting_for_user")
+        }
+      }
     }
     for (const [chatId, turn] of this.activeTurns.entries()) {
       statuses.set(chatId, turn.status)
@@ -8249,7 +8257,7 @@ export class AgentCoordinator {
       if (!active || active.turnId !== scope.turnId || active.pendingTool) return false
       const toolId = `approval:${scope.generation}:${requestId}:${crypto.randomUUID()}`
       const question = `Allow ${name} once?\n${JSON.stringify(input, null, 2)}`
-      const tool = normalizeToolCall({ toolName: "AskUserQuestion", toolId, input: { questions: [{ question, header: "Execution approval", options: [{ label: "Allow once", description: "Authorize only this native request." }, { label: "Deny", description: "Reject this native request." }], multiSelect: false }] } }) as HarnessToolRequest["tool"]
+      const tool = normalizeToolCall({ toolName: "AskUserQuestion", toolId, input: { questions: [{ question, header: "Execution approval", allowCustomAnswer: false, options: [{ label: "Allow once", description: "Authorize only this native request." }, { label: "Deny", description: "Reject this native request." }], multiSelect: false }] } }) as HarnessToolRequest["tool"]
       this.policyApprovals.set(toolId, Object.freeze({ ...scope, requestId }))
       await this.store.appendMessage(scope.chatId, timestamped({ kind: "tool_call", tool }))
       if (!this.harnessPolicies.isCurrent(scope) || this.activeTurns.get(scope.chatId) !== active) { this.policyApprovals.delete(toolId); return false }
@@ -10043,6 +10051,21 @@ export class AgentCoordinator {
     }
     if (pending.toolUseId !== command.toolUseId) {
       throw new Error("Tool response does not match active request")
+    }
+
+    // Closed questions only accept one of the provided option labels. Validate
+    // before settling so a rejected answer leaves the prompt open for retry.
+    if (pending.tool.toolKind === "ask_user_question") {
+      const answers = asRecord(asRecord(command.result)?.answers)
+      for (const question of pending.tool.input.questions) {
+        if (question.allowCustomAnswer !== false) continue
+        const raw = answers?.[question.id || question.question]
+        const values = Array.isArray(raw) ? raw : [raw]
+        if (!values.length || (!question.multiSelect && values.length !== 1) ||
+            values.some(value => typeof value !== "string" || !question.options?.some(option => option.label === value))) {
+          throw new Error("Choose one of the provided options")
+        }
+      }
     }
 
     const responseKey = `${command.chatId}:${command.toolUseId}`
