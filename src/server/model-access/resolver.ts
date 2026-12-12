@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { lstat, realpath, stat } from "node:fs/promises"
 import { delimiter, isAbsolute, join, resolve } from "node:path"
 import type { EngineId, EngineSetup, ExecutableStatus } from "../../shared/model-access"
+import { isLocalAcpProvider } from "../../shared/types"
 import { knownInstallDirectories, type ExecutableEnvironment } from "./discovery-paths"
 import { executableLauncher } from "./launcher"
 import { ANTIGRAVITY_MINIMUM_VERSION, meetsMinimumVersion, parseExecutableVersion, runExecutableProbe } from "./probe"
@@ -71,7 +72,8 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
         pending = (async (): Promise<ProbeStatus> => {
           const versionProbe = await runExecutableProbe(launcher, ["--version"], env, timeoutMs)
           if (!versionProbe.ok) return { state: "broken", detail: `--version: ${versionProbe.detail}` }
-          const version = parseExecutableVersion(versionProbe.output)
+          // `omp --version` prints "omp/19.5.1"; strip the name prefix first.
+          const version = parseExecutableVersion(engine === "omp" ? versionProbe.output.replace(/^omp\//i, "") : versionProbe.output)
           if (!version) return { state: "broken", detail: "--version did not return a semantic version" }
           if (engine === "claude" && minimumVersion && !meetsMinimumVersion(version, minimumVersion))
             return { state: "incompatible", version, belowMinimum: true, detail: `Claude ${version} is below the SDK minimum ${minimumVersion}` }
@@ -83,9 +85,10 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
             const capability = await runExecutableProbe(launcher, ["app-server", "--help"], env, timeoutMs)
             if (!capability.ok) return { state: "incompatible", version, detail: `Codex app-server is unavailable: ${capability.detail}` }
           }
-          if (engine === "antigravity") {
+          if (engine === "antigravity" || isLocalAcpProvider(engine)) {
+            const name = engine === "devin" ? "Devin Local" : engine === "omp" ? "OMP" : "Antigravity"
             const capability = await runExecutableProbe(launcher, ["acp", "--help"], env, timeoutMs)
-            if (!capability.ok) return { state: "incompatible", version, detail: `Antigravity ACP is unavailable: ${capability.detail}` }
+            if (!capability.ok) return { state: "incompatible", version, detail: `${name} ACP is unavailable: ${capability.detail}` }
           }
           return { state: "ready", version }
         })()

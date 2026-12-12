@@ -14,6 +14,7 @@ import {
   type PiReasoningEffort,
   type ModelOptions,
   type ProviderCatalogEntry,
+  isLocalAcpProvider,
   normalizeClaudeContextWindow,
   resolveClaudeContextWindowTokens,
 } from "../../../shared/types"
@@ -223,6 +224,18 @@ function getEffectiveComposerState(
     modelOptions: {},
     planMode: composerState.planMode,
   }
+  if (activeProvider === "devin") return {
+    provider: "devin",
+    model: providerDefaults.devin.model,
+    modelOptions: {},
+    planMode: false,
+  }
+  if (activeProvider === "omp") return {
+    provider: "omp",
+    model: providerDefaults.omp.model,
+    modelOptions: {},
+    planMode: false,
+  }
   if (activeProvider === "pi") return {
     provider: "pi",
     model: providerDefaults.pi.model,
@@ -403,7 +416,7 @@ const ChatInputInner = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const providerLocked = activeProvider !== null
   const modelAccess = useModelAccessStore(s => s.snapshot)
   const baseProviderPrefs = getEffectiveComposerState(composerState, activeProvider, providerDefaults)
-  const engineAccess = modelAccess?.engines[baseProviderPrefs.provider].setup.access
+  const engineAccess = modelAccess?.engines[baseProviderPrefs.provider]?.setup.access
   const providerPrefs = !baseProviderPrefs.connectionId && engineAccess?.mode === "connection"
     ? { ...baseProviderPrefs, connectionId: engineAccess.connectionId, model: engineAccess.defaultModel ?? modelAccess?.connections.find(c => c.id === engineAccess.connectionId)?.models[0]?.id ?? baseProviderPrefs.model }
     : baseProviderPrefs
@@ -467,7 +480,12 @@ const ChatInputInner = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const hasPendingUploads = attachments.some((attachment) => attachment.status === "uploading")
   const hasTextToSend = value.trim().length > 0
   const commandInProgress = commandCatalog?.operation?.status === "running" || commandCatalog?.operation?.status === "busy"
-  const canSubmit = !commandInProgress && (value.trim().length > 0 || uploadedAttachments.length > 0)
+  // A local engine must be enabled and a remembered model still on the live
+  // account catalog — an empty model id means "the CLI's own default".
+  const localEngineStatus = isLocalAcpProvider(selectedProvider) ? modelAccess?.engines[selectedProvider] : undefined
+  const localSelectionUnavailable = isLocalAcpProvider(selectedProvider)
+    && (!localEngineStatus?.ready || (Boolean(providerPrefs.model) && !(localEngineStatus.accountModels ?? []).some(candidate => candidate.id === providerPrefs.model)))
+  const canSubmit = !commandInProgress && !localSelectionUnavailable && (value.trim().length > 0 || uploadedAttachments.length > 0)
   const orderedAttachments = [...attachments].sort((left, right) => {
     if (left.kind === right.kind) return 0
     return left.kind === "image" ? -1 : 1
@@ -1113,6 +1131,11 @@ const ChatInputInner = forwardRef<ChatInputHandle, Props>(function ChatInput({
               disabled={disabled}
               className="block w-full resize-none border-0 bg-transparent px-4 pb-1 pt-3.5 text-base leading-6 shadow-none outline-none max-h-[240px] min-h-[52px] placeholder:text-muted-foreground/70"
             />
+            {localSelectionUnavailable ? (
+              <p role="status" className="px-3 pb-1 text-xs text-muted-foreground">
+                {localEngineStatus?.ready ? t("modelAccess:localModelUnavailable") : t("modelAccess:localEngineNotReady")}
+              </p>
+            ) : null}
             <div className="flex items-center gap-0.5 px-2 pb-2">
               <label
                 aria-label={t("chat:addAttachment")}

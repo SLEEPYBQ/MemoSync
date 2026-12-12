@@ -247,6 +247,16 @@ export const SETTINGS_ROWS = defineRows({
     get title() { return t("settings:antigravityDefaults") },
     get description() { return t("settings:savedModelForNewAntigravityChats") },
   },
+  devinDefaults: {
+    sectionId: "providers",
+    get title() { return t("settings:devinDefaults") },
+    get description() { return t("settings:savedModelForNewDevinChats") },
+  },
+  ompDefaults: {
+    sectionId: "providers",
+    get title() { return t("settings:ompDefaults") },
+    get description() { return t("settings:savedModelForNewOmpChats") },
+  },
   installedSkills: { sectionId: "skills", get title() { return t("settings:installed") }, get description() { return t("settings:globallyInstalledAgentSkills") } },
   discoverSkills: { sectionId: "skills", get title() { return t("settings:discover") }, get description() { return t("settings:searchSkillsToInstallGlobally") } },
   remoteAccess: {

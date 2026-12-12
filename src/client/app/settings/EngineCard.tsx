@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react"
-import { ArrowUpCircle, Check, ChevronRight, Copy, Loader2, MoreHorizontal, RefreshCw } from "lucide-react"
+import { ArrowUpCircle, Check, ChevronRight, Copy, Layers, Loader2, MoreHorizontal, RefreshCw, SquareTerminal } from "lucide-react"
+import { isLocalAcpProvider } from "../../../shared/types"
 import {
   ENGINE_PROTOCOLS,
   ENGINES_WITH_ACCOUNT_MODE,
@@ -38,7 +39,7 @@ import { BrandTile, ENGINE_BRANDS } from "../../components/brand/BrandIcon"
 import { cn } from "../../lib/utils"
 import { CONNECTION_FIELD_CLASS, Hint, MODEL_ACCESS_FOCUS_CLASS } from "./modelAccessUi"
 
-const ENGINE_NAMES = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", antigravity: "Antigravity" }
+const ENGINE_NAMES = { claude: "Claude Code", codex: "Codex", pi: "Pi", opencode: "OpenCode", antigravity: "Antigravity", devin: "Devin Local", omp: "OMP" }
 
 export function antigravityInstallCommand(hostPlatform?: NodeJS.Platform) {
   return hostPlatform === "win32"
@@ -117,19 +118,23 @@ export function EngineCard({
   const piUnsupported = engine === "pi" && executable?.state === "incompatible" && !belowMinimum
   const upgrade = status?.upgrade
   const upgrading = upgrade?.state === "running"
+  const localEngine = isLocalAcpProvider(engine)
   const badgeKey = !status
     ? "loadingShort"
     : status.ready
       ? "ready"
-      : executable?.state === "missing"
-        ? "notFoundStatus"
-        : executable?.state === "incompatible"
-          ? piUnsupported ? "unsupportedVersionStatus" : "oldVersionStatus"
-          : executable?.state === "broken"
-            ? "brokenStatus"
-            : "notReadyStatus"
-  const installCommand =
-    engine === "claude"
+      : status.problem === "local-acp-disabled"
+        ? "localAcpDisabled"
+        : executable?.state === "missing"
+          ? "notFoundStatus"
+          : executable?.state === "incompatible"
+            ? piUnsupported ? "unsupportedVersionStatus" : "oldVersionStatus"
+            : executable?.state === "broken"
+              ? "brokenStatus"
+              : "notReadyStatus"
+  const installCommand = localEngine
+    ? ""
+    : engine === "claude"
       ? "npm install -g @anthropic-ai/claude-code"
       : engine === "pi"
         ? "npm install -g --ignore-scripts @earendil-works/pi-coding-agent"
@@ -147,7 +152,12 @@ export function EngineCard({
   const summary = !status
     ? null
     : !status.ready
-      ? expanded ? null : status.problem === "account-signed-out" && !status.accountIsolated ? t("modelAccess:signedOutShort") : engineProblemMessage(status)
+      ? expanded ? null
+        : status.problem === "local-acp-disabled"
+          ? (executable?.version ? `v${executable.version}` : null)
+          : status.problem === "account-signed-out" && !status.accountIsolated
+            ? t("modelAccess:signedOutShort")
+            : engineProblemMessage(status)
       : supportsConnections && access?.mode === "connection"
         ? (() => {
             const modelId = access.defaultModel ?? selectedConnection?.models[0]?.id
@@ -166,17 +176,23 @@ export function EngineCard({
           onClick={onToggle}
           className="flex min-h-[60px] min-w-0 flex-1 cursor-pointer items-center gap-3 px-4 py-3 text-left outline-none focus-visible:bg-black/[0.03] dark:focus-visible:bg-white/[0.03]"
         >
-          <BrandTile brand={ENGINE_BRANDS[engine]} />
+          <BrandTile brand={ENGINE_BRANDS[engine]}>
+            {engine === "devin" ? (
+              <SquareTerminal data-provider-icon="devin" aria-hidden="true" />
+            ) : engine === "omp" ? (
+              <Layers data-provider-icon="omp" aria-hidden="true" />
+            ) : undefined}
+          </BrandTile>
           <span className="min-w-0 flex-1">
             <span className="block text-[13.5px] font-medium leading-5 text-foreground">{ENGINE_NAMES[engine]}</span>
             {summary ? (
-              <span className={cn("block truncate text-[12.5px] leading-[18px]", status?.ready ? "text-muted-foreground" : "text-cand-fg")}>
+              <span className={cn("block truncate text-[12.5px] leading-[18px]", status?.ready || status?.problem === "local-acp-disabled" ? "text-muted-foreground" : "text-cand-fg")}>
                 {summary}
               </span>
             ) : null}
           </span>
           <span className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] text-muted-foreground">
-            <span className={cn("size-1.5 rounded-full", status?.ready ? "bg-success" : status ? "bg-cand-dot" : "bg-muted-foreground/40")} />
+            <span className={cn("size-1.5 rounded-full", status?.ready ? "bg-success" : status && status.problem !== "local-acp-disabled" ? "bg-cand-dot" : "bg-muted-foreground/40")} />
             <span role="status">{t(`modelAccess:${badgeKey}`)}</span>
           </span>
           <ChevronRight className={cn("size-4 shrink-0 text-muted-foreground/70 transition-transform duration-150", expanded && "rotate-90")} />
@@ -265,14 +281,18 @@ export function EngineCard({
         >
           {null}
         </SettingsRow>
-        {status && !status.ready ? (
+        {status && !status.ready && status.problem !== "local-acp-disabled" ? (
           <div className="p-3">
             <SettingsNotice tone="warning">
               <p>
                 {engineProblemMessage(status)}{" "}
                 {needsInstall && engine !== "pi"
                   ? t(
-                      engine === "claude"
+                      engine === "devin"
+                        ? "modelAccess:installDevin"
+                        : engine === "omp"
+                          ? "modelAccess:installOmp"
+                        : engine === "claude"
                         ? "modelAccess:installClaude"
                         : engine === "opencode"
                           ? "modelAccess:installOpencode"
@@ -292,7 +312,8 @@ export function EngineCard({
               ) : null}
               {needsInstall ? (
                 <div className="mt-2 flex flex-wrap items-center gap-2">
-                  {piUnsupported ? null : <><code className="min-w-0 flex-1 break-all text-xs">{shownCommand}</code>
+                  {/* Local ACP CLIs get a sentence, never a copyable command. */}
+                  {piUnsupported || localEngine ? null : <><code className="min-w-0 flex-1 break-all text-xs">{shownCommand}</code>
                   <Hint text={t("modelAccess:copyCommand")}>
                     <Button
                       type="button"
@@ -344,6 +365,26 @@ export function EngineCard({
           </div>
         ) : null}
         <fieldset disabled={!status || !socket || pending} className="min-w-0 divide-y divide-border/60">
+          {localEngine ? (
+            <>
+              <SettingsRow
+                title={t("modelAccess:localAcpAccount")}
+                description={t(engine === "devin" ? "modelAccess:devinNative" : "modelAccess:ompNative")}
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!socket || pending || (!setup?.localAcpEnabled && (executable?.state !== "ready" || status?.accountIsolated))}
+                  onClick={() => setSetup({ ...setup, access: { mode: "account" }, localAcpEnabled: !setup?.localAcpEnabled })}
+                >
+                  {pending ? t("modelAccess:loadingShort") : t(setup?.localAcpEnabled ? "modelAccess:disableLocalAcp" : "modelAccess:enableLocalAcp")}
+                </Button>
+              </SettingsRow>
+              <p className="px-4 py-2 text-[11.5px] leading-4 text-muted-foreground/70">{t("modelAccess:localAcpProbeNote")}</p>
+            </>
+          ) : null}
+          {!localEngine ? (
           <SettingsRow
             title={t("modelAccess:access")}
             description={t(
@@ -372,6 +413,7 @@ export function EngineCard({
               />
             ) : null}
           </SettingsRow>
+          ) : null}
           {supportsConnections && (access?.mode === "connection" || engine === "pi") ? (
             <SettingsRow title={t("modelAccess:connectionRow")} description={status?.translated ? t("modelAccess:viaTranslation") : undefined}>
               <SettingsSelect

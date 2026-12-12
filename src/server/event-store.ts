@@ -5,7 +5,7 @@ import path from "node:path"
 import { LOG_PREFIX, getDataDir } from "../shared/branding"
 import type { AgentProvider, ChatHistoryPage, ChatHistorySnapshot, QueuedChatMessage, TranscriptEntry } from "../shared/types"
 import type { UiTextReference } from "../shared/ui-copy"
-import { STORE_VERSION } from "../shared/types"
+import { isAgentProvider, isLocalAcpProvider, STORE_VERSION } from "../shared/types"
 import {
   type ChatEvent,
   type ChatRecord,
@@ -237,7 +237,7 @@ function isValidQueuedChatMessage(value: unknown): value is StoredQueuedMessage 
     && (value.clientRequestId === undefined || isString(value.clientRequestId))
     && Array.isArray(value.attachments)
     && isFiniteNumber(value.createdAt)
-    && (value.provider === undefined || value.provider === "claude" || value.provider === "codex" || value.provider === "pi" || value.provider === "opencode" || value.provider === "antigravity")
+    && (value.provider === undefined || isAgentProvider(value.provider))
     && (value.model === undefined || isString(value.model))
     && (value.planMode === undefined || typeof value.planMode === "boolean")
 }
@@ -277,7 +277,7 @@ function isValidStoreEvent(event: unknown): event is StoreEvent {
     case "turn_cancelled":
       return hasChatId()
     case "chat_provider_set":
-      return hasChatId() && (event.provider === "claude" || event.provider === "codex" || event.provider === "pi" || event.provider === "opencode" || event.provider === "antigravity")
+      return hasChatId() && isAgentProvider(event.provider)
     case "chat_execution_policy_set":
       return hasChatId() && isNativeExecutionPolicy(event.policy) && Number.isSafeInteger(event.revision) && Number(event.revision) > 0
     case "chat_execution_policy_state_set":
@@ -1326,7 +1326,7 @@ export class EventStore {
   async forkChat(sourceChatId: string) {
     const sourceChat = this.requireChat(sourceChatId)
     const sourceSessionToken = sourceChat.sessionToken ?? sourceChat.pendingForkSessionToken ?? null
-    if (sourceChat.draft || !sourceChat.provider || sourceChat.provider === "antigravity" || !sourceSessionToken) {
+    if (sourceChat.draft || !sourceChat.provider || sourceChat.provider === "antigravity" || isLocalAcpProvider(sourceChat.provider) || !sourceSessionToken) {
       throw new Error("Chat cannot be forked")
     }
 

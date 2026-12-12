@@ -7,6 +7,8 @@ export type NativeExecutionPolicy =
   | { engine: "pi"; toolGate: "read-only" | "ask" | "allow" }
   | { engine: "opencode"; permission: "ask" | "allow" | "deny" }
   | { engine: "antigravity"; permission: "ask" | "allow" | "deny" }
+  | { engine: "devin"; permission: "ask" }
+  | { engine: "omp"; permission: "ask" }
 
 export type CapabilityAvailability = "available" | "unavailable" | "needs-auth" | "unknown"
 export interface CapabilityProof {

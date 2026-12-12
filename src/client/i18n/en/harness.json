@@ -61,6 +61,9 @@
   "desc_antigravity_ask": "Ask when Antigravity prompts (respects Antigravity rules)",
   "desc_antigravity_allow": "Approve Antigravity permission prompts without asking",
   "desc_antigravity_deny": "Unavailable: Antigravity ACP cannot override existing allow rules",
+  "localAcpAsk": "Ask on native requests",
+  "desc_devin_ask": "Ask when Devin requests permission (Code mode can edit files)",
+  "desc_omp_ask": "Ask when OMP requests a file write — one write at a time",
   "planOn": "Plan mode is on",
   "planOff": "Turn off plan mode",
   "planSlash": "Toggle plan mode: plan before making changes"

@@ -10,6 +10,7 @@ import type {
   SidebarProjectGroup,
   TranscriptEntry,
 } from "../shared/types"
+import { isLocalAcpProvider } from "../shared/types"
 import type { ChatRecord, StoreState } from "./events"
 import { resolveLocalPath } from "./paths"
 import { deployedProviders } from "./provider-catalog"
@@ -91,7 +92,7 @@ function canForkChat(
   activeStatuses: Map<string, ChatActivityStatus>,
   drainingChatIds: Set<string>,
 ) {
-  if (chat.draft || !chat.provider || chat.provider === "antigravity") return false
+  if (chat.draft || !chat.provider || chat.provider === "antigravity" || isLocalAcpProvider(chat.provider)) return false
   if (!chat.sessionToken && !chat.pendingForkSessionToken) return false
   if (activeStatuses.has(chat.id)) return false
   if (drainingChatIds.has(chat.id)) return false

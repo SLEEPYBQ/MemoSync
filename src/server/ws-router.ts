@@ -145,6 +145,8 @@ const EMPTY_MODEL_ACCESS_SNAPSHOT: ModelAccessSnapshot = {
     codex: { engine: "codex", setup: { access: { mode: "account" } }, executable: { state: "missing" }, ready: false },
     opencode: { engine: "opencode", setup: { access: { mode: "account" } }, executable: { state: "missing" }, ready: false },
     antigravity: { engine: "antigravity", setup: { access: { mode: "account" } }, executable: { state: "missing" }, ready: false },
+    devin: { engine: "devin", setup: { access: { mode: "account" } }, executable: { state: "missing" }, ready: false, problem: "local-acp-disabled" },
+    omp: { engine: "omp", setup: { access: { mode: "account" } }, executable: { state: "missing" }, ready: false, problem: "local-acp-disabled" },
     pi: { engine: "pi", setup: { access: { mode: "account" } }, executable: { state: "not-needed" }, ready: false, problem: "connection-missing" },
   },
 }
@@ -580,6 +582,8 @@ export function createWsRouter({
       },
       opencode: { model: "", modelOptions: {}, planMode: false },
     antigravity: { model: "", modelOptions: {}, planMode: false },
+      devin: { model: "", modelOptions: {}, planMode: false },
+      omp: { model: "", modelOptions: {}, planMode: false },
       pi: {
         model: DEFAULT_PI_MODEL,
         modelOptions: {
@@ -633,6 +637,8 @@ export function createWsRouter({
       },
       opencode: { ...snapshot.providerDefaults.opencode, ...patch.providerDefaults?.opencode, modelOptions: {}, planMode: false },
       antigravity: { ...snapshot.providerDefaults.antigravity, ...patch.providerDefaults?.antigravity, modelOptions: {}, planMode: (patch.providerDefaults?.antigravity?.planMode ?? snapshot.providerDefaults.antigravity.planMode) === true },
+      devin: { ...snapshot.providerDefaults.devin, ...patch.providerDefaults?.devin, modelOptions: {}, planMode: false },
+      omp: { ...snapshot.providerDefaults.omp, ...patch.providerDefaults?.omp, modelOptions: {}, planMode: false },
       pi: {
         ...snapshot.providerDefaults.pi,
         ...patch.providerDefaults?.pi,

@@ -9,6 +9,7 @@ import {
   DEFAULT_DEEPSEEK_MODEL_ID,
   DEFAULT_PI_MODEL,
   DEFAULT_PI_MODEL_OPTIONS,
+  isAgentProvider,
   isClaudeReasoningEffort,
   isCodexReasoningEffort,
   isPiReasoningEffort,
@@ -32,6 +33,7 @@ import {
   type PiModelOptions,
   type OpencodeModelOptions,
   type AntigravityModelOptions,
+  type LocalAcpModelOptions,
   type ProviderPreference,
   type RemoteAccessSettings,
   type SubmitWhileRunning,
@@ -60,6 +62,8 @@ interface AppSettingsFile {
     pi?: Partial<ProviderPreference<Partial<PiModelOptions>>> & { effort?: unknown }
     opencode?: Partial<ProviderPreference<OpencodeModelOptions>>
     antigravity?: Partial<ProviderPreference<AntigravityModelOptions>>
+    devin?: Partial<ProviderPreference<LocalAcpModelOptions>>
+    omp?: Partial<ProviderPreference<LocalAcpModelOptions>>
   }
   memory?: {
     control?: unknown
@@ -157,6 +161,8 @@ function createDefaultProviderDefaults(): ChatProviderPreferences {
     },
     opencode: { model: "", modelOptions: {}, planMode: false },
       antigravity: { model: "", modelOptions: {}, planMode: false },
+      devin: { model: "", modelOptions: {}, planMode: false },
+      omp: { model: "", modelOptions: {}, planMode: false },
     pi: {
       model: DEFAULT_PI_MODEL,
       modelOptions: { ...DEFAULT_PI_MODEL_OPTIONS },
@@ -207,7 +213,7 @@ function normalizeSubmitWhileRunning(value: unknown): SubmitWhileRunning {
 }
 
 function normalizeDefaultProvider(value: unknown): DefaultProviderPreference {
-  return value === "claude" || value === "codex" || value === "pi" || value === "opencode" || value === "antigravity" || value === "last_used" ? value : "last_used"
+  return isAgentProvider(value) || value === "last_used" ? value : "last_used"
 }
 
 function normalizeEditorPreset(value: unknown): EditorPreset {
@@ -299,6 +305,8 @@ function normalizeProviderDefaults(value: AppSettingsFile["providerDefaults"] | 
     pi: normalizePiPreference(value?.pi ?? defaults.pi),
     opencode: { model: typeof value?.opencode?.model === "string" ? value.opencode.model.trim() : "", modelOptions: {}, planMode: false },
     antigravity: { model: typeof value?.antigravity?.model === "string" ? value.antigravity.model.trim() : "", modelOptions: {}, planMode: value?.antigravity?.planMode === true },
+    devin: { model: typeof value?.devin?.model === "string" ? value.devin.model.trim() : "", modelOptions: {}, planMode: false },
+    omp: { model: typeof value?.omp?.model === "string" ? value.omp.model.trim() : "", modelOptions: {}, planMode: false },
   }
 }
 
@@ -451,6 +459,8 @@ function applyPatch(state: AppSettingsState, patch: AppSettingsPatch): AppSettin
         },
         planMode: (patch.providerDefaults?.antigravity?.planMode ?? state.providerDefaults.antigravity.planMode) === true,
       },
+      devin: { ...state.providerDefaults.devin, ...patch.providerDefaults?.devin, modelOptions: {}, planMode: false },
+      omp: { ...state.providerDefaults.omp, ...patch.providerDefaults?.omp, modelOptions: {}, planMode: false },
       pi: {
         ...state.providerDefaults.pi,
         ...patch.providerDefaults?.pi,

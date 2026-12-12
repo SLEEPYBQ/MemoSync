@@ -1,12 +1,14 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { probeOpencodeAccount, type OpencodeAccountResult } from "./opencode-account"
 import { probeAntigravityAccount, type AntigravityAccountResult } from "./antigravity-account"
+import { probeLocalAcpAccount, type LocalAcpAccountResult } from "./local-acp"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { getDataDir, getLlmProviderFilePath } from "../../shared/branding"
 import { connectionSupport, compatibleEndpointForEngine, ENGINE_PROTOCOLS, type ApiConnection, type ApiConnectionInput, type EngineId, type EngineSetup, type EngineStatus, type ModelAccessSnapshot } from "../../shared/model-access"
 import type { LlmProviderSnapshot } from "../../shared/types"
+import { AGENT_PROVIDERS, isLocalAcpProvider } from "../../shared/types"
 import { readLlmProviderSnapshot } from "../llm-provider"
 import { refreshExecutables as invalidateExecutableProbes, resolveEngineExecutable } from "./executables"
 import { cleanConnectionEnv, executableEnvironment, legacyConnections, legacyEngineSetup, LEGACY_PI_ID, type RuntimeEnv } from "./legacy"
@@ -131,7 +133,7 @@ function claudeAccountSignature(file: string): unknown[] | undefined {
   }
 }
 
-const engines: EngineId[] = ["claude", "codex", "pi", "opencode", "antigravity"]
+const engines: readonly EngineId[] = AGENT_PROVIDERS
 export function validateConnection(input: ApiConnectionInput): Omit<ApiConnection, "id" | "keySource"> {
   if (!input || typeof input.name !== "string" || !input.name.trim() || input.name.length > 200 || !Array.isArray(input.endpoints) || !input.endpoints.length || !Array.isArray(input.models)) throw new Error("connection-invalid")
   const endpoints = input.endpoints.map(e => {
@@ -256,8 +258,8 @@ export class ModelAccessService {
   connections() { return [...this.data.connections, ...legacyConnections(this.env, this.legacyPi)] }
   setup(engine: EngineId): EngineSetup {
     const configured = this.data.engines[engine]
-    if (configured && engine === "antigravity" && configured.access?.mode === "connection") {
-      return { ...(configured.executablePath !== undefined ? { executablePath: configured.executablePath } : {}), access: { mode: "account" } }
+    if (configured && (engine === "antigravity" || isLocalAcpProvider(engine)) && configured.access?.mode === "connection") {
+      return { ...(configured.executablePath !== undefined ? { executablePath: configured.executablePath } : {}), ...(isLocalAcpProvider(engine) && configured.localAcpEnabled === true ? { localAcpEnabled: true } : {}), access: { mode: "account" } }
     }
     return configured ?? legacyEngineSetup(engine, this.env, this.connections())
   }
@@ -280,6 +282,19 @@ export class ModelAccessService {
   private changed() { this.revision += 1; for (const listener of this.listeners) listener() }
   private serialize<T>(fn: () => Promise<T>): Promise<T> { const next = this.pending.then(fn); this.pending = next.catch(() => {}); return next }
   private persist(data: ModelAccessData) { atomicJson(join(this.dataDir, "model-access.json"), data); this.data = data }
+  /** One bounded probe per enabled installation; disabled/failed clears the catalog.
+   *  The keyed promise is stored BEFORE awaiting so a slower stale request can
+   *  never repopulate the slot a newer key already claimed. */
+  private localAcpProbes = new Map<EngineId, { key: string; promise: Promise<LocalAcpAccountResult> }>()
+  private probeLocalAcp(engine: EngineId, executable: EngineStatus["executable"]) {
+    if (!isLocalAcpProvider(engine) || !executable.path) return
+    const key = `${executable.path}${executable.version ?? ""}`
+    const cached = this.localAcpProbes.get(engine)
+    if (cached?.key === key) return cached.promise
+    const promise = probeLocalAcpAccount(engine, executable.path, this.env)
+    this.localAcpProbes.set(engine, { key, promise })
+    return promise
+  }
   saveConnection(input: ApiConnectionInput) { return this.serialize(async () => {
     const clean = validateConnection(input)
     const existing = input.id ? this.connection(input.id) : undefined
@@ -331,7 +346,7 @@ export class ModelAccessService {
     await this.refreshExecutables()
   }) }
   setEngine(engine: EngineId, setup: EngineSetup) { return this.serialize(async () => {
-    if (!engines.includes(engine) || !setup?.access || !["account", "connection"].includes(setup.access.mode) || (engine === "pi" && setup.access.mode === "account") || (engine === "antigravity" && setup.access.mode === "connection")) throw new Error("engine-setup-invalid")
+    if (!engines.includes(engine) || !setup?.access || !["account", "connection"].includes(setup.access.mode) || (engine === "pi" && setup.access.mode === "account") || ((engine === "antigravity" || isLocalAcpProvider(engine)) && setup.access.mode === "connection")) throw new Error("engine-setup-invalid")
     if (setup.executablePath != null && typeof setup.executablePath !== "string") throw new Error("engine-setup-invalid")
     const access = setup.access.mode === "account" ? { mode: "account" as const } : { mode: "connection" as const, connectionId: setup.access.connectionId, ...(setup.access.defaultModel ? { defaultModel: setup.access.defaultModel } : {}) }
     if (access.mode === "connection") {
@@ -340,7 +355,8 @@ export class ModelAccessService {
       if (!compatibleEndpointForEngine(engine, c)) throw new Error("connection-protocol-unsupported")
       if (access.defaultModel && !c.models.some(m => m.id === access.defaultModel)) throw new Error("model-unavailable")
     }
-    this.persist({ ...this.data, engines: { ...this.data.engines, [engine]: { access, ...(setup.executablePath !== undefined ? { executablePath: setup.executablePath } : {}) } } })
+    // localAcpEnabled persists only on the explicit opt-in form of the call.
+    this.persist({ ...this.data, engines: { ...this.data.engines, [engine]: { access, ...(setup.executablePath !== undefined ? { executablePath: setup.executablePath } : {}), ...(isLocalAcpProvider(engine) && setup.localAcpEnabled === true ? { localAcpEnabled: true } : {}) } } })
     await this.refreshExecutables()
   }) }
   /**
@@ -384,7 +400,7 @@ export class ModelAccessService {
   /** `reprobe` is for when the installation may have changed: an upgrade, or the user asking to look again. */
   async refreshExecutables(options: { reprobe?: boolean } = {}) {
     const run = ++this.engineModelsRead
-    if (options.reprobe) this.invalidateExecutables()
+    if (options.reprobe) { this.invalidateExecutables(); this.localAcpProbes.clear() }
     this.legacyPi = await this.readLegacyPi().catch(() => null)
     // A failure stays on screen until the next look at the installation.
     for (const [engine, upgrade] of this.upgrades) if (upgrade.state === "failed") this.upgrades.delete(engine)
@@ -414,13 +430,20 @@ export class ModelAccessService {
         }
       } else if (engine === "pi") problem = "connection-missing"
       const accountIsolated = setup.access.mode === "account" && engine !== "pi" && Boolean(this.env.MEMOSYNC_ISOLATE_CLI === "1" || this.env.MEMOSYNC_CLI_PROFILE_DIR)
-      let account: OpencodeAccountResult | AntigravityAccountResult | undefined
+      let account: OpencodeAccountResult | AntigravityAccountResult | LocalAcpAccountResult | undefined
       if (!problem && setup.access.mode === "account" && engine !== "pi") {
         if (accountIsolated) problem = "account-signed-out"
         else if (engine === "opencode") { account = await probeOpencodeAccount(executable.path!, this.env); problem = account.problem }
         else if (engine === "antigravity") { account = await probeAntigravityAccount(executable.path!, this.env); problem = account.problem }
+        else if (isLocalAcpProvider(engine)) {
+          // Installed but not opted in is its own status; enabled engines run
+          // one bounded catalog probe, reused while the installation is unchanged.
+          if (setup.localAcpEnabled !== true) problem = "local-acp-disabled"
+          else { account = await this.probeLocalAcp(engine, executable); problem = account?.problem }
+        }
         else if (!accountSignedIn(engine, this.env)) problem = "account-signed-out"
       }
+      if (isLocalAcpProvider(engine) && problem) this.localAcpProbes.delete(engine)
       return [engine, { engine, setup, executable, ready: !problem, ...account, ...(translated ? { translated: true } : {}), ...(problem ? { problem } : {}), ...(accountIsolated && problem === "account-signed-out" ? { accountIsolated: true } : {}), ...(upgrade ? { upgrade } : {}) }] as const
     }))
     if (run !== this.engineModelsRead) return this.getSnapshot()

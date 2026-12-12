@@ -38,6 +38,7 @@ export function engineProblemMessage(status: EngineStatus) {
     "connection-protocol-unsupported": "modelAccess:protocolUnsupported",
     "account-signed-out": "modelAccess:signedOut",
     "account-config-invalid": "modelAccess:accountConfigInvalid",
+    "local-acp-disabled": "modelAccess:localAcpDisabled",
   } as const
   return t(status.problem ? messages[status.problem] : "modelAccess:unknownStatus")
 }

@@ -13,12 +13,14 @@ import {
   isClaudeReasoningEffort,
   isCodexReasoningEffort,
   isPiReasoningEffort,
+  isLocalAcpProvider,
   type AgentProvider,
   type AntigravityModelOptions,
   type ChatProviderPreferences,
   type ClaudeModelOptions,
   type CodexModelOptions,
   type DefaultProviderPreference,
+  type LocalAcpModelOptions,
   type OpencodeModelOptions,
   type PiModelOptions,
   type ProviderPreference,
@@ -56,6 +58,18 @@ export type ComposerState = { connectionId?: string } & (
     provider: "antigravity"
     model: string
     modelOptions: AntigravityModelOptions
+    planMode: boolean
+  }
+  | {
+    provider: "devin"
+    model: string
+    modelOptions: LocalAcpModelOptions
+    planMode: boolean
+  }
+  | {
+    provider: "omp"
+    model: string
+    modelOptions: LocalAcpModelOptions
     planMode: boolean
   }
 )
@@ -140,6 +154,16 @@ type PersistedComposerState = { connectionId?: string } & (
     model?: string
     planMode?: boolean
   }
+  | {
+    provider: "devin"
+    model?: string
+    planMode?: boolean
+  }
+  | {
+    provider: "omp"
+    model?: string
+    planMode?: boolean
+  }
 )
 
 type PersistedChatPreferencesState = Pick<
@@ -148,7 +172,7 @@ type PersistedChatPreferencesState = Pick<
 > & LegacyPersistedChatPreferencesState
 
 export function normalizeDefaultProvider(value?: string): DefaultProviderPreference {
-  if (value === "claude" || value === "codex" || value === "pi" || value === "opencode" || value === "antigravity") return value
+  if (value === "claude" || value === "codex" || value === "pi" || value === "opencode" || value === "antigravity" || value === "devin" || value === "omp") return value
   return "last_used"
 }
 
@@ -235,6 +259,11 @@ export function normalizeAntigravityPreference(value?: {
   return { model: value?.model?.trim() ?? "", modelOptions: {}, planMode: Boolean(value?.planMode) }
 }
 
+/** Local ACP ids stay literal — the CLI's own catalog decides what exists ("" = its default). */
+export function normalizeLocalAcpPreference(value?: { model?: string }): ProviderPreference<LocalAcpModelOptions> {
+  return { model: typeof value?.model === "string" ? value.model.trim() : "", modelOptions: {}, planMode: false }
+}
+
 export function createDefaultProviderDefaults(): ChatProviderPreferences {
   return {
     claude: {
@@ -254,6 +283,8 @@ export function createDefaultProviderDefaults(): ChatProviderPreferences {
     },
     opencode: normalizeOpencodePreference(),
     antigravity: normalizeAntigravityPreference(),
+    devin: normalizeLocalAcpPreference(),
+    omp: normalizeLocalAcpPreference(),
   }
 }
 
@@ -278,6 +309,8 @@ export function normalizeProviderDefaults(value?: {
   }
   opencode?: { model?: string }
   antigravity?: { model?: string; planMode?: boolean }
+  devin?: { model?: string }
+  omp?: { model?: string }
 }): ChatProviderPreferences {
   return {
     claude: normalizeClaudePreference(value?.claude),
@@ -285,6 +318,8 @@ export function normalizeProviderDefaults(value?: {
     pi: normalizePiPreference(value?.pi),
     opencode: normalizeOpencodePreference(value?.opencode),
     antigravity: normalizeAntigravityPreference(value?.antigravity),
+    devin: normalizeLocalAcpPreference(value?.devin),
+    omp: normalizeLocalAcpPreference(value?.omp),
   }
 }
 
@@ -329,6 +364,10 @@ function composerFromProviderDefaults(
     return { provider: "antigravity", ...normalizeAntigravityPreference(providerDefaults.antigravity) }
   }
 
+  if (isLocalAcpProvider(provider)) {
+    return { provider, ...normalizeLocalAcpPreference(providerDefaults[provider]) }
+  }
+
   const preference = providerDefaults.codex
   return {
     provider: "codex",
@@ -371,6 +410,8 @@ function sameComposerState(left: ComposerState | undefined, right: ComposerState
   if (left.provider === "opencode" && right.provider === "opencode") return true
 
   if (left.provider === "antigravity" && right.provider === "antigravity") return true
+
+  if (isLocalAcpProvider(left.provider) && isLocalAcpProvider(right.provider)) return true
 
   return false
 }
@@ -427,6 +468,10 @@ function normalizeComposerState(
       provider: "antigravity",
       ...normalizeAntigravityPreference(value),
     }
+  }
+
+  if (isLocalAcpProvider(value?.provider)) {
+    return { provider: value.provider, ...normalizeLocalAcpPreference(value) }
   }
 
   if (legacyLiveProvider === "claude") {
@@ -630,6 +675,8 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
               })
               : provider === "opencode"
                 ? normalizeOpencodePreference({ model })
+              : isLocalAcpProvider(provider)
+                ? normalizeLocalAcpPreference({ model })
               : provider === "antigravity"
                 ? normalizeAntigravityPreference({
                   ...state.providerDefaults.antigravity,
@@ -658,8 +705,8 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
                   ...modelOptions as Partial<ClaudeModelOptions>,
                 },
               })
-              : provider === "opencode"
-                ? state.providerDefaults.opencode
+              : provider === "opencode" || isLocalAcpProvider(provider)
+                ? state.providerDefaults[provider]
               : provider === "antigravity"
                 ? state.providerDefaults.antigravity
               : provider === "pi"
@@ -685,7 +732,8 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
             ...state.providerDefaults,
             [provider]: {
               ...state.providerDefaults[provider],
-              planMode,
+              // Local ACP engines expose no plan mode control.
+              planMode: isLocalAcpProvider(provider) ? false : planMode,
             },
           },
         })),
@@ -755,6 +803,8 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
             }
             : composerState.provider === "opencode"
               ? { ...composerState, provider: "opencode", model: normalizeOpencodePreference({ model }).model }
+            : isLocalAcpProvider(composerState.provider)
+              ? { ...composerState, model: normalizeLocalAcpPreference({ model }).model }
             : composerState.provider === "antigravity"
               ? { ...composerState, provider: "antigravity", model: normalizeAntigravityPreference({ model }).model }
             : composerState.provider === "pi"
@@ -798,7 +848,7 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
               }).modelOptions,
               planMode: composerState.planMode,
             }
-            : composerState.provider === "opencode" || composerState.provider === "antigravity"
+            : composerState.provider === "opencode" || composerState.provider === "antigravity" || isLocalAcpProvider(composerState.provider)
               ? composerState
             : composerState.provider === "pi"
               ? {
@@ -831,7 +881,7 @@ export const useChatPreferencesStore = create<ChatPreferencesState>()(
       setChatComposerPlanMode: (chatId, planMode) =>
         set((state) => withChatComposerState(state, chatId, (composerState) => ({
           ...composerState,
-          planMode,
+          planMode: isLocalAcpProvider(composerState.provider) ? false : planMode,
         }))),
       resetChatComposerFromProvider: (chatId, provider) =>
         set((state) => ({

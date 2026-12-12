@@ -2,6 +2,7 @@ import { t, useI18n } from "../../i18n"
 import Markdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import type { QueuedChatMessage } from "../../../shared/types"
+import { isLocalAcpProvider } from "../../../shared/types"
 import { cn } from "../../lib/utils"
 import { Button } from "../ui/button"
 import { escapeAngleBracketsOutsideCode, markdownComponentsWithLinks } from "./shared"
@@ -17,7 +18,7 @@ interface QueuedUserMessageProps {
 export function QueuedUserMessage({ message, connections, onRemove, onSendNow }: QueuedUserMessageProps) {
   useI18n()
   const connectionId = message.modelOptions?.connectionId
-    ?? (message.provider && message.provider !== "opencode" && message.provider !== "antigravity" ? message.modelOptions?.[message.provider]?.connectionId : undefined)
+    ?? (message.provider && message.provider !== "opencode" && message.provider !== "antigravity" && !isLocalAcpProvider(message.provider) ? message.modelOptions?.[message.provider]?.connectionId : undefined)
   const missingConnection = connectionId && connections && !connections.some(connection => connection.id === connectionId)
   return (
     <div className="flex justify-end py-2">

@@ -7,7 +7,7 @@ import { useShallow } from "zustand/react/shallow"
 import { DISPLAY_NAME, SELF_UPDATE_ENABLED } from "../../shared/branding"
 import { AttachmentsNotAdmittedError, type EditorOpenSettings, type OpenExternalAction } from "../../shared/protocol"
 import type { ChatSnapshot, LocalProjectsSnapshot, SidebarChatRow, SidebarData } from "../../shared/types"
-import { isPiReasoningEffort, normalizeClaudeContextWindow, type AgentProvider, type AppSettingsPatch, type AppSettingsSnapshot, type AskUserQuestionAnswerMap, type ChatAttachment, type ChatDiffSnapshot, type ChatHistoryPage, type ExpectedMemoryUse, type KeybindingsSnapshot, type LlmProviderSnapshot, type LlmProviderValidationResult, type MemoryPreviewDecision, type ModelOptions, type ProviderCatalogEntry, type QueuedChatMessage, type StandaloneTranscriptExportCommandResult, type TranscriptEntry, type UpdateInstallResult, type UpdateSnapshot, type ReleaseNoticeSnapshot, type UserPromptEntry } from "../../shared/types"
+import { isLocalAcpProvider, isPiReasoningEffort, normalizeClaudeContextWindow, type AgentProvider, type AppSettingsPatch, type AppSettingsSnapshot, type AskUserQuestionAnswerMap, type ChatAttachment, type ChatDiffSnapshot, type ChatHistoryPage, type ExpectedMemoryUse, type KeybindingsSnapshot, type LlmProviderSnapshot, type LlmProviderValidationResult, type MemoryPreviewDecision, type ModelOptions, type ProviderCatalogEntry, type QueuedChatMessage, type StandaloneTranscriptExportCommandResult, type TranscriptEntry, type UpdateInstallResult, type UpdateSnapshot, type ReleaseNoticeSnapshot, type UserPromptEntry } from "../../shared/types"
 import type { OpenLocalLinkTarget } from "../components/messages/shared"
 import type { AskUserQuestionItem } from "../components/messages/types"
 import { useAppDialog } from "../components/ui/app-dialog"
@@ -350,6 +350,8 @@ function readLegacyBrowserSettingsPatch(): AppSettingsPatch | null {
     || chatPreferencesState?.defaultProvider === "codex"
     || chatPreferencesState?.defaultProvider === "opencode"
     || chatPreferencesState?.defaultProvider === "antigravity"
+    || chatPreferencesState?.defaultProvider === "devin"
+    || chatPreferencesState?.defaultProvider === "omp"
   ) {
     patch.defaultProvider = chatPreferencesState.defaultProvider
   }
@@ -558,7 +560,7 @@ export function composerStateFromSendOptions(options?: {
   modelOptions?: AccessModelOptions
   planMode?: boolean
 }): ComposerState | null {
-  const connectionId = options?.modelOptions?.connectionId ?? (options?.provider && options.provider !== "opencode" && options.provider !== "antigravity" ? options.modelOptions?.[options.provider]?.connectionId : undefined)
+  const connectionId = options?.modelOptions?.connectionId ?? (options?.provider && options.provider !== "opencode" && options.provider !== "antigravity" && !isLocalAcpProvider(options.provider) ? options.modelOptions?.[options.provider]?.connectionId : undefined)
   if (options?.provider === "claude" && options.model && (options.modelOptions?.claude || connectionId)) {
     return {
       provider: "claude",
@@ -605,6 +607,12 @@ export function composerStateFromSendOptions(options?: {
 
   if (options?.provider === "antigravity" && typeof options.model === "string") {
     return { provider: "antigravity", model: options.model, modelOptions: {}, planMode: Boolean(options.planMode) }
+  }
+
+  // Local ACP engines carry the literal account id only — no connection,
+  // plan mode, or borrowed model options.
+  if (isLocalAcpProvider(options?.provider) && typeof options.model === "string") {
+    return { provider: options.provider, model: options.model, modelOptions: {}, planMode: false }
   }
 
   return null

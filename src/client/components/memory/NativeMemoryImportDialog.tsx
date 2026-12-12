@@ -3,6 +3,7 @@ import { ArrowLeft, Check, ChevronRight, FileInput, History, Loader2, RotateCw, 
 import { AnimatePresence, motion } from "motion/react"
 import type { NativeImportHistory, NativeImportOperation, NativeRemovedItem, NativeInventoryResult, NativeMemoryUnit, NativeModelSelection, NativeOverviewResult, NativeRefineJob, NativeUnitSource } from "../../../shared/native-memory"
 import { getLocale, t, useI18n } from "../../i18n"
+import { isLocalAcpProvider } from "../../../shared/types"
 import { useModelAccessStore } from "../../model-access/modelAccess"
 import { nativeMemoryApi } from "../../lib/nativeMemoryApi"
 import { buildMemoryTree, canApproveItem, defaultRefineModel, defaultUnitSelection, estimateRefineTokens, formatTokens, isJobActive, isSelectable, jobProgress, selectionBreakdown, summarizeSelection, type ProposalScope } from "../../lib/nativeMemoryPlan"
@@ -59,7 +60,7 @@ export function NativeMemoryImportDialog({ open, onOpenChange, projectId, onChan
   const lease = useRef(0)
   const dialogRef = useRef<HTMLDivElement>(null)
 
-  const available = chosenModel && chosenModel.provider !== "antigravity" && providers.some(provider => provider.id === chosenModel.provider) ? chosenModel : null
+  const available = chosenModel && chosenModel.provider !== "antigravity" && !isLocalAcpProvider(chosenModel.provider) && providers.some(provider => provider.id === chosenModel.provider) ? chosenModel : null
   const model = available ?? defaultRefineModel(providers)
   const sections = useMemo(() => inventory ? buildMemoryTree(inventory) : [], [inventory])
   const summary = useMemo(() => summarizeSelection(inventory?.units ?? [], selected), [inventory, selected])

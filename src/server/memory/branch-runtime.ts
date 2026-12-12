@@ -7,7 +7,7 @@ import { query, type Options, type Query } from "@anthropic-ai/claude-agent-sdk"
 import Ajv, { type ValidateFunction } from "ajv"
 import { randomUUID } from "node:crypto"
 import type { AgentProvider, CodexReasoningEffort, ServiceTier } from "../../shared/types"
-import { normalizePiReasoningEffort } from "../../shared/types"
+import { isLocalAcpProvider, normalizePiReasoningEffort } from "../../shared/types"
 import type { spawn } from "node:child_process"
 import { AntigravityBranchProcess } from "./antigravity-branch"
 import { OpencodeAgentManager } from "../opencode-agent"
@@ -186,6 +186,8 @@ function validateBranchOutput(raw: Record<string, unknown>, schema?: Record<stri
  * UI; this runtime deliberately has no fresh-prompt/sidecar fallback.
  */
 export function createMemoryBranch(input: MemoryBranchInput, dependencies: MemoryBranchDependencies = {}): MemoryBranch {
+  // Review-only providers must fail before any adapter or fallback is chosen.
+  if (isLocalAcpProvider(input.provider)) throw new Error("Local ACP engines do not support memory branches")
   const id = `memory-${input.purpose ?? "branch"}-${randomUUID()}`
   const mode = input.parentSessionToken && input.provider !== "antigravity" ? "fork" : "empty-history"
   const instructions = branchInstructions(input.provider)
