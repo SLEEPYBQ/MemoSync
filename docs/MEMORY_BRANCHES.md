@@ -2,6 +2,22 @@
 
 The MemoSync application uses the selected coding CLI for memory reasoning. It does not require a DeepSeek sidecar key.
 
+## Interaction contract for harness adapters
+
+Keep the four points of intervention in [MemoSync, sections 4.1-4.5 and Figure 9](https://arxiv.org/html/2611.24165v1#S4).
+An adapter changes how a turn reaches a runtime, not what a decision in the UI means.
+
+| Stage | What must survive a change of transport |
+| --- | --- |
+| Evolution | Candidate, transfer and change reviews stay ordered, even when prepared in parallel. Apply decisions before selecting the working set. |
+| Selection | Preserve the scope, expected use and final user selection, including an empty selection. An engine may not expand that selection during startup. |
+| Execution | Keep citations attached to the streamed reply. A correction on an interrupted run applies to that continuation; it is not a standing instruction. |
+| Impact | Audit the same versioned set against the completed turn. Keep self-reports distinct from audit findings, preserve evidence links and carry next-run enforcement forward. |
+
+The Memory Board and per-turn Memory Record remain the places to inspect and correct this state. Keep the existing confirmation and automatic modes, including review-only restrictions. A missing runtime capability must not produce a simulated citation, successful recovery or audit verdict.
+
+For a normal turn, send each selected short form through **one** channel. The runtime manifest can reference the same IDs and revisions without repeating the text. A standalone context restore has no accompanying memory block and needs its own payload. A preview decision, submission to an adapter, native acknowledgement and evidence of use are distinct. Only the matching native acknowledgement may advance a context baseline.
+
 ## Turn lifecycle
 
 1. `AgentCoordinator` starts C (candidate extraction and routing), T (portable-rule extraction, relevance, localization and landing), and M (conflict, redundancy and staleness) together against the same main-session handle and project snapshot.
