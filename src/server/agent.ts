@@ -9525,7 +9525,7 @@ export class AgentCoordinator {
         }
         if (event.entry.kind === "system_init" && active) {
           void this.readCommandCatalog(session.chatId, true).catch(() => {})
-          active.status = "running"
+          if (!active.pendingTool) active.status = "running"
           active.providerTurnStarted = true
           // Compatibility for wrappers that never echo UUIDs: retain their
           // historical init/FIFO resync. UUID sessions keep older prompts so a
@@ -9750,7 +9750,8 @@ export class AgentCoordinator {
 
         if (event.entry.kind === "system_init") {
           void this.readCommandCatalog(active.chatId, true).catch(() => {})
-          active.status = "running"
+          // Native approval callbacks can park a question while init is still being persisted.
+          if (!active.pendingTool) active.status = "running"
         }
 
         if (event.entry.kind === "result") {
