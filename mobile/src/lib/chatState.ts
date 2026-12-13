@@ -8,6 +8,7 @@ import type {
   MemoryPreparationResetEntry,
   MemoryPreviewDecisionEntry,
   MemoryPreviewEntry,
+  MemoryPreviewRelevanceEntry,
   MemoryPreviewUpdateEntry,
   MemoryProposalsDecisionEntry,
   MemoryProposalsEntry,
@@ -59,9 +60,10 @@ export function nextTranscriptPosition(
   distanceFromEnd: number,
 ): { atEnd: boolean; interacting: boolean } {
   if (phase === "begin") return { ...current, interacting: true }
-  // Layout during initial mounting or streaming must not unpin the transcript.
-  if (!current.interacting && current.atEnd) return current
-  return { atEnd: distanceFromEnd <= 96, interacting: current.interacting && phase !== "end" }
+  // Only a gesture changes following intent. A shorter audit or a keyboard
+  // resize can also move the viewport to the bottom without the reader asking.
+  if (!current.interacting) return current
+  return { atEnd: distanceFromEnd <= 32, interacting: phase !== "end" }
 }
 
 export function normalizedToolKind(entry: ToolCallEntry): string {
@@ -79,6 +81,20 @@ export function isToolResultEntry(entry: TranscriptEntry): entry is ToolResultEn
 // ---------------------------------------------------------------------------
 // Composer model & connection selection recovery (Finding 1.3)
 // ---------------------------------------------------------------------------
+
+export const mobileEngines = {
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  devin: "Devin Local",
+  omp: "OMP",
+} as const
+export type MobileEngine = keyof typeof mobileEngines
+export function readyEngines(access: ModelAccessSnapshot | null) {
+  return (Object.keys(mobileEngines) as MobileEngine[]).filter((id) => access?.engines[id]?.ready === true)
+}
 
 export interface ComposerModelSelection {
   provider?: string
@@ -280,6 +296,7 @@ export function hasUnconsumedPlanApproval(
 export interface OpenProposalsGate {
   proposalsId: string
   count: number
+  candidateIds: string[]
   scanning: boolean
   superseded: boolean
 }
@@ -308,6 +325,8 @@ export interface MemoryGateState {
   supersededPreviewId: string | null
   supersededPreviewReason: "reopened" | "inactive" | null
   previewMemoriesById: Map<string, Array<{ id: string; content: string; scope: string }>>
+  previewUpdates: Map<string, MemoryPreviewUpdateEntry>
+  previewRelevance: Map<string, MemoryPreviewRelevanceEntry>
   openProposalsById: Map<string, OpenProposalsGate>
   openTransfersById: Map<string, OpenTransferGate>
   openCheckupsById: Map<string, OpenCheckupGate>
@@ -347,6 +366,8 @@ export function deriveMemoryGateState(
 ): MemoryGateState {
   const previewDecisions = new Map<string, string>()
   const previewMemoriesById = new Map<string, Array<{ id: string; content: string; scope: string }>>()
+  const previewUpdates = new Map<string, MemoryPreviewUpdateEntry>()
+  const previewRelevance = new Map<string, MemoryPreviewRelevanceEntry>()
   const previewRefreshing = new Set<string>()
   const previewRefreshVersions = new Map<string, number>()
   const proposalsDecisions = new Map<string, string>()
@@ -370,12 +391,18 @@ export function deriveMemoryGateState(
       }
       case "memory_preview_update": {
         const update = entry as MemoryPreviewUpdateEntry
-        previewMemoriesById.set(update.previewId, update.memories)
         const currentVersion = previewRefreshVersions.get(update.previewId) ?? 0
         if (update.revision >= currentVersion) {
+          previewMemoriesById.set(update.previewId, update.memories)
+          previewUpdates.set(update.previewId, update)
           previewRefreshing.delete(update.previewId)
           previewRefreshVersions.set(update.previewId, update.revision)
         }
+        break
+      }
+      case "memory_preview_relevance": {
+        const next = entry as MemoryPreviewRelevanceEntry
+        if ((next.revision ?? 0) >= (previewRelevance.get(next.previewId)?.revision ?? -1)) previewRelevance.set(next.previewId, next)
         break
       }
       case "memory_preview_decision": {
@@ -492,6 +519,7 @@ export function deriveMemoryGateState(
         openProposalsById.set(proposals.proposalsId, {
           proposalsId: proposals.proposalsId,
           count: candidates.length,
+          candidateIds: candidates.map(item => item.id),
           scanning: superseded ? false : rawScanning,
           superseded,
         })
@@ -581,6 +609,8 @@ export function deriveMemoryGateState(
     supersededPreviewId,
     supersededPreviewReason,
     previewMemoriesById,
+    previewUpdates,
+    previewRelevance,
     openProposalsById,
     openTransfersById,
     openCheckupsById,

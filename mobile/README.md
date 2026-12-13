@@ -135,15 +135,24 @@ src/
   preparation entries (`memory_preview`, `memory_proposals`,
   `memory_transfer`, `memory_checkup`) are interactive only when the wire state
   proves the host is still parked on them (`runtime.pendingMemoryPreviewId` for
-  previews, `runtime.status === "previewing_memory"` for step-one gates): a
-  parked memory preview offers "Continue with memory", "Continue without
-  memory" and "Cancel message" via `chat.respondMemoryPreview`, and parked
-  step-one gates offer "Skip for this message" (`chat.respondMemoryProposals` /
-  `…Transfer` / `…Checkup` with `decision: "skipped"`); item-by-item curation
-  stays on the host. When the host drops, restarts, or reopens a review,
-  stale review cards deactivate with disabled actions and a quiet "superseded"
-  notice instead of accepting dead taps. Decided or older-turn gates render
-  nothing at all.
+  previews, `runtime.status === "previewing_memory"` for step-one gates). On a
+  fresh chat you can pick any ready engine or keep the host settings before the
+  provider locks in. Working memory follows the host's current preview
+  revision: the selection (including enforced items) carries the planned
+  expected use of each item, and manual-review pools need no planner. You can
+  ask the host to re-analyze the selection or adjust it in words before
+  confirming, start with the reviewed selection, skip memory entirely, or
+  cancel the message (`chat.respondMemoryPreview` echoes the exact selection
+  and expected uses). Review candidates, transfers, and conflicting, redundant
+  or stale items individually, or skip the remaining items. Reopen eligible
+  stages from the current turn in Memory Record before execution. A superseded
+  review is read-only. Pair with an updated host for version-checked edits.
+- **Inspect before interrupting.** A live citation opens the scoped memory and
+  the quoted line. Keep running or stop there, choose which memories to keep,
+  and resume with a correction. Permission answers are distinct from matched
+  tool results. Tap an earlier impact summary to revisit its verdicts, inspect
+  the evidence, or correct the audit. The Board holds the workspace library;
+  the Record groups decisions by turn.
 - **Theming follows the system.** Light/dark tokens are baked hex conversions
   of the web CSS custom properties (the warm paper canvas, quiet borders,
   terracotta logo accent). System font throughout, matching the web UI.

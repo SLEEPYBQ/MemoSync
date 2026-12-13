@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react"
+import React, { useEffect, useMemo, useRef, useState } from "react"
 import { Image, Pressable, SectionList, StyleSheet, Text, View } from "react-native"
 import type { NativeStackScreenProps } from "@react-navigation/native-stack"
 import { Ionicons } from "@expo/vector-icons"
@@ -6,8 +6,9 @@ import { radius, spacing, useTheme } from "../theme"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
 import { getSocket, type SocketStatus } from "../lib/socket"
 import { useHostStore } from "../lib/hostStore"
-import { filterProjectSections, type ProjectFilter } from "../lib/chatState"
+import { filterProjectSections, mobileEngines, type MobileEngine, type ProjectFilter } from "../lib/chatState"
 import { ListRow } from "../components/ui/ListRow"
+import { Action } from "../features/threads/MemorySurface"
 import { StatusPill, type StatusPillTone } from "../components/StatusPill"
 import type {
   ChatActivityStatus,
@@ -32,6 +33,7 @@ interface ProjectSection {
   key: string
   title: string
   localPath: string
+  projectId?: string
   data: ChatListItem[]
 }
 
@@ -58,14 +60,14 @@ function statusLabel(status: ChatActivityStatus): string {
 
 function statusTone(status: ChatActivityStatus): StatusPillTone {
   if (isBusy(status)) return "success"
-  if (status === "waiting_for_user") return "info"
+  if (status === "waiting_for_user") return "warning"
   if (status === "failed") return "danger"
   return "neutral"
 }
 
 function statusDotColor(status: ChatActivityStatus, colors: ReturnType<typeof useTheme>["colors"]): string {
   if (isBusy(status)) return colors.success
-  if (status === "waiting_for_user") return colors.info
+  if (status === "waiting_for_user") return colors.logo
   if (status === "failed") return colors.destructive
   return colors.mutedIcon
 }
@@ -87,7 +89,10 @@ function formatChatTime(timestamp: number | undefined): string {
 }
 
 function chatDescription(chat: ChatListItem): string | undefined {
-  const pieces = [chat.provider ?? "", formatChatTime(chat.lastMessageAt)].filter(Boolean)
+  const pieces = [
+    chat.provider ? (mobileEngines[chat.provider as MobileEngine] ?? chat.provider) : "",
+    formatChatTime(chat.lastMessageAt),
+  ].filter(Boolean)
   return pieces.length ? pieces.join(" · ") : undefined
 }
 
@@ -102,9 +107,17 @@ function chatAccessibilityLabel(chat: ChatListItem): string {
 }
 
 function SectionPath({ path, colors }: { path: string; colors: ReturnType<typeof useTheme>["colors"] }) {
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  const separator = path.includes("\\") ? "\\" : "/"
+  const label = parts.length > 2 ? `…${separator}${parts.slice(-2).join(separator)}` : path
   return (
-    <Text style={[styles.sectionPath, { color: colors.mutedForeground }]} numberOfLines={1} ellipsizeMode="middle">
-      {path}
+    <Text
+      accessibilityLabel={path}
+      style={[styles.sectionPath, { color: colors.mutedForeground }]}
+      numberOfLines={1}
+      ellipsizeMode="middle"
+    >
+      {label}
     </Text>
   )
 }
@@ -120,6 +133,34 @@ export function ProjectsScreen({ navigation }: Props) {
   const [sidebar, setSidebar] = useState<SidebarData | null>(null)
   const [localProjects, setLocalProjects] = useState<LocalProjectsSnapshot | null>(null)
   const [socketStatus, setSocketStatus] = useState<SocketStatus>("disconnected")
+  const creatingRef = useRef(false)
+  const [creating, setCreating] = useState<string | null>(null)
+  const [createError, setCreateError] = useState("")
+  async function createChat(projectId: string) {
+    const socket = getSocket()
+    if (
+      !socket ||
+      socket.getStatus() !== "connected" ||
+      creatingRef.current ||
+      useHostStore.getState().credentials !== credentials
+    )
+      return
+    creatingRef.current = true
+    setCreating(projectId)
+    setCreateError("")
+    try {
+      const result = await socket.command<{ chatId: string }>({ type: "chat.create", projectId })
+      if (!result?.chatId) throw Error("No chat receipt")
+      if (getSocket() === socket && navigation.isFocused())
+        navigation.navigate("Chat", { chatId: result.chatId, title: "New Chat" })
+    } catch {
+      if (getSocket() === socket)
+        setCreateError("Could not confirm chat creation. Check the list before retrying.")
+    } finally {
+      creatingRef.current = false
+      setCreating(null)
+    }
+  }
 
   useEffect(() => {
     navigation.setOptions({
@@ -157,8 +198,12 @@ export function ProjectsScreen({ navigation }: Props) {
 
   const sections = useMemo<ProjectSection[]>(() => {
     if (!sidebar) return []
-    const result = sidebar.projectGroups.map((group) => {
-      const chats: SidebarChatRow[] = [...group.chats, ...(group.previewChats ?? []), ...(group.olderChats ?? [])]
+    const result: ProjectSection[] = sidebar.projectGroups.map((group) => {
+      const chats: SidebarChatRow[] = [
+        ...group.chats,
+        ...(group.previewChats ?? []),
+        ...(group.olderChats ?? []),
+      ]
       // De-duplicate: a chat may appear in both `chats` and the preview/older windows.
       const seen = new Set<string>()
       const rows: ChatListItem[] = []
@@ -176,6 +221,7 @@ export function ProjectsScreen({ navigation }: Props) {
       }
       return {
         key: group.groupKey,
+        projectId: group.groupKey,
         title: group.sidebarTitle ?? group.title ?? group.realTitle,
         localPath: group.localPath,
         data: rows,
@@ -234,14 +280,24 @@ export function ProjectsScreen({ navigation }: Props) {
                 <Text
                   style={[
                     MOBILE_TYPOGRAPHY.footnote,
-                    { color: selected ? colors.foreground : colors.mutedForeground, fontWeight: selected ? "600" : "400" },
+                    {
+                      color: selected ? colors.foreground : colors.mutedForeground,
+                      fontWeight: selected ? "600" : "400",
+                    },
                   ]}
                 >
-                  {tab.label}{tab.count ? ` ${tab.count}` : ""}
+                  {tab.label}
+                  {tab.count ? ` ${tab.count}` : ""}
                 </Text>
               </Pressable>
             )
           })}
+        </View>
+      ) : null}
+
+      {createError ? (
+        <View style={styles.connectionRow}>
+          <Text style={[MOBILE_TYPOGRAPHY.footnote, { color: colors.destructive }]}>{createError}</Text>
         </View>
       ) : null}
 
@@ -267,7 +323,11 @@ export function ProjectsScreen({ navigation }: Props) {
             </View>
           ) : (
             <View style={styles.emptyInner}>
-              <Image source={require("../../assets/memosync-icon.png")} style={styles.emptyIcon} resizeMode="contain" />
+              <Image
+                source={require("../../assets/memosync-icon.png")}
+                style={styles.emptyIcon}
+                resizeMode="contain"
+              />
               <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
                 {sidebar ? "No chats yet" : "Loading projects"}
               </Text>
@@ -282,20 +342,38 @@ export function ProjectsScreen({ navigation }: Props) {
         renderSectionHeader={({ section }) => (
           <View style={styles.sectionHeader}>
             <View style={styles.sectionTitleRow}>
-              <Text style={[styles.sectionTitle, { color: colors.sectionTitle }]} numberOfLines={1}>
-                {section.title}
-              </Text>
-              <Text style={[styles.sectionCount, { color: colors.mutedForeground }]}>
-                {section.data.length === 1 ? "1 chat" : `${section.data.length} chats`}
-              </Text>
+              <Ionicons name="folder-outline" size={17} color={colors.sectionTitle} />
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text
+                  style={[MOBILE_TYPOGRAPHY.bodySmall, { color: colors.foreground, fontWeight: "600" }]}
+                  numberOfLines={1}
+                >
+                  {section.title}
+                </Text>
+                <SectionPath path={section.localPath} colors={colors} />
+              </View>
+              {filter === "all" && section.projectId ? (
+                <Action
+                  label="New chat"
+                  icon="add"
+                  tone="outline"
+                  hint={`New chat in ${section.title}`}
+                  disabled={socketStatus !== "connected" || !!creating}
+                  loading={creating === section.projectId}
+                  press={() => void createChat(section.projectId!)}
+                />
+              ) : null}
             </View>
-            <SectionPath path={section.localPath} colors={colors} />
           </View>
         )}
         renderSectionFooter={({ section }) =>
           section.data.length === 0 ? (
             <View style={styles.rowOuter}>
-              <Text style={[styles.emptySectionText, { color: colors.mutedForeground }]}>No chats yet — start one in MemoSync on the host.</Text>
+              <Text style={[styles.emptySectionText, { color: colors.mutedForeground }]}>
+                {section.projectId
+                  ? "No chats yet."
+                  : "Open this folder in MemoSync on the host to start a chat."}
+              </Text>
             </View>
           ) : null
         }
@@ -308,7 +386,7 @@ export function ProjectsScreen({ navigation }: Props) {
                 label={item.title || "Untitled chat"}
                 description={chatDescription(item)}
                 leading={
-                  <View style={[styles.chatIconWell, { backgroundColor: colors.secondary }]}> 
+                  <View style={[styles.chatIconWell, { backgroundColor: colors.secondary }]}>
                     <Ionicons name="chatbubble-outline" size={13} color={colors.mutedForeground} />
                     <View
                       style={[
@@ -324,7 +402,12 @@ export function ProjectsScreen({ navigation }: Props) {
                       <View style={[styles.unreadDot, { backgroundColor: colors.focus }]} />
                     ) : null}
                     {item.status !== "idle" ? (
-                      <StatusPill label={statusLabel(item.status)} tone={statusTone(item.status)} size="compact" showDot={false} />
+                      <StatusPill
+                        label={statusLabel(item.status)}
+                        tone={statusTone(item.status)}
+                        size="compact"
+                        showDot={false}
+                      />
                     ) : null}
                   </>
                 }
@@ -398,17 +481,8 @@ const styles = StyleSheet.create({
   },
   sectionTitleRow: {
     flexDirection: "row",
-    alignItems: "baseline",
-    justifyContent: "space-between",
-    gap: spacing.md,
-  },
-  sectionTitle: {
-    ...MOBILE_TYPOGRAPHY.label,
-    fontWeight: "600",
-    flexShrink: 1,
-  },
-  sectionCount: {
-    ...MOBILE_TYPOGRAPHY.caption,
+    alignItems: "center",
+    gap: spacing.sm,
   },
   sectionPath: {
     ...MOBILE_TYPOGRAPHY.caption,

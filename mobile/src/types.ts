@@ -55,6 +55,15 @@ export type ClientCommand =
       planMode?: boolean
     }
   | { type: "chat.cancel"; chatId: string }
+  | { type: "chat.interruptMemory"; chatId: string; memoryId: string; quote?: string }
+  | {
+      type: "chat.resumeInterrupted"
+      chatId: string
+      interruptId: string
+      correction: string
+      selectedIds: string[]
+      enforce?: boolean
+    }
   | { type: "chat.markRead"; chatId: string }
   | { type: "chat.create"; projectId: string }
   | { type: "chat.loadHistory"; chatId: string; beforeCursor: string; limit: number }
@@ -80,11 +89,28 @@ export type ClientCommand =
       previewId: string
       decision: MemoryPreviewDecision
       memoryIds?: string[]
+      expectedUses?: ExpectedMemoryUse[]
       operationId?: string
     }
-  | { type: "chat.respondMemoryProposals"; chatId: string; proposalsId: string; decision: "reviewed" | "skipped" }
+  | {
+      type: "chat.respondMemoryProposals"
+      chatId: string
+      proposalsId: string
+      decision: "reviewed" | "skipped"
+    }
   | { type: "chat.respondMemoryCheckup"; chatId: string; checkupId: string; decision: "handled" | "skipped" }
-  | { type: "chat.respondMemoryTransfer"; chatId: string; transferId: string; decision: "handled" | "skipped" }
+  | {
+      type: "chat.respondMemoryTransfer"
+      chatId: string
+      transferId: string
+      decision: "handled" | "skipped"
+    }
+  | {
+      type: "chat.reopenMemoryPreparation"
+      chatId: string
+      from: "proposals" | "checkup" | "transfer"
+      stageId: string
+    }
 
 export type ClientEnvelope =
   | { v: 1; type: "subscribe"; id: string; topic: SubscriptionTopic }
@@ -194,11 +220,15 @@ export interface ModelAccessSnapshot {
     readOnly?: boolean
     models: Array<{ id: string }>
   }>
-  engines: Record<string, {
-    setup?: {
-      access?: { mode?: string; connectionId?: string; defaultModel?: string }
+  engines: Record<
+    string,
+    {
+      ready?: boolean
+      setup?: {
+        access?: { mode?: string; connectionId?: string; defaultModel?: string }
+      }
     }
-  }>
+  >
 }
 
 export interface ChatRuntime {
@@ -240,6 +270,9 @@ export interface ChatSnapshot {
   runtime: ChatRuntime
   queuedMessages: QueuedChatMessage[]
   messages: TranscriptEntry[]
+  /** Full memory-only event history for resolving corrections/resumptions.
+   * NEVER treat as fresh gates or ordinary transcript entries. */
+  memoryRecordMessages?: TranscriptEntry[]
   history: ChatHistorySnapshot
 }
 
@@ -325,16 +358,35 @@ export interface ToolResultEntry extends TranscriptEntryBase {
   isError?: boolean
 }
 
-export interface MemoryPreviewEntry extends TranscriptEntryBase {
+export interface ExpectedMemoryUse {
+  id: string
+  expectedUse: string
+}
+export interface PreviewMode {
+  reviewOnly?: boolean
+  analysisModel?: string
+  attentionIds?: string[]
+}
+export interface MemoryPreviewRelevanceEntry extends TranscriptEntryBase {
+  kind: "memory_preview_relevance"
+  previewId: string
+  revision?: number
+  relevant: Array<{ id: string; why: string }>
+  expectedUses?: ExpectedMemoryUse[]
+  error?: string
+}
+
+export interface MemoryPreviewEntry extends TranscriptEntryBase, PreviewMode {
   kind: "memory_preview"
   previewId: string
   turn?: number
   task?: string
   relevancePending?: boolean
   memories?: Array<{ id: string; content: string; scope: string }>
+  transferredIds?: string[]
 }
 
-export interface MemoryPreviewUpdateEntry extends TranscriptEntryBase {
+export interface MemoryPreviewUpdateEntry extends TranscriptEntryBase, PreviewMode {
   kind: "memory_preview_update"
   previewId: string
   revision: number
@@ -346,6 +398,8 @@ export interface MemoryPreviewDecisionEntry extends TranscriptEntryBase {
   kind: "memory_preview_decision"
   previewId: string
   decision: string
+  selectedIds?: string[]
+  expectedUses?: ExpectedMemoryUse[]
 }
 
 export interface MemoryProposalsEntry extends TranscriptEntryBase {
@@ -366,7 +420,7 @@ export interface MemoryProposalsResultEntry extends TranscriptEntryBase {
 export interface MemoryProposalsDecisionEntry extends TranscriptEntryBase {
   kind: "memory_proposals_decision"
   proposalsId: string
-  decision: "reviewed" | "skipped" | "cancelled" | "expired" | "empty"
+  decision: "reviewed" | "skipped" | "cancelled" | "expired" | "empty" | "failed"
 }
 
 export interface MemoryTransferSuggestionSummary {
@@ -374,6 +428,20 @@ export interface MemoryTransferSuggestionSummary {
   sourceContent?: string
   content?: string
   sourceLabel?: string
+  sourceScope?: "personal" | "project" | "session"
+  sourceVersion?: number
+  widening?: boolean
+  rule?: string
+  applicability?: string
+  detail?: string
+  abstractionLevel?: "concrete" | "contextual" | "general"
+  suggestedScope?: "personal" | "project" | "session"
+  landing?: {
+    route: "new" | "reinforces" | "conflicts"
+    targetId?: string
+    targetVersion?: number
+    targetContent?: string
+  }
 }
 
 export interface MemoryTransferEntry extends TranscriptEntryBase {
@@ -395,13 +463,16 @@ export interface MemoryTransferResultEntry extends TranscriptEntryBase {
 export interface MemoryTransferDecisionEntry extends TranscriptEntryBase {
   kind: "memory_transfer_decision"
   transferId: string
-  decision: "handled" | "skipped" | "cancelled" | "expired" | "empty"
+  decision: "handled" | "skipped" | "cancelled" | "expired" | "empty" | "failed"
 }
 
 export interface MemoryCheckupSuggestionSummary {
   kind: string
   memoryId: string
   reason: string
+  otherMemoryId?: string
+  teamPair?: true
+  teamMemoryId?: string
 }
 
 export interface MemoryCheckupEntry extends TranscriptEntryBase {
@@ -444,6 +515,54 @@ export interface ResultEntry extends TranscriptEntryBase {
   costUsd?: number
 }
 
+export interface MemoryInterruptEntry extends TranscriptEntryBase {
+  kind: "memory_interrupt"
+  interruptId: string
+  memoryId: string
+  quote?: string
+  workingSet: Array<{ id: string; cited: boolean }>
+  turnSettings?: { provider: string; expectedUses?: ExpectedMemoryUse[] }
+}
+
+export interface MemoryResolution extends TranscriptEntryBase {
+  kind: "memory_interrupt_resolution"
+  interruptId: string
+  correction?: string
+  selectedIds: string[]
+  enforced?: boolean
+}
+
+export type Verdict = "operational" | "violated" | "not_applicable" | "injected_without_effect"
+
+export interface AuditItem {
+  id: string
+  label: Verdict
+  quote?: string
+  toolId?: string
+  missing?: string
+  note?: string
+  cause?: "not_followed" | "memory_conflict"
+  cited?: boolean
+  correctionAllowed?: boolean
+}
+
+export interface MemoryTraceEntry extends TranscriptEntryBase {
+  kind: "memory_trace"
+  turn?: number
+  labels: AuditItem[]
+  status?: "ok" | "pending" | "empty" | "failed" | "discarded"
+  dropped?: number
+  summary?: string
+}
+
+export interface TraceCorrection extends TranscriptEntryBase {
+  kind: "memory_trace_correction"
+  turn: number
+  memoryId: string
+  label: Verdict | null
+  note?: string
+}
+
 export interface InterruptedEntry extends TranscriptEntryBase {
   kind: "interrupted"
   /** Partial assistant reply preserved when Stop interrupts a stream. */
@@ -468,6 +587,7 @@ export type TranscriptEntry =
   | ToolResultEntry
   | MemoryPreviewEntry
   | MemoryPreviewUpdateEntry
+  | MemoryPreviewRelevanceEntry
   | MemoryPreviewDecisionEntry
   | MemoryProposalsEntry
   | MemoryProposalsResultEntry
@@ -479,6 +599,10 @@ export type TranscriptEntry =
   | MemoryCheckupResultEntry
   | MemoryCheckupDecisionEntry
   | MemoryPreparationResetEntry
+  | MemoryInterruptEntry
+  | MemoryResolution
+  | MemoryTraceEntry
+  | TraceCorrection
   | ResultEntry
   | InterruptedEntry
   | StatusEntry

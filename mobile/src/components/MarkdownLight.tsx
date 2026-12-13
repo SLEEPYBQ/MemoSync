@@ -13,9 +13,14 @@ import {
   View,
 } from "react-native"
 import { Ionicons } from "@expo/vector-icons"
+import { Chip, CitationContext } from "../features/threads/MemorySurface"
 import type { ColorTokens } from "../theme"
 import { colorWithAlpha, radius, spacing } from "../theme"
 import { MOBILE_CODE_SURFACE, MOBILE_TYPOGRAPHY } from "../lib/typography"
+
+export const LiveCitation = React.createContext<((id: string, line: string, offset: number) => void) | null>(
+  null,
+)
 
 /** System monospace, matching the web UI's system-mono code rendering. */
 const monoFamily = Platform.select({ ios: "Menlo", default: "monospace" })
@@ -32,6 +37,7 @@ interface MarkdownLightProps {
 }
 
 interface InlineSegment {
+  offset: number
   text: string
   bold?: boolean
   italic?: boolean
@@ -46,15 +52,16 @@ function parseInline(line: string): InlineSegment[] {
   let lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = pattern.exec(line)) !== null) {
-    if (match.index > lastIndex) segments.push({ text: line.slice(lastIndex, match.index) })
+    if (match.index > lastIndex)
+      segments.push({ offset: lastIndex, text: line.slice(lastIndex, match.index) })
     if (match[1]) {
-      segments.push({ text: match[1].slice(1, -1), code: true })
+      segments.push({ offset: match.index + 1, text: match[1].slice(1, -1), code: true })
     } else if (match[2]) {
-      segments.push({ text: match[2].slice(2, -2), bold: true })
+      segments.push({ offset: match.index + 2, text: match[2].slice(2, -2), bold: true })
     } else if (match[3]) {
-      segments.push({ text: match[3].slice(2, -2), strike: true })
+      segments.push({ offset: match.index + 2, text: match[3].slice(2, -2), strike: true })
     } else if (match[4]) {
-      segments.push({ text: match[4].slice(1, -1), italic: true })
+      segments.push({ offset: match.index + 1, text: match[4].slice(1, -1), italic: true })
     } else if (match[5]) {
       // Use the first label/destination delimiter. A crafted destination can
       // contain a second `](` sequence; using the last one would re-parse text
@@ -62,14 +69,15 @@ function parseInline(line: string): InlineSegment[] {
       const close = match[5].indexOf("](")
       const url = match[5].slice(close + 2, -1)
       segments.push({
+        offset: match.index + 1,
         text: match[5].slice(1, close),
         url: /^https?:\/\//i.test(url) ? url : undefined,
       })
     }
     lastIndex = match.index + match[0].length
   }
-  if (lastIndex < line.length) segments.push({ text: line.slice(lastIndex) })
-  return segments.length ? segments : [{ text: line }]
+  if (lastIndex < line.length) segments.push({ offset: lastIndex, text: line.slice(lastIndex) })
+  return segments.length ? segments : [{ offset: 0, text: line }]
 }
 
 type ListItemBlock = {
@@ -240,6 +248,8 @@ function parseBlocks(text: string): Block[] {
 }
 
 function InlineText({ line, colors, muted }: { line: string; colors: ColorTokens; muted?: boolean }) {
+  const cite = React.useContext(LiveCitation)
+  const library = React.useContext(CitationContext)
   const segments = useMemo(() => parseInline(line), [line])
   return (
     <Text style={[styles.inlineBase, { color: muted ? colors.mutedForeground : colors.foreground }]}>
@@ -263,7 +273,31 @@ function InlineText({ line, colors, muted }: { line: string; colors: ColorTokens
             segment.url ? [styles.link, { color: colors.focus }] : null,
           ]}
         >
-          {segment.text}
+          {(!cite && !library) || segment.code || segment.url
+            ? segment.text
+            : segment.text
+                .split(/(\[M-\d+\])/g)
+                .map((part, partIndex, parts) =>
+                  /^\[M-\d+\]$/.test(part) ? (
+                    <Chip
+                      key={partIndex}
+                      id={part.slice(1, -1)}
+                      inline
+                      press={
+                        cite
+                          ? () =>
+                              cite(
+                                part.slice(1, -1),
+                                line,
+                                segment.offset + parts.slice(0, partIndex).join("").length,
+                              )
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    part
+                  ),
+                )}
         </Text>
       ))}
     </Text>
