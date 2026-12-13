@@ -71,10 +71,20 @@ const MEMORY_RECORD_KINDS = new Set<TranscriptEntry["kind"]>([
 
 /** Keep the Memory Record complete without rebroadcasting tool-heavy history. */
 export function deriveMemoryRecordTranscript(entries: TranscriptEntry[] | null | undefined): TranscriptEntry[] {
-  return (entries ?? []).filter((entry) => (
-    MEMORY_RECORD_KINDS.has(entry.kind)
-    || (entry.kind === "assistant_text" && /\[M-\d+\]/.test(entry.text))
-  ))
+  const record: TranscriptEntry[] = []
+  for (const entry of entries ?? []) {
+    if (entry.kind === "user_prompt") {
+      // Both clients count dispatched prompts, including steers and recoveries.
+      // Keep only the boundary: prompt text, wrappers and attachments stay in chat.
+      record.push({ _id: entry._id, createdAt: entry.createdAt, kind: "user_prompt", hidden: true, content: "" })
+    } else if (MEMORY_RECORD_KINDS.has(entry.kind)) {
+      record.push(entry)
+    } else {
+      const text = entry.kind === "assistant_text" ? entry.text : entry.kind === "interrupted" ? entry.assistantText : undefined
+      if (text && /\[M-\d+\]/.test(text)) record.push(entry)
+    }
+  }
+  return record
 }
 
 export function deriveStatus(chat: ChatRecord, activeStatus?: ChatActivityStatus): ChatActivityStatus {

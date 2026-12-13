@@ -519,7 +519,10 @@ export function ChatPage() {
     setDismissedStopBannerId(lastInterruptedId)
   }, [lastInterruptedId])
 
-  const commands = useRuntimeCommands(state.socket, state.activeChatId, state.runtime?.provider ?? null,
+  // A deep link can arrive before its snapshot. Don't preload a locked chat
+  // with the composer's default engine while the provider is still unknown.
+  const runtimeChatId = state.runtime?.chatId ?? null
+  const commands = useRuntimeCommands(state.socket, runtimeChatId, state.runtime?.provider ?? null,
     state.connectionStatus === "connected", state.runtime?.commandCatalog)
   const projectId = state.activeProjectId
   const hostFileWorkbench = useHostFileActions(state.socket, state.activeChatId, projectId)
@@ -1081,10 +1084,10 @@ export function ChatPage() {
         onExecuteCommand={commands.execute}
         onCancelCommand={commands.cancel}
         harness={state.runtime?.harness}
-        onReadHarness={state.activeChatId ? engine => state.socket.command<ChatHarnessSnapshot>({ type: "chat.readHarness", chatId: state.activeChatId!, engine }) : undefined}
-        onExecutionPolicyChange={state.activeChatId ? (policy, expectedRevision) => state.socket.command({
+        onReadHarness={runtimeChatId ? engine => state.socket.command<ChatHarnessSnapshot>({ type: "chat.readHarness", chatId: runtimeChatId, engine }) : undefined}
+        onExecutionPolicyChange={runtimeChatId ? (policy, expectedRevision) => state.socket.command({
           type: "chat.setExecutionPolicy",
-          chatId: state.activeChatId!,
+          chatId: runtimeChatId,
           policy,
           expectedRevision,
         }) : undefined}
