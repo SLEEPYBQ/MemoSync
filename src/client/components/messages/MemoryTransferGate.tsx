@@ -77,6 +77,7 @@ const DECISION_LABELS: Record<Exclude<NonNullable<MemoryTransferHydratedMessage[
   get skipped() { return t("memory:skippedForNow") },
   get cancelled() { return t("memory:cancelledWithTheTurn") },
   get expired() { return t("memory:expiredTheServerRestartedMidReview") },
+  get failed() { return t("memory:failed") },
 }
 
 const SCOPE_ICONS = { session: MessagesSquare, project: FolderGit2, personal: User } as const
@@ -243,6 +244,13 @@ export function MemoryTransferGate({
   const [submitting, setSubmitting] = useState(false)
   const [reopening, setReopening] = useState(false)
   const effectiveSettledRows = settledRows ?? localSettledRows
+
+  if (message.decision === "failed") return (
+    <div role="alert" className={MEMORY_CARD}>
+      <span className="font-medium">{t("memory:transferSuggestions3")}</span>{" "}
+      <span className="text-destructive">{t("memory:failed")}</span>
+    </div>
+  )
 
   if (renderOptions.readonly) {
     return (

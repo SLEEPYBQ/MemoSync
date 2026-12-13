@@ -22,6 +22,7 @@ import {
 import type { HydratedTranscriptMessage } from "../../../shared/types"
 import {
   buildMemoryRecord,
+  countAuditVerdicts,
   memoryRecordMonitorIds,
   turnPulse,
   type MemoryRecord,
@@ -233,17 +234,15 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
   const pulse = turnPulse(turn)
   const expired = turn.decision === "expired"
   const noMemory = turn.decision === "dismiss" || turn.decision === "without_memory"
+  const failed = turn.candidates?.decision === "failed" || turn.transfers?.decision === "failed" || turn.checkup?.decision === "failed"
   const reported = turn.reported ? [...turn.reported.counts.entries()] : []
   const audit = turn.audit
-  const auditCounts = useMemo(() => {
-    const counts = { shaped: 0, violated: 0, noEffect: 0 }
-    for (const label of audit?.labels ?? []) {
-      if ((label.userLabel ?? label.label) === "operational") counts.shaped += 1
-      else if ((label.userLabel ?? label.label) === "violated") counts.violated += 1
-      else counts.noEffect += 1
-    }
-    return counts
-  }, [audit])
+  const auditCounts = countAuditVerdicts(audit?.labels ?? [])
+  const auditSummary = [
+    auditCounts.operational > 0 ? t("memory:value0Shaped", { v0: auditCounts.operational }) : null,
+    auditCounts.not_applicable > 0 ? t("memory:traceNotApplicableCount", { v0: auditCounts.not_applicable }) : null,
+    auditCounts.injected_without_effect > 0 ? t("memory:value0NoVisibleEffect", { v0: auditCounts.injected_without_effect }) : null,
+  ].filter(Boolean).join(" · ")
 
   return (
     <div className="flex gap-2.5">
@@ -252,7 +251,7 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
         <span
           className={cn(
             "mt-[3px] h-2 w-2 shrink-0 rounded-full",
-            isLast && !turn.audit && !expired && !noMemory
+            isLive && !turn.audit && !expired && !noMemory
               ? "border-2 border-muted-icon bg-background"
               : PULSE_CLASSES[pulse],
           )}
@@ -285,7 +284,9 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
                       ? t("memory:auditUnavailableForThisTurn")
                       : t("memory:auditComplete")}
               </p>
-            ) : isLast ? (
+            ) : failed && !turn.audit ? (
+              <p className="text-[11px] text-destructive">{t("memory:failed")}</p>
+            ) : isLive ? (
               <p className="text-[11px] italic text-muted-foreground">{t("memory:running")}</p>
             ) : null}
           </div>
@@ -309,6 +310,8 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
               >
                 {turn.candidates.pending ? (
                   <AnimatedShinyText animate shimmerWidth={60}>{t("memory:checkingThisPrompt")}</AnimatedShinyText>
+                ) : turn.candidates.decision === "failed" ? (
+                  t("memory:failed")
                 ) : turn.candidates.items.length === 0 ? (
                   t("memory:noneProposed")
                 ) : (
@@ -336,6 +339,8 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
               >
                 {turn.transfers.pending ? (
                   <AnimatedShinyText animate shimmerWidth={60}>{t("memory:searchingYourOtherProjects")}</AnimatedShinyText>
+                ) : turn.transfers.decision === "failed" ? (
+                  t("memory:failed")
                 ) : turn.transfers.items.length === 0 ? (
                   t("memory:nothingWorthBringingIn")
                 ) : (
@@ -442,21 +447,20 @@ function TurnBlock({ chatId, turn, isLast, isLive, onReviewAudit }: { chatId: st
                 onJump={() => jumpToEntry(chatId, audit.entryId)}
                 detail={audit.labels.length > 0 ? <AuditDetail chatId={chatId} audit={audit} /> : undefined}
               >
-                {audit.status === "failed" ? (
+                {audit.status === "pending" ? (
+                  t("memory:auditing")
+                ) : audit.status === "discarded" ? (
+                  t("memory:auditDiscardedMemoryChangedMidPass")
+                ) : audit.status === "failed" ? (
                   t("memory:auditFailed")
                 ) : audit.labels.length === 0 ? (
                   t("memory:nothingToAudit")
                 ) : (
                   <>
-                    {[
-                      auditCounts.shaped > 0 ? t("memory:value0Shaped", { v0: auditCounts.shaped }) : null,
-                      auditCounts.noEffect > 0 ? t("memory:value0NoVisibleEffect", { v0: auditCounts.noEffect }) : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                    {auditSummary}
                     {auditCounts.violated > 0 ? (
                       <>
-                        {auditCounts.shaped > 0 || auditCounts.noEffect > 0 ? " · " : ""}
+                        {auditSummary ? " · " : ""}
                         <span className="font-medium text-destructive">{t("memory:violatedCount", { count: auditCounts.violated })}</span>
                       </>
                     ) : null}

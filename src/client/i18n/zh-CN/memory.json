@@ -235,6 +235,7 @@
   "workingMemoryAdjustedResumed": "工作记忆已调整，已继续",
   "correctionSentResumed": "纠正说明已发送，已继续",
   "resumeFailed": "无法继续",
+  "interruptFailed": "无法中断当前回合",
   "interruptedOver": "因以下记忆中断：",
   "oneRunEnforceApplied": "；已为本次运行强制执行",
   "youStoppedThisTurnOver": "你因以下记忆停止了本轮：",
@@ -555,5 +556,7 @@
   "teamShareDetailHint": "只会分享这一行规则，这条记忆的详细内容将被移除。",
   "archiveValue0": "归档 {{v0}}",
   "teamShareSaveFirst": "请先保存修改，再分享。",
-  "saveExpiryBeforeScopeOrSensitivity": "请先保存到期时间，再更改作用域或敏感标记。"
+  "saveExpiryBeforeScopeOrSensitivity": "请先保存到期时间，再更改作用域或敏感标记。",
+  "manualSelectionOnly": "仅手动选择。可在“提供商”中选择一个记忆分析模型，以获得建议与审计。",
+  "analyzedByModel": "建议与审计由 {{v0}} 提供"
 }

@@ -946,3 +946,129 @@ test("local ACP engines opt in from their card, search their account catalog, an
     options: { provider: "omp", model: "vendor/omp-mini", modelOptions: {}, planMode: false },
   })
 }, 30000)
+
+test("memory analysis on a local engine goes through the disclosure dialog and opts out cleanly", async () => {
+  await open()
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, { ready: true, problem: undefined })
+    snapshot.engines.devin.setup = { ...snapshot.engines.devin.setup, localAcpEnabled: true }
+    window.modelAccessFixture.publish(snapshot)
+  })
+  const card = page.locator('[data-engine="devin"]')
+  const toggle = card.locator('button[aria-controls="engine-details-devin"]')
+  if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
+  const select = card.getByRole("combobox", { name: "Memory analysis", exact: true })
+  await select.waitFor()
+  expect(await select.textContent()).toContain("Manual review only")
+  await select.click()
+  // Anthropic-protocol connections are never offered; each listed model is a
+  // separate, pinned choice.
+  expect(await page.getByRole("option").allTextContents()).toEqual([
+    "Manual review only",
+    "Responses Relay · shared-model",
+    "Responses Relay · custom-model",
+    "Local Chat · shared-model",
+    "Local Chat · custom-model",
+  ])
+  const localModel = page.getByRole("option", { name: "Local Chat · shared-model", exact: true })
+  const showOptions = async () => {
+    // Radix dismisses the menu when the screenshot viewport changes.
+    if (!(await localModel.isVisible())) await select.click()
+    await localModel.waitFor()
+  }
+  await shots("memory-analysis-options", showOptions)
+  await showOptions()
+  await localModel.click()
+
+  // The disclosure dialog names the connection, the exact model and the pinned
+  // endpoint; cancelling sends nothing.
+  const dialog = page.getByRole("dialog")
+  await dialog.waitFor()
+  expect(await dialog.textContent()).toContain("Enable memory analysis for Devin Local?")
+  expect(await dialog.textContent()).toContain("Local Chat")
+  expect(await dialog.textContent()).toContain("shared-model")
+  expect(await dialog.textContent()).toContain("openai-chat http://127.0.0.1:9999/openai-chat")
+  expect(await dialog.textContent()).toContain("This separate model receives the task")
+  const sentBefore = await page.evaluate(() => window.modelAccessFixture.commands().length)
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  expect(await page.evaluate(() => window.modelAccessFixture.commands().length)).toBe(sentBefore)
+
+  // Confirming sends one setEngine carrying the validated target.
+  await select.click()
+  await page.getByRole("option", { name: "Local Chat · shared-model", exact: true }).click()
+  await page.getByRole("dialog").getByRole("button", { name: "Enable analysis", exact: true }).click()
+  expect(await lastCommand()).toMatchObject({
+    type: "modelAccess.setEngine",
+    engine: "devin",
+    setup: {
+      localAcpEnabled: true,
+      memoryAnalysis: {
+        connectionId: "connection-2",
+        model: "shared-model",
+        protocol: "openai-chat",
+        baseUrl: "http://127.0.0.1:9999/openai-chat",
+      },
+    },
+  })
+
+  // Opting back out needs no dialog and drops the target field.
+  await select.click()
+  await page.getByRole("option", { name: "Manual review only", exact: true }).click()
+  const optOut = (await lastCommand()) as { type: string; setup: { memoryAnalysis?: unknown; localAcpEnabled?: boolean } }
+  expect(optOut.type).toBe("modelAccess.setEngine")
+  expect(optOut.setup.localAcpEnabled).toBe(true)
+  expect(optOut.setup.memoryAnalysis).toBeUndefined()
+
+  // Disabling the CLI itself strips a stored grant too.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    snapshot.engines.devin.setup = {
+      ...snapshot.engines.devin.setup,
+      localAcpEnabled: true,
+      memoryAnalysis: {
+        connectionId: "connection-2",
+        model: "shared-model",
+        protocol: "openai-chat",
+        baseUrl: "http://127.0.0.1:9999/openai-chat",
+      },
+    }
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await card.getByRole("button", { name: "Disable", exact: true }).click()
+  const disable = (await lastCommand()) as { type: string; setup: { localAcpEnabled?: boolean; memoryAnalysis?: unknown } }
+  expect(disable.type).toBe("modelAccess.setEngine")
+  expect(disable.setup.localAcpEnabled).toBe(false)
+  expect(disable.setup.memoryAnalysis).toBeUndefined()
+}, 30000)
+
+test("an unsupported OpenCode executable asks for a compatible build, not an upgrade", async () => {
+  await open()
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    const opencode = snapshot.engines.opencode
+    Object.assign(opencode, { ready: false, problem: "executable-incompatible" })
+    opencode.executable = {
+      state: "incompatible",
+      path: "/fixture/bin/opencode",
+      version: "2.6.0",
+      source: "path",
+      minimumVersion: "1.19.5",
+      belowMinimum: false,
+    }
+    window.modelAccessFixture.publish(snapshot)
+  })
+  const card = page.locator('[data-engine="opencode"]')
+  const toggle = card.locator('button[aria-controls="engine-details-opencode"]')
+  if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
+  await card.getByText("Unsupported version", { exact: true }).waitFor()
+  expect(await card.textContent()).not.toContain("Version too old")
+  expect(await card.textContent()).toContain("Select a compatible OpenCode 1.x or 2.5.1 executable.")
+  // No upgrade button, no install command, no version floor: the fix is
+  // choosing a compatible executable, and that path picker stays available.
+  expect(await card.getByRole("button", { name: "Upgrade", exact: true }).count()).toBe(0)
+  expect(await card.textContent()).not.toContain("npm install -g opencode-ai")
+  expect(await card.textContent()).not.toContain("Requires v")
+  expect(await card.getByRole("button", { name: "Choose a path", exact: true }).count()).toBe(1)
+  await shots("opencode-version-unsupported")
+})

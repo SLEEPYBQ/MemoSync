@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readOpencodeEvents } from './opencode-events'
+import { OpencodeV2Events } from './opencode-v2-events'
+import { requestV2 } from './opencode-v2'
 
 test('native SSE preserves split UTF-8/CRLF and cancellation settles without a discarded rejection', async () => {
   const controller = new AbortController()
@@ -19,4 +21,26 @@ test('native SSE preserves split UTF-8/CRLF and cancellation settles without a d
     controller.abort()
     expect((await pending).name).toBe('AbortError')
   } finally { await events.return(undefined); server.stop(true) }
+})
+
+test('OpenCode 2 commands wait for the exact enqueued user item and ignore stale deliveries', () => {
+  const stream = new OpencodeV2Events(() => {}); let deliveries = 0
+  const send = (type: string, data: Record<string, unknown>) => [...stream.translate({ type, data: { sessionID: 's', ...data } })]
+  stream.begin('s', undefined, () => { deliveries++ })
+  send('session.inbox.enqueued', { inboxID: 'command', item: { type: 'user' } })
+  send('session.inbox.delivered', { inboxID: 'synthetic' })
+  send('session.inbox.delivered', { sessionID: 'other', inboxID: 'command' })
+  expect(send('session.execution.succeeded', {})).toHaveLength(0); expect(deliveries).toBe(0)
+  send('session.inbox.delivered', { inboxID: 'command' }); send('session.inbox.delivered', { inboxID: 'command' })
+  expect(deliveries).toBe(1); expect(send('session.execution.succeeded', {})).toMatchObject([{ type: 'session.idle' }])
+  stream.end(); expect(send('session.text.delta', { delta: 'stale' })).toHaveLength(0)
+})
+
+test('OpenCode 2 interrupt uses its own result schema, not a data envelope', async () => {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ interrupted: false }) })
+  try {
+    const api = { url: `http://127.0.0.1:${server.port}`, authorization: 'synthetic' }
+    expect((await requestV2(api, '/session/s/interrupt', AbortSignal.timeout(3000), undefined, 'POST')).data).toEqual({ interrupted: false })
+    await expect(requestV2(api, '/session/s/prompt', AbortSignal.timeout(3000), {})).rejects.toThrow('Invalid OpenCode API response')
+  } finally { server.stop(true) }
 })

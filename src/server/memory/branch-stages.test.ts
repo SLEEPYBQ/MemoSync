@@ -7,13 +7,17 @@ import { createCaptureService } from './capture';
 import { createCheckupService } from './checkup';
 import { createTransferDetectService } from './transfer-detect';
 import { createTransferService } from './transfer';
+import Ajv from 'ajv';
 import {
   buildAuditBranchPrompt,
+  buildCandidateBranchPrompt,
+  buildTransferBranchPrompt,
   buildWorkingMemoryBranchPrompt,
   mergeMemoryBranchUpdate,
   parseAuditBranchResult,
   parseWorkingMemoryBranchResult,
 } from './branch-stages';
+import { memoryStageSchema, memoryTransferSchema } from './branch-schemas';
 
 describe('provider branch stage contracts', () => {
   let directory: string;
@@ -33,6 +37,24 @@ describe('provider branch stage contracts', () => {
   afterEach(() => {
     memory.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('C, T and W examples satisfy the live output schemas and snapshot IDs', () => {
+    const ajv = new Ajv({ strict: false, allowUnionTypes: true });
+    const example = (prompt: string) => JSON.parse(prompt.split('\nJSON: ').at(-1)!);
+    const item = memory.store.create({ content: 'Check ledger entries', scope: 'personal', type: 'constraint' }, { actor: 'user' });
+    const source = { ...item, id: 'M-428', version: 9 };
+    const input = { task: 'Check the balance', memories: [item, source] };
+    const c = example(buildCandidateBranchPrompt(input));
+    expect(ajv.compile(memoryStageSchema('candidate'))(c)).toBe(true);
+    const t = example(buildTransferBranchPrompt({ ...input, memories: [item], sources: [{ item: source, sourceLabel: 'Synthetic ledger' }] }));
+    expect(ajv.compile(memoryTransferSchema([{ sourceId: source.id, sourceVersion: source.version }]))(t)).toBe(true);
+    for (const memories of [input.memories, []]) {
+      const w = { ...input, memories, mandatoryIds: memories.map(m => m.id) };
+      const sample = example(buildWorkingMemoryBranchPrompt(w));
+      expect(ajv.compile(memoryStageSchema('working-memory'))(sample)).toBe(true);
+      expect(parseWorkingMemoryBranchResult(sample, w).relevant.map(m => m.id)).toEqual(w.mandatoryIds);
+    }
   });
 
   it('includes developer corrections only when present in the audit prompt', () => {

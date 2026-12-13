@@ -84,7 +84,18 @@ function conflictPairsAmong(memory: MemoryService, items: MemoryItem[]): MemoryC
   return pairs;
 }
 
-export function planMemoryInjection(opts: PlanMemoryInjectionOptions): MemoryInjectionPlan {
+export interface MemoryInjectionSnapshot {
+  plan: MemoryInjectionPlan;
+  /** Full visible pool from the same transaction — Claude focus hashing. */
+  visibleMemories: MemoryItem[];
+}
+
+/**
+ * One transaction: the confirmed-selection plan plus the visible pool it was
+ * drawn from. Adapters only ever receive the selected plan; the pool stays
+ * host-side so deltas and hints cannot drift from what was admitted.
+ */
+export function snapshotMemoryInjection(opts: PlanMemoryInjectionOptions): MemoryInjectionSnapshot {
   const { memory } = opts;
   return memory.db.transaction(() => {
     const injected = memory.injectedFor(opts.projectId, opts.chatId);
@@ -92,7 +103,7 @@ export function planMemoryInjection(opts: PlanMemoryInjectionOptions): MemoryInj
     const restricted = selection ? injected.filter(m => selection.has(m.id)) : injected;
     const view = compileMemoryView(memory, injected, restricted, opts.projectId, opts.chatId);
     const conflicts = conflictPairsAmong(memory, restricted);
-    return {
+    const plan: MemoryInjectionPlan = {
       mode: 'skills' as const,
       view,
       baseline: baselineFor(restricted, view),
@@ -110,7 +121,12 @@ export function planMemoryInjection(opts: PlanMemoryInjectionOptions): MemoryInj
       // Semantic changes ride deltas; only a tools/mode flip rebuilds the session.
       sessionRebuildKey: 'skills-live:true',
     };
+    return { plan, visibleMemories: injected };
   })();
+}
+
+export function planMemoryInjection(opts: PlanMemoryInjectionOptions): MemoryInjectionPlan {
+  return snapshotMemoryInjection(opts).plan;
 }
 
 export interface MemoryTurnDeltaOptions {
@@ -142,62 +158,71 @@ export interface MemoryTurnDeltaResult {
  * and render the per-turn delta block. Pure read — callers own baseline state.
  */
 export function computeMemoryTurnDelta(opts: MemoryTurnDeltaOptions): MemoryTurnDeltaResult {
-  return opts.memory.db.transaction(() => {
-    const visible = opts.memory.injectedFor(opts.projectId, opts.chatId);
-    const selected = opts.restrictToIds ? new Set(opts.restrictToIds) : null;
-    const current = selected ? visible.filter(item => selected.has(item.id)) : visible;
-    const currentById = new Map(current.map((m) => [m.id, m]));
-    const view = compileMemoryView(opts.memory, visible, current, opts.projectId, opts.chatId);
-    const nextBaseline = baselineFor(current, view);
+  return memoryDeltaFromSnapshot(
+    snapshotMemoryInjection(opts),
+    opts.baseline,
+    opts.restrictToIds !== undefined,
+  );
+}
 
-    const entries: MemoryDeltaEntry[] = [];
-    const conflicts = conflictPairsAmong(opts.memory, current);
-    for (const item of current) {
-      const baseVersion = opts.baseline.get(item.id);
-      const conflictsWith = conflicts
-        .filter(pair => pair.id === item.id || pair.otherId === item.id)
-        .map(pair => pair.id === item.id ? pair.otherId : pair.id);
-      if (baseVersion === undefined) {
-        entries.push({
-          kind: 'added',
-          id: item.id,
-          version: item.version,
-          line: `(${item.scope} · ${item.type}) ${item.content}${item.detail ? ' [+detail]' : ''}`,
-          conflictsWith: conflictsWith.length ? conflictsWith : undefined,
-        });
-      } else if (item.version !== baseVersion || !opts.baseline.view ||
-        opts.baseline.view.signatures[item.id] !== view.signatures[item.id]) {
-        entries.push({
-          kind: item.version !== baseVersion ? 'edited' : 'view_changed',
-          id: item.id,
-          version: item.version,
-          fromVersion: baseVersion,
-          line: `(${item.scope} · ${item.type}) ${item.content}${item.detail ? ' [+detail]' : ''}`,
-          conflictsWith: conflictsWith.length ? conflictsWith : undefined,
-        });
-      }
+/**
+ * Same diff as computeMemoryTurnDelta against an already-taken snapshot — no
+ * database read, so a store edit after admission can never expand a turn's
+ * delta beyond what was confirmed.
+ */
+export function memoryDeltaFromSnapshot(
+  snapshot: MemoryInjectionSnapshot,
+  baseline: MemoryBaseline,
+  restricted: boolean,
+): MemoryTurnDeltaResult {
+  const { plan: { injectedMemories: current, view, conflicts, baseline: nextBaseline }, visibleMemories: visible } = snapshot;
+  const currentById = new Map(current.map((m) => [m.id, m]));
+
+  const entries: MemoryDeltaEntry[] = [];
+  for (const item of current) {
+    const baseVersion = baseline.get(item.id);
+    const conflictsWith = conflicts
+      .filter(pair => pair.id === item.id || pair.otherId === item.id)
+      .map(pair => pair.id === item.id ? pair.otherId : pair.id);
+    if (baseVersion === undefined) {
+      entries.push({
+        kind: 'added',
+        id: item.id,
+        version: item.version,
+        line: `(${item.scope} · ${item.type}) ${item.content}${item.detail ? ' [+detail]' : ''}`,
+        conflictsWith: conflictsWith.length ? conflictsWith : undefined,
+      });
+    } else if (item.version !== baseVersion || !baseline.view ||
+      baseline.view.signatures[item.id] !== view.signatures[item.id]) {
+      entries.push({
+        kind: item.version !== baseVersion ? 'edited' : 'view_changed',
+        id: item.id,
+        version: item.version,
+        fromVersion: baseVersion,
+        line: `(${item.scope} · ${item.type}) ${item.content}${item.detail ? ' [+detail]' : ''}`,
+        conflictsWith: conflictsWith.length ? conflictsWith : undefined,
+      });
     }
-    for (const id of opts.baseline.keys()) {
-      if (!currentById.has(id)) entries.push({ kind: 'removed', id });
-    }
+  }
+  for (const id of baseline.keys()) {
+    if (!currentById.has(id)) entries.push({ kind: 'removed', id });
+  }
 
-    const ignoreForTurn = opts.restrictToIds
-      ? [...opts.baseline.keys()].filter(id => !currentById.has(id))
-      : undefined;
+  const ignoreForTurn = restricted
+    ? [...baseline.keys()].filter(id => !currentById.has(id))
+    : undefined;
 
-    const effective = opts.restrictToIds
-      ? current.filter((m) => new Set(opts.restrictToIds).has(m.id))
-      : current;
+  // current is already the restricted set — no second filter.
+  const effectiveMemories = current;
 
-    return {
-      block: buildMemoryDeltaBlock({ entries, ignoreForTurn,
-        viewRevision: opts.baseline.view?.revision !== view.revision ? view.revision : undefined,
-      }),
-      nextBaseline,
-      view,
-      visibleMemories: visible,
-      effectiveMemories: effective,
-      effectiveIds: effective.map((m) => m.id),
-    };
-  })();
+  return {
+    block: buildMemoryDeltaBlock({ entries, ignoreForTurn,
+      viewRevision: baseline.view?.revision !== view.revision ? view.revision : undefined,
+    }),
+    nextBaseline,
+    view,
+    visibleMemories: visible,
+    effectiveMemories,
+    effectiveIds: effectiveMemories.map((m) => m.id),
+  };
 }

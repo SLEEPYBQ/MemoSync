@@ -4,11 +4,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClaudeCommandRuntime } from './native-command-drivers'
+import { installedVersion, proveNativeMemoryDelivery } from './fixtures/native-memory-delivery'
 
 // Opt-in only. Both native history and all provider traffic stay in this temporary profile.
 const binary = process.env.MEMOSYNC_CLAUDE_TEST_BIN
 const nativeTest = binary ? test : test.skip
-nativeTest('installed Claude compact and noReply restoration settle through correlated native results', async () => {
+nativeTest('installed Claude compact/noReply restoration and native memory delivery settle through correlated native results', async () => {
   const root = mkdtempSync(join(tmpdir(), 'memosync-claude-commands-'))
   const requests: any[] = []
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
@@ -35,7 +36,7 @@ nativeTest('installed Claude compact and noReply restoration settle through corr
     XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'),
     ANTHROPIC_API_KEY: 'synthetic-loopback-only', ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
     DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' })
-  const version = new TextDecoder().decode(Bun.spawnSync([binary!, '--version'], { env }).stdout).match(/\d+\.\d+\.\d+/)?.[0] ?? 'unreported'
+  const version = await installedVersion(binary!, env)
   const inputs: SDKUserMessage[] = []
   let wake: (() => void) | undefined, stopped = false
   const prompt = { async *[Symbol.asyncIterator]() {
@@ -69,13 +70,15 @@ nativeTest('installed Claude compact and noReply restoration settle through corr
     await ready
     const catalog = await control.runtime.discover()
     expect(catalog.commands.items.some(c => c.name === 'compact')).toBe(true)
-    expect(catalog.skills.status).toBe('unsupported')
+    expect(catalog.skills.status).toBe(typeof q.reloadSkills === 'function' ? 'ready' : 'unsupported')
     await control.runtime.compact!(controller.signal)
     const callsAfterCompact = requests.length
     expect(callsAfterCompact).toBeGreaterThan(1)
     expect(await control.runtime.restore!('CURRENT_CAPABILITY_AND_MEMORY_CONTEXT', controller.signal)).toEqual({ delivery: 'native-accepted' })
     expect(requests.length).toBe(callsAfterCompact)
     expect(ordinaryResults).toHaveLength(1)
+    clearTimeout(timer)
+    await proveNativeMemoryDelivery(root, { engine: 'claude', model: 'claude-sonnet-4-6', executable: { state: 'ready', path: binary!, version }, args: [], env, isolated: true }, () => requests)
   } finally {
     clearTimeout(timer)
     stopped = true; wake?.(); control.dispose(); q.close()
@@ -83,4 +86,4 @@ nativeTest('installed Claude compact and noReply restoration settle through corr
     server.stop(true)
     rmSync(root, { recursive: true, force: true })
   }
-}, 30_000)
+}, 75_000)

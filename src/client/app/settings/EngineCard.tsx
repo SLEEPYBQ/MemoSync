@@ -5,11 +5,13 @@ import {
   ENGINE_PROTOCOLS,
   ENGINES_WITH_ACCOUNT_MODE,
   compatibleEndpointForEngine,
+  memoryAnalysisTarget,
   type ApiConnection,
   type ApiProtocol,
   type EngineId,
   type EngineSetup,
   type EngineStatus,
+  type MemoryAnalysisTarget,
 } from "../../../shared/model-access"
 import type { AppSocket } from "../socket"
 import { t, useI18n } from "../../i18n"
@@ -74,6 +76,7 @@ export function EngineCard({
   useI18n()
   const [path, setPath] = useState("")
   const [pathOpen, setPathOpen] = useState(false)
+  const [analysisChoice, setAnalysisChoice] = useState<{ connection: ApiConnection; model: string; target: MemoryAnalysisTarget } | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [pending, setPending] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -117,6 +120,9 @@ export function EngineCard({
   const belowMinimum = executable?.state === "incompatible" && executable.belowMinimum === true
   // Pi is held to one major line, so a mismatch can also mean newer than MemoSync supports.
   const piUnsupported = engine === "pi" && executable?.state === "incompatible" && !belowMinimum
+  // OpenCode majors without a verified server adapter read as "too old": the
+  // fix is picking a compatible executable, so no upgrade/minimum/copy UI.
+  const opencodeUnsupported = engine === "opencode" && executable?.state === "incompatible" && !belowMinimum
   const upgrade = status?.upgrade
   const upgrading = upgrade?.state === "running"
   const localEngine = isLocalAcpProvider(engine)
@@ -129,7 +135,7 @@ export function EngineCard({
         : executable?.state === "missing"
           ? "notFoundStatus"
           : executable?.state === "incompatible"
-            ? piUnsupported ? "unsupportedVersionStatus" : "oldVersionStatus"
+            ? (piUnsupported || opencodeUnsupported) ? "unsupportedVersionStatus" : "oldVersionStatus"
             : executable?.state === "broken"
               ? "brokenStatus"
               : "notReadyStatus"
@@ -144,10 +150,22 @@ export function EngineCard({
           : engine === "antigravity"
             ? antigravityInstallCommand(hostPlatform)
             : "npm install -g @openai/codex"
+  // Opt-in analysis models for local ACP engines: user-saved connections only,
+  // endpoint pinned by the shared validator (chat/responses, listed model).
+  const analysisChoices = localEngine
+    ? connections
+        .filter((connection) => !connection.readOnly)
+        .flatMap((connection) =>
+          connection.models
+            .map((model) => ({ connection, model: model.id, target: memoryAnalysisTarget(connection, model.id) }))
+            .filter((choice): choice is { connection: ApiConnection; model: string; target: MemoryAnalysisTarget } => Boolean(choice.target)),
+        )
+    : []
+  const analysisValue = setup?.memoryAnalysis ? JSON.stringify([setup.memoryAnalysis.connectionId, setup.memoryAnalysis.model]) : "__manual__"
   const supportsConnections = ENGINE_PROTOCOLS[engine].length > 0
   const bundledPi = engine === "pi" && (!executable || executable.state === "not-needed")
   const needsInstall = executable && !["ready", "not-needed"].includes(executable.state)
-  const upgradeCommand = belowMinimum ? executable.upgradeCommand : undefined
+  const upgradeCommand = belowMinimum && !opencodeUnsupported ? executable.upgradeCommand : undefined
   const shownCommand = upgradeCommand ?? installCommand
   // Collapsed, the row says what is wrong; open, the notice below says it in full.
   const summary = !status
@@ -287,7 +305,7 @@ export function EngineCard({
             <SettingsNotice tone="warning">
               <p>
                 {engineProblemMessage(status)}{" "}
-                {needsInstall && engine !== "pi"
+                {needsInstall && engine !== "pi" && !opencodeUnsupported
                   ? t(
                       engine === "devin"
                         ? "modelAccess:installDevin"
@@ -308,13 +326,13 @@ export function EngineCard({
               ) : null}
               {status.problem === "connection-key-missing" ? <p>{t("modelAccess:keyMissingFix")}</p> : null}
               {status.problem === "connection-protocol-unsupported" ? <p>{t("modelAccess:protocolFix")}</p> : null}
-              {executable?.state === "incompatible" && executable.minimumVersion && !piUnsupported ? (
+              {executable?.state === "incompatible" && executable.minimumVersion && !piUnsupported && !opencodeUnsupported ? (
                 <p>{t("modelAccess:minimumVersion", { version: executable.minimumVersion })}</p>
               ) : null}
               {needsInstall ? (
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   {/* Local ACP CLIs get a sentence, never a copyable command. */}
-                  {piUnsupported || localEngine ? null : <><code className="min-w-0 flex-1 break-all text-xs">{shownCommand}</code>
+                  {piUnsupported || localEngine || opencodeUnsupported ? null : <><code className="min-w-0 flex-1 break-all text-xs">{shownCommand}</code>
                   <Hint text={t("modelAccess:copyCommand")}>
                     <Button
                       type="button"
@@ -378,12 +396,49 @@ export function EngineCard({
                   size="sm"
                   variant="outline"
                   disabled={!socket || pending || (!setup?.localAcpEnabled && (executable?.state !== "ready" || status?.accountIsolated))}
-                  onClick={() => setSetup({ ...setup, access: { mode: "account" }, localAcpEnabled: !setup?.localAcpEnabled })}
+                  onClick={() =>
+                    // Disabling the CLI always drops the analysis grant too —
+                    // the field is meaningful only while local ACP is enabled.
+                    setSetup({ ...setup, access: { mode: "account" }, localAcpEnabled: !setup?.localAcpEnabled, memoryAnalysis: undefined })
+                  }
                 >
                   {pending ? t("modelAccess:loadingShort") : t(setup?.localAcpEnabled ? "modelAccess:disableLocalAcp" : "modelAccess:enableLocalAcp")}
                 </Button>
               </SettingsRow>
               <p className="px-4 py-2 text-[11.5px] leading-4 text-muted-foreground/70">{t("modelAccess:localAcpProbeNote")}</p>
+              {setup?.localAcpEnabled ? (
+                <SettingsRow
+                  title={t("modelAccess:memoryAnalysis")}
+                  description={analysisChoices.length ? t("modelAccess:memoryAnalysisDescription") : t("modelAccess:memoryAnalysisNoConnections")}
+                >
+                  <SettingsSelect
+                    aria-label={t("modelAccess:memoryAnalysis")}
+                    value={analysisValue}
+                    onValueChange={(value) => {
+                      if (value === "__manual__") {
+                        if (setup.memoryAnalysis) setSetup({ ...setup, memoryAnalysis: undefined })
+                        return
+                      }
+                      // Every enable goes through the disclosure dialog — never
+                      // apply a picked target before the user confirms it.
+                      const choice = analysisChoices.find((item) => JSON.stringify([item.connection.id, item.model]) === value)
+                      if (choice) setAnalysisChoice(choice)
+                    }}
+                  >
+                    <SelectItem value="__manual__">{t("modelAccess:memoryAnalysisManual")}</SelectItem>
+                    {analysisChoices.map((choice) => (
+                      <SelectItem key={JSON.stringify([choice.connection.id, choice.model])} value={JSON.stringify([choice.connection.id, choice.model])}>
+                        {choice.connection.name} · {choice.model}
+                      </SelectItem>
+                    ))}
+                    {setup.memoryAnalysis && !analysisChoices.some((item) => JSON.stringify([item.connection.id, item.model]) === analysisValue) ? (
+                      <SelectItem value={analysisValue} disabled>
+                        {t("modelAccess:memoryAnalysisMissing")}
+                      </SelectItem>
+                    ) : null}
+                  </SettingsSelect>
+                </SettingsRow>
+              ) : null}
             </>
           ) : null}
           {!localEngine ? (
@@ -504,6 +559,65 @@ export function EngineCard({
               </Button>
             </DialogFooter>
           </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={Boolean(analysisChoice)}
+        onOpenChange={(open) => {
+          if (!open && !pending) setAnalysisChoice(null)
+        }}
+      >
+        <DialogContent className="model-access-ui w-[calc(100%-2rem)]" size="md">
+          <DialogHeader>
+            <DialogTitle>{t("modelAccess:memoryAnalysis")}</DialogTitle>
+            <DialogDescription>{t("modelAccess:memoryAnalysisConfirmTitle", { engine: ENGINE_NAMES[engine] })}</DialogDescription>
+          </DialogHeader>
+          <DialogBody className="space-y-3">
+            <dl className="space-y-1 text-[12.5px]">
+              <div className="flex gap-2">
+                <dt className="shrink-0 text-muted-foreground">{t("modelAccess:connection")}</dt>
+                <dd className="min-w-0 break-all font-medium">{analysisChoice?.connection.name}</dd>
+              </div>
+              <div className="flex gap-2">
+                <dt className="shrink-0 text-muted-foreground">{t("modelAccess:memoryAnalysisModel")}</dt>
+                <dd className="min-w-0 break-all font-mono text-[11.5px]">{analysisChoice?.model}</dd>
+              </div>
+              <div className="flex gap-2">
+                <dt className="shrink-0 text-muted-foreground">{t("modelAccess:memoryAnalysisEndpoint")}</dt>
+                <dd className="min-w-0 break-all font-mono text-[11.5px]">
+                  {analysisChoice ? `${analysisChoice.target.protocol} ${analysisChoice.target.baseUrl}` : ""}
+                </dd>
+              </div>
+            </dl>
+            <p className="text-[11.5px] leading-4 text-muted-foreground">{t("modelAccess:memoryAnalysisDisclosure")}</p>
+            {error ? <SettingsNotice>{error}</SettingsNotice> : null}
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setAnalysisChoice(null)} disabled={pending}>
+              {t("modelAccess:cancel")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={pending || !setup?.localAcpEnabled || !socket}
+              onClick={() => {
+                // A snapshot is stale once the CLI is disabled under the open
+                // dialog — never re-enable it from the old setup object.
+                if (setup?.localAcpEnabled && socket && analysisChoice)
+                  void command(
+                    () =>
+                      socket.command({
+                        type: "modelAccess.setEngine",
+                        engine,
+                        setup: { ...setup, memoryAnalysis: analysisChoice.target },
+                      }),
+                    () => setAnalysisChoice(null),
+                  )
+              }}
+            >
+              {t("modelAccess:memoryAnalysisEnable")}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

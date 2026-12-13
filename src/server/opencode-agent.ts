@@ -1,4 +1,4 @@
-import type { PrepareNativeContext } from "./context-compiler"
+import type { PrepareNativeContext, PreparedNativeContext } from "./context-compiler"
 import { realpath } from 'node:fs/promises'
 import { createOpencodeCommandRuntime } from './native-command-drivers'
 import type { NativeCommandRuntime } from './command-registry'
@@ -13,6 +13,7 @@ import { createOpencodeMemoryMcp, type OpencodeMemoryDispatch } from './memory/o
 import type { MemoryToolSpec } from './memory/tools'
 import type { OpencodeParentLaunch } from './memory/parent-launch'
 import { createOpencodeHostPlugin } from './opencode-host-actions'
+import { OpencodeV2Client, usesOpencodeV2, type OpencodeV2Model } from './opencode-v2'
 import { readOpencodeEvents } from './opencode-events'
 import { isHostActionTool } from './host-actions'
 import type { HostNativeToolContext } from '../shared/host-actions'
@@ -88,7 +89,8 @@ interface ChatServer {
   key: string
   runtime: EngineRuntime
   server: OpencodeServer
-  client: OpencodeClient
+  client: OpencodeClient | OpencodeV2Client
+  memorySpecs?: MemoryToolSpec[]
   mcp?: ReturnType<typeof createOpencodeMemoryMcp>
   hostPlugin?: Awaited<ReturnType<typeof createOpencodeHostPlugin>>
   instance: string
@@ -97,6 +99,12 @@ interface ChatServer {
   initializing?: { controller: AbortController; done: Promise<void> }
   retiredMessages: Set<string>
   closed: boolean
+}
+
+function opencodeModel(runtime: EngineRuntime): OpencodeV2Model | undefined {
+  if (runtime.connectionId) return { providerID: 'memosync', modelID: runtime.model }
+  const slash = runtime.model.indexOf('/')
+  return slash > 0 ? { providerID: runtime.model.slice(0, slash), modelID: runtime.model.slice(slash + 1) } : undefined
 }
 
 function errorMessage(error: unknown): string {
@@ -129,11 +137,7 @@ export class OpencodeAgentManager {
     if (!chat?.sessionID || chat.closed) return undefined
     return chat.commandRuntime ??= createOpencodeCommandRuntime({ client: chat.client, session: () => chat.sessionID!,
       version: chat.runtime.executable.version ?? 'unknown', alive: () => !chat.closed && this.chats.get(chatId) === chat,
-      model: () => {
-        if (chat.runtime.connectionId) return { providerID: 'memosync', modelID: chat.runtime.model }
-        const slash = chat.runtime.model.indexOf('/')
-        return slash > 0 ? { providerID: chat.runtime.model.slice(0, slash), modelID: chat.runtime.model.slice(slash + 1) } : undefined
-      } })
+      model: () => opencodeModel(chat.runtime) })
   }
   hasSession(chatId: string) { return Boolean(this.chats.get(chatId) && !this.chats.get(chatId)!.closed) }
   hasPendingWork(chatId: string) { const chat = this.chats.get(chatId); return this.pending.has(chatId) || Boolean(chat?.turn || chat?.initializing) }
@@ -175,27 +179,33 @@ export class OpencodeAgentManager {
   }
 
   private async ensureServer(args: StartOpencodeTurnArgs, runtime: EngineRuntime): Promise<ChatServer> {
-    const key = createHash('sha256').update(JSON.stringify([args.cwd, runtime, args.agent, args.executionPolicy, (args.memorySpecs ?? []).map(s => [s.name, s.description, s.schema])])).digest('hex')
+    const v2 = usesOpencodeV2(runtime.executable.version)
+    // The 2.5.1 transport has no host-plugin channel; host-action tools stay off its inventory.
+    const specs = v2 ? args.memorySpecs?.filter(spec => !isHostActionTool(spec.name)) : args.memorySpecs
+    const key = createHash('sha256').update(JSON.stringify([args.cwd, runtime, args.agent, args.executionPolicy, (specs ?? []).map(s => [s.name, s.description, s.schema]), v2 ? (args.systemPrompt ?? OPENCODE_SYSTEM_PROMPT) : ''])).digest('hex')
     const previous = this.chats.get(args.chatId)
     if (previous?.key === key && !previous.closed) return previous
     const generation = this.generations.get(args.chatId) ?? 0
     if (previous) await this.retireServer(args.chatId, previous)
-    const mcp = !args.agent && args.memorySpecs?.length ? createOpencodeMemoryMcp(args.memorySpecs) : undefined
+    const mcp = !args.agent && specs?.length ? createOpencodeMemoryMcp(specs) : undefined
     let server: OpencodeServer | undefined
     let registered: ChatServer | undefined
     let hostPlugin: ChatServer['hostPlugin']
     try {
-      if (mcp && args.memorySpecs?.some(spec => isHostActionTool(spec.name))) hostPlugin = await createOpencodeHostPlugin(mcp.nativeConfig)
+      if (mcp && !v2 && specs?.some(spec => isHostActionTool(spec.name))) hostPlugin = await createOpencodeHostPlugin(mcp.nativeConfig)
       const { createOpencodeClient } = await loadSdk()
       server = await this.startServer({ executable: runtime.executable.path!, cwd: args.cwd, env: runtime.env, signal: args.signal,
+        version: runtime.executable.version, systemPrompt: args.systemPrompt ?? OPENCODE_SYSTEM_PROMPT,
         config: { ...runtime.opencodeConfig, permission: { '*': args.executionPolicy?.permission ?? 'allow' },
           agent: { 'memosync-branch': OPENCODE_BRANCH_AGENT }, ...(mcp ? { mcp: { memosync: mcp.config } } : {}),
           ...(hostPlugin ? { plugin: [...Array.isArray(runtime.opencodeConfig?.plugin) ? runtime.opencodeConfig.plugin : [], hostPlugin.url] } : {}),
         },
       })
       const controller = new AbortController()
-      const client = createOpencodeClient({ baseUrl: server.url, directory: args.cwd, headers: { Authorization: server.authorization } })
-      const chat: ChatServer = { key, runtime, server, client, mcp, hostPlugin, instance: crypto.randomUUID(), controller, retiredMessages: new Set(), closed: false }
+      const client = server.v2
+        ? new OpencodeV2Client(server, args.cwd, controller.signal)
+        : createOpencodeClient({ baseUrl: server.url, directory: args.cwd, headers: { Authorization: server.authorization } })
+      const chat: ChatServer = { key, runtime, server, client, memorySpecs: specs, mcp, hostPlugin, instance: crypto.randomUUID(), controller, retiredMessages: new Set(), closed: false }
       if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error('OpenCode start cancelled')
       this.chats.set(args.chatId, chat)
       registered = chat
@@ -221,7 +231,7 @@ export class OpencodeAgentManager {
         if (args.signal?.aborted) abortStartup()
         void (async () => {
           try {
-            for await (const event of readOpencodeEvents(server!.url, args.cwd, server!.authorization, controller.signal)) {
+            for await (const event of readOpencodeEvents(server!.url, args.cwd, server!.authorization, controller.signal, client instanceof OpencodeV2Client ? client.events : undefined)) {
               if (event.type === 'server.connected') readyResolve()
               chat.turn?.handle(event)
             }
@@ -232,6 +242,8 @@ export class OpencodeAgentManager {
         // The first native plugin load may install OpenCode's own plugin API.
         await Promise.race([ready, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('OpenCode event stream unavailable')), hostPlugin ? 60_000 : 5_000) })])
       } finally { clearTimeout(timer); args.signal?.removeEventListener('abort', abortStartup) }
+      // 2.5.1 registers configured agents only after its plugins settle.
+      if (client instanceof OpencodeV2Client) await client.ready(args.signal)
       return chat
     } catch (error) {
       if (registered) await this.retireServer(args.chatId, registered)
@@ -272,17 +284,20 @@ export class OpencodeAgentManager {
     if (chat.turn || chat.initializing) throw new Error('OpenCode chat is already running')
     chat.mcp?.setDispatch()
     const systemPrompt = args.systemPrompt ?? OPENCODE_SYSTEM_PROMPT
-    args.onLaunch?.({ provider: 'opencode', options: { model: runtime.model, runtime, systemPrompt, memorySpecs: args.memorySpecs } })
+    args.onLaunch?.({ provider: 'opencode', options: { model: runtime.model, runtime, systemPrompt, memorySpecs: chat.memorySpecs } })
     let initialized!: () => void
     const initialization = { controller: new AbortController(), done: new Promise<void>(resolve => { initialized = resolve }) }
     chat.initializing = initialization
     const signal = AbortSignal.any([initialization.controller.signal, AbortSignal.timeout(10_000), ...(args.signal ? [args.signal] : [])])
     const options = { signal }
     let sessionID = args.sessionToken || (args.forkSession ? '' : chat.sessionID) || '', unclaimedAnalysisSession = ''
+    let prepared: PreparedNativeContext | undefined, syntheticId: string | undefined
+    const nativeCommand = args.content.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/)
     try {
       if (args.forkSession && sessionID) {
         const response = await chat.client.session.fork({ sessionID }, options)
         sessionID = response.data?.id || ''
+        if (chat.client instanceof OpencodeV2Client && sessionID === args.sessionToken) throw new Error('OpenCode fork returned the parent session')
         if ((args.agent || prepareOnly) && sessionID !== args.sessionToken) unclaimedAnalysisSession = sessionID
       } else if (!sessionID) {
         const response = await chat.client.session.create({ title: args.agent ? 'MemoSync memory analysis' : 'MemoSync' }, options)
@@ -290,26 +305,49 @@ export class OpencodeAgentManager {
         if (args.agent || prepareOnly) unclaimedAnalysisSession = sessionID
       }
       if (!sessionID) throw new Error('OpenCode did not return a session identifier')
-      // Existing/forked sessions carry their own rules; server defaults alone
-      // cannot establish the effective permission of a resumed session.
-      if (args.executionPolicy) {
-        const updated = await chat.client.session.update({ sessionID, permission: [{ permission: '*', pattern: '*', action: args.executionPolicy.permission }] }, { ...options, throwOnError: true })
-        const rules = updated.data?.permission
-        if (updated.data?.id !== sessionID || rules?.length !== 1 || rules[0]?.permission !== '*' || rules[0]?.pattern !== '*' || rules[0]?.action !== args.executionPolicy.permission) throw new Error('OpenCode did not confirm the requested session permission rules')
+      if (chat.client instanceof OpencodeV2Client) {
+        // Model, agent and permissions must be confirmed before any prompt is
+        // admitted, especially after a fork inherited the parent's policy.
+        if (args.isPolicyCurrent?.() === false) throw new Error('Stale execution policy turn')
+        await chat.client.configure(sessionID, opencodeModel(runtime), Boolean(args.agent), args.executionPolicy?.permission, options)
+        signal.throwIfAborted()
+        if (args.isPolicyCurrent?.() === false) throw new Error('Stale execution policy acknowledgement')
+        if (args.executionPolicy) await args.onExecutionPolicyApplied?.(sessionID)
+      } else if (args.executionPolicy) {
+        const action = args.executionPolicy.permission
+        const read = await chat.client.session.get({ sessionID }, { ...options, throwOnError: true })
+        if (read.data?.id !== sessionID) throw new Error('OpenCode did not confirm the requested session')
+        // 1.19.5 appends rather than replacing. Only identical wildcards are
+        // unambiguous; never infer which of conflicting rules takes precedence.
+        const confirmed = (session: typeof read.data) => session?.id === sessionID
+          && Array.isArray(session.permission) && session.permission.length > 0
+          && session.permission.every(rule => rule.permission === '*' && rule.pattern === '*' && rule.action === action)
+        if (!confirmed(read.data)) {
+          // A failed switch must leave the previous policy usable. This release
+          // can append a wildcard but cannot replace existing session rules.
+          if (runtime.executable.version === '1.19.5' && read.data.permission?.length) {
+            throw new Error('OpenCode did not confirm the requested permission change. Use the previous policy for this session or start a new chat.')
+          }
+          if (args.isPolicyCurrent?.() === false) throw new Error('Stale execution policy turn')
+          const updated = await chat.client.session.update({ sessionID, permission: [{ permission: '*', pattern: '*', action }] }, { ...options, throwOnError: true })
+          if (!confirmed(updated.data)) throw new Error('OpenCode did not confirm the requested session permission rules')
+        }
+        signal.throwIfAborted()
         if (args.isPolicyCurrent?.() === false) throw new Error('Stale execution policy acknowledgement')
         await args.onExecutionPolicyApplied?.(sessionID)
       }
       chat.sessionID = sessionID
       const native = this.getCommandRuntime(args.chatId)!
-      const prepared = prepareOnly ? undefined : args.prepareContext?.({ nativeSession: native.session, nativeInstance: native.instance, version: native.version })
-      if (prepared?.text) {
-        await chat.client.session.prompt({ sessionID, noReply: true, parts: [{ type: 'text', text: prepared.text }] }, { ...options, throwOnError: true })
-        signal.throwIfAborted()
-        prepared.accepted()
-      }
-      // Commands have no prompt parts; admit this turn's memory through the native noReply API first.
-      if (args.memoryContext && args.content.startsWith('/')) {
-        await chat.client.session.prompt({ sessionID, noReply: true, parts: [{ type: 'text', text: args.memoryContext }] }, { ...options, throwOnError: true })
+      prepared = prepareOnly ? undefined : args.prepareContext?.({ nativeSession: native.session, nativeInstance: native.instance, version: native.version })
+      if (!(chat.client instanceof OpencodeV2Client)) {
+        if (prepared?.text) {
+          await chat.client.session.prompt({ sessionID, noReply: true, parts: [{ type: 'text', text: prepared.text }] }, { ...options, throwOnError: true })
+          signal.throwIfAborted()
+        }
+        // Commands have no prompt parts; admit this turn's memory through the native noReply API first.
+        if (args.memoryContext && nativeCommand) {
+          await chat.client.session.prompt({ sessionID, noReply: true, parts: [{ type: 'text', text: args.memoryContext }] }, { ...options, throwOnError: true })
+        }
       }
       // Fork copies can emit old message events after the fork HTTP response.
       // Snapshot their IDs before prompting, so inherited text cannot become this
@@ -319,7 +357,21 @@ export class OpencodeAgentManager {
       for (const message of history.data ?? []) chat.retiredMessages.add(message.info.id)
       signal.throwIfAborted()
       if (this.disposed || chat.closed) throw new Error('OpenCode start cancelled')
+      if (chat.client instanceof OpencodeV2Client && nativeCommand) {
+        // Prompt turns fold everything into the admitted user text; commands
+        // have no parts, so their context goes through one discardable
+        // synthetic, queued only after the history read has succeeded.
+        if (args.isPolicyCurrent?.() === false) throw new Error('Stale execution policy turn')
+        const text = [prepared?.text, args.memoryContext].filter((v): v is string => Boolean(v)).join('\n\n')
+        if (text) {
+          syntheticId = 'msg_' + crypto.randomUUID().replaceAll('-', '')
+          await chat.client.session.prompt({ sessionID, noReply: true, messageID: syntheticId, parts: [{ type: 'text', text }] }, { ...options, throwOnError: true })
+        }
+        signal.throwIfAborted()
+      }
     } catch (error) {
+      // A failed v2 command leaves only its own pending inbox item to remove.
+      if (syntheticId && chat.client instanceof OpencodeV2Client) await chat.client.discardPending(sessionID, syntheticId)
       if (unclaimedAnalysisSession) {
         try {
           await chat.client.session.delete({ sessionID: unclaimedAnalysisSession }, { signal: AbortSignal.timeout(3000), throwOnError: true })
@@ -330,15 +382,27 @@ export class OpencodeAgentManager {
       if (chat.initializing === initialization) chat.initializing = undefined
       initialized()
     }
-    return { chat, runtime, sessionID, systemPrompt }
+    return { chat, runtime, sessionID, systemPrompt, prepared, nativeCommand, syntheticId }
   }
 
   async startTurn(args: StartOpencodeTurnArgs): Promise<HarnessTurn> {
-    const { chat, runtime, sessionID, systemPrompt } = await this.initializeSession(args)
+    const { chat, runtime, sessionID, systemPrompt, prepared, nativeCommand, syntheticId } = await this.initializeSession(args)
     const queue = new Queue<HarnessEvent>()
     const started = Date.now()
     const promptID = `msg_${Date.now().toString(16)}${crypto.randomUUID().replaceAll('-', '')}`
     let finished = false, cancelled = false, output = false, lastError = '', cost = 0
+    // For prompt_async, an SSE echo (even idle) can precede an HTTP rejection.
+    // Only the blocking command API needs the correlated input echo as a receipt.
+    // 2.5.1 acknowledges /prompt by HTTP and /command by 204 plus inbox delivery.
+    let dispatchPending = !nativeCommand || chat.client instanceof OpencodeV2Client
+    let deliveryTimer: ReturnType<typeof setTimeout> | undefined
+    let idlePending = false
+    let acknowledged = false
+    const acknowledge = () => {
+      if (acknowledged || finished || cancelled || chat.closed || args.signal?.aborted || args.isPolicyCurrent?.() === false) return
+      acknowledged = true
+      prepared?.accepted()
+    }
     const messages = new Map<string, string>()
     const parents = new Map<string, string>()
     const nativeWaiters = new Set<() => void>()
@@ -351,6 +415,8 @@ export class OpencodeAgentManager {
     const finalize = (message = '', isError = false, cancel = false) => {
       if (finished) return
       finished = true
+      clearTimeout(deliveryTimer)
+      if (chat.client instanceof OpencodeV2Client) chat.client.events.end()
       chat.mcp?.setDispatch()
       for (const notify of nativeWaiters) notify()
       args.signal?.removeEventListener('abort', onAbort)
@@ -364,12 +430,19 @@ export class OpencodeAgentManager {
     const abort = (failure?: string): Promise<void> => {
       if (interrupting) return interrupting
       if (finished) return Promise.resolve()
+      // Capture before finalize resets the event translator's state.
+      const undeliveredPrompt = chat.client instanceof OpencodeV2Client && !nativeCommand && !chat.client.events.inputDelivered
       cancelled = true
       // Finish locally first; retire the transport before any resumed prompt.
       finalize(failure || '', Boolean(failure), !failure)
       interrupting = (async () => {
+        // A rejected/aborted 2.5.1 command leaves our own synthetic inbox item
+        // undelivered; remove it so a resumed prompt cannot pick it up.
+        if (syntheticId && chat.client instanceof OpencodeV2Client) await chat.client.discardPending(sessionID, syntheticId)
         try { await chat.client.session.abort({ sessionID }, { signal: AbortSignal.timeout(3000), throwOnError: true }) }
         catch { /* Process teardown is the fallback for a failed abort. */ }
+        // An admitted user prompt that never delivered is still pending inbox state.
+        if (undeliveredPrompt && chat.client instanceof OpencodeV2Client) await chat.client.discardPending(sessionID, promptID)
         await this.retireServer(args.chatId, chat)
       })()
       this.interruptions.set(args.chatId, interrupting)
@@ -408,6 +481,11 @@ export class OpencodeAgentManager {
       completedParts.add(part.id); output = true
       transcript({ kind: 'assistant_text', text: part.text }, part.id)
     }
+    const finishIdle = () => {
+      if (finished) return
+      for (const part of parts.values()) completeText(part)
+      finalize(lastError || (!output ? 'OpenCode ended without assistant output' : ''), Boolean(lastError) || !output)
+    }
     const handle = (event: Event) => {
       if (finished) return
       const p = record(event.properties)
@@ -419,6 +497,7 @@ export class OpencodeAgentManager {
       switch (event.type) {
         case 'message.updated': {
           const info = event.properties.info
+          if (nativeCommand && !(chat.client instanceof OpencodeV2Client) && (info.role === 'user' ? info.id === promptID : info.parentID === promptID)) acknowledge()
           messages.set(info.id, info.role)
           if (info.role === 'assistant') parents.set(info.id, info.parentID)
           for (const notify of nativeWaiters) notify()
@@ -454,10 +533,7 @@ export class OpencodeAgentManager {
           break
         }
         case 'session.error': lastError = errorMessage(event.properties.error); void abort(lastError); break
-        case 'session.idle':
-          for (const part of parts.values()) completeText(part)
-          finalize(lastError || (!output ? 'OpenCode ended without assistant output' : ''), Boolean(lastError) || !output)
-          break
+        case 'session.idle': if (dispatchPending) idlePending = true; else finishIdle(); break
         case 'session.status': {
           const status = event.properties.status
           if (status.type === 'retry' && status.attempt >= 4) {
@@ -481,7 +557,10 @@ export class OpencodeAgentManager {
                 transcript({ kind: 'tool_result', toolId, isError: true, content: `OpenCode permission rejected: ${event.properties.permission}` })
               }
             }
-            await chat.client.permission.reply({ requestID: event.properties.id, reply: allowed && current ? 'once' : 'reject' }, { throwOnError: true, signal: AbortSignal.timeout(3000) })
+            const reject = !(allowed && current)
+            // 2.5.1 needs the denial as corrective feedback; a bare reject interrupts the turn.
+            const message = reject && chat.client instanceof OpencodeV2Client ? `OpenCode permission rejected: ${event.properties.permission}` : undefined
+            await chat.client.permission.reply({ requestID: event.properties.id, reply: reject ? 'reject' : 'once', ...(message ? { message } : {}) }, { throwOnError: true, signal: AbortSignal.timeout(3000) })
           })().catch(() => { void abort('OpenCode permission reply failed') })
           break
         }
@@ -535,23 +614,42 @@ export class OpencodeAgentManager {
       return Object.freeze({ engineInstanceId: chat.instance, nativeSessionId: sessionID, nativeTurnId: promptID, nativeToolCallId: input.callID }) satisfies HostNativeToolContext
     })
     queue.push({ type: 'session_token', sessionToken: sessionID })
-    transcript({ kind: 'system_init', provider: 'opencode', model: runtime.model, tools: ['Read', 'Bash', 'Edit', 'Write', 'Grep', 'Glob', ...(args.memorySpecs ?? []).map(s => `mcp__memory__${s.name}`)], agents: [], slashCommands: [], mcpServers: chat.mcp ? [{ name: 'memory', status: 'connected' }] : [] })
+    // The 2.5.1 branch agent is permissioned down to read-only tools only.
+    const inventory = chat.client instanceof OpencodeV2Client && args.agent ? ['Read', 'Grep', 'Glob']
+      : ['Read', 'Bash', 'Edit', 'Write', 'Grep', 'Glob', ...(chat.memorySpecs ?? []).map(s => `mcp__memory__${s.name}`)]
+    transcript({ kind: 'system_init', provider: 'opencode', model: runtime.model, tools: inventory, agents: [], slashCommands: [], mcpServers: chat.mcp ? [{ name: 'memory', status: 'connected' }] : [] })
     args.signal?.addEventListener('abort', onAbort, { once: true })
     if (args.signal?.aborted) void abort()
-    const model = runtime.connectionId ? { providerID: 'memosync', modelID: runtime.model } : (() => {
-      const slash = runtime.model.indexOf('/')
-      return slash > 0 ? { providerID: runtime.model.slice(0, slash), modelID: runtime.model.slice(slash + 1) } : undefined
-    })()
+    const model = opencodeModel(runtime)
     if (args.isPolicyCurrent?.() === false) { await abort(); throw new Error('Stale execution policy turn') }
     const promptParts: Array<{ type: 'text'; text: string }> = []
-    if (args.memoryContext) promptParts.push({ type: 'text', text: args.memoryContext })
-    promptParts.push({ type: 'text', text: args.content })
-    const nativeCommand = args.content.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/)
+    if (chat.client instanceof OpencodeV2Client) {
+      // 2.5.1 admits manifest, memory and content as a single user text so a
+      // rejected prompt never leaves an orphan synthetic behind.
+      promptParts.push({ type: 'text', text: [prepared?.text, args.memoryContext, args.content].filter((v): v is string => Boolean(v)).join('\n\n') })
+    } else {
+      if (args.memoryContext) promptParts.push({ type: 'text', text: args.memoryContext })
+      promptParts.push({ type: 'text', text: args.content })
+    }
+    // Correlate this turn's own admitted input before dispatching it.
+    if (!cancelled && chat.client instanceof OpencodeV2Client) chat.client.events.begin(sessionID, nativeCommand ? undefined : promptID, () => {
+      clearTimeout(deliveryTimer)
+      if (nativeCommand && !dispatchPending) acknowledge()
+    })
     if (!cancelled) void (nativeCommand
       ? chat.client.session.command({ sessionID, messageID: promptID, command: nativeCommand[1], arguments: nativeCommand[2] ?? '', agent: args.agent,
           ...(model ? { model: `${model.providerID}/${model.modelID}` } : {}) }, { signal: AbortSignal.timeout(120_000) })
       : chat.client.session.promptAsync({ sessionID, messageID: promptID, model, system: systemPrompt, agent: args.agent, parts: promptParts }, { signal: AbortSignal.timeout(10_000) }))
-      .then(response => { if (response.error) void abort('OpenCode prompt request failed') })
+      .then(response => {
+        if (response.error || !response.response.ok) { void abort('OpenCode prompt request failed'); return }
+        dispatchPending = false
+        if (chat.client instanceof OpencodeV2Client && !chat.client.events.inputDelivered && !finished) {
+          // HTTP accepted a specific /prompt item, but /command has no such receipt.
+          if (!nativeCommand) acknowledge()
+          deliveryTimer = setTimeout(() => { void abort('OpenCode did not deliver the submitted input') }, 10_000)
+        } else acknowledge()
+        if (idlePending) finishIdle()
+      })
       .catch(() => { void abort('OpenCode prompt request failed') })
     return { provider: 'opencode', stream: queue, interrupt: abort, close: () => { if (!finished) void abort() } }
   }

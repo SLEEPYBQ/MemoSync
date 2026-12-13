@@ -1212,7 +1212,12 @@ export function ChatPage() {
     return {
       active: state.canCancel,
       interrupt: (memoryId: string, quote?: string) => {
-        void state.socket.command({ type: "chat.interruptMemory", chatId, memoryId, quote }).catch(() => {})
+        void state.socket.command({ type: "chat.interruptMemory", chatId, memoryId, quote }).catch(err => {
+          void dialog.alert({
+            title: t("memory:interruptFailed"),
+            description: err instanceof Error ? err.message : String(err),
+          })
+        })
       },
       resume: async (args) => {
         const correction = args.correction?.trim()
@@ -1227,7 +1232,7 @@ export function ChatPage() {
         })
       },
     }
-  }, [state.activeChatId, state.canCancel, state.socket, getLocale()])
+  }, [state.activeChatId, state.canCancel, state.socket, dialog, getLocale()])
 
   return (
     <TurnInterruptContext.Provider value={turnInterruptApi}>

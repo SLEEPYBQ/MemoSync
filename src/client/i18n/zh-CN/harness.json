@@ -1,5 +1,9 @@
 {
   "permissions": "执行权限",
+  "allowToolOnce": "允许 {{name}} 执行一次？",
+  "workingDirectory": "工作目录",
+  "fullRequest": "完整请求",
+  "clearCustomAnswer": "清除自定义回答",
   "effective": "当前生效",
   "requested": "请求切换到",
   "notApplied": "尚未确认",

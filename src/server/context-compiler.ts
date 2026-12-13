@@ -56,6 +56,9 @@ export interface ContextCompilerInput {
   tools: readonly StableToolSchema[]
   runtimeIdentity?: unknown
   view: ContextView
+  /** 'separate' ships identity+semantics on the wire (the human channel carries
+   * content); 'inline' keeps full upserts for a standalone context restore. */
+  memoryPayload?: 'inline' | 'separate'
   /** A strict withdrawal or changed tool/host contract requires a verified fresh native context. */
   strictWithdrawal?: boolean
   cleanEpoch?: { nativeSession: string; history: "fresh" }
@@ -97,6 +100,10 @@ export function compileContext(input: ContextCompilerInput, baseline?: ContextBa
   const ids = new Set(current.map(m => m.id))
   const upserts = current.filter(m => canonicalContextJson(m) !== canonicalContextJson(old.get(m.id)))
   const removals = [...old.keys()].filter(id => !ids.has(id)).sort().map(id => ({ id, revision: input.view.revision, reason: "not-in-current-view" }))
+  // The wire carries only what the diff needs; the baseline keeps full memories.
+  const wireUpserts = input.memoryPayload === 'separate'
+    ? upserts.map(({ id, version, scope, semantics }) => ({ id, version, scope, semantics }))
+    : upserts
   const changed = !prior || upserts.length > 0 || removals.length > 0 || prior.view.revision !== input.view.revision
     || prior.view.selectionRevision !== input.view.selectionRevision || prior.policyRevision !== input.policyRevision || canonicalContextJson(prior.runtimeIdentity) !== canonicalContextJson(input.runtimeIdentity)
   const sequence = (prior?.sequence ?? 0) + (changed ? 1 : 0)
@@ -106,6 +113,6 @@ export function compileContext(input: ContextCompilerInput, baseline?: ContextBa
   return { stable: { contract: HOST_CONTRACT, identity: stableIdentity, toolSchemaIdentity, tools: [...input.tools] }, contextId,
     append: changed ? `<memosync-context>\n${canonicalContextJson({ contextId, epoch: input.epoch, capabilityRevision: input.capabilityRevision,
       policyRevision: input.policyRevision, runtime: input.runtimeIdentity, memoryViewRevision: input.view.revision, selectionRevision: input.view.selectionRevision,
-      memory: { mode: prior ? "delta" : "snapshot", selectedIds: current.map(m => m.id), upserts, removals }, historyErased: false })}\n</memosync-context>` : "",
+      memory: { mode: prior ? "delta" : "snapshot", selectedIds: current.map(m => m.id), upserts: wireUpserts, removals }, historyErased: false })}\n</memosync-context>` : "",
     nextBaseline, delivery: "not-queued" }
 }

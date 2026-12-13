@@ -487,6 +487,8 @@ interface PiChatSession {
   isPolicyCurrent?: () => boolean
   /** Per-turn dispatch target; null when memory is disabled for the turn. */
   memoryInvoke: StartPiTurnArgs["memoryDispatch"] | null
+  /** New session whose file the SDK has not persisted yet — never a fork/resume token. */
+  provisional?: boolean
 }
 
 /** A turn that failed before the agent could start (missing key, bad session file). */
@@ -606,7 +608,10 @@ export class PiAgentManager {
       && existing.connectionBaseUrl === args.connection.baseUrl
       && existing.connectionProtocol === args.connection.protocol
     if (existing && connectionUnchanged && existing.cwd === args.cwd
-      && existing.definitionsKey === definitionsKey && !args.forkSession) {
+      && existing.definitionsKey === definitionsKey && !args.forkSession
+      && (!args.sessionToken || args.sessionToken === existing.session.sessionFile)) {
+      const persisted = args.sessionToken ?? (existing.provisional ? null : existing.session.sessionFile)
+      if (persisted && !existsSync(persisted)) throw new Error(`Pi session file not found: ${persisted}`)
       if (args.beforeToolCall && !existing.session.agent) throw new Error("Pi tool gating is unavailable in this SDK runtime")
       // Retire old dispatch and finish aborting before replacing any turn-owned hooks.
       existing.memoryInvoke = null
@@ -640,7 +645,7 @@ export class PiAgentManager {
       // Rebind definitions around the native history, even if an in-process
       // caller omitted the token it already received on the previous turn.
       if (connectionUnchanged && existing.cwd === args.cwd && !args.forkSession) {
-        args = { ...args, sessionToken: args.sessionToken ?? existing.session.sessionFile ?? null }
+        args = { ...args, sessionToken: args.sessionToken ?? (existing.provisional ? null : existing.session.sessionFile ?? null) }
       }
       args.signal?.throwIfAborted()
     }
@@ -737,6 +742,7 @@ export class PiAgentManager {
       memoryInvoke: null,
       beforeToolCall: args.beforeToolCall,
       isPolicyCurrent: args.isPolicyCurrent,
+      provisional: !args.sessionToken && !!session.sessionFile && !existsSync(session.sessionFile),
     }
     if (args.beforeToolCall && !session.agent) {
       session.dispose()
@@ -786,7 +792,9 @@ export class PiAgentManager {
       if (!input.connection) throw new Error(MISSING_PI_CONNECTION_MESSAGE)
       const modelCard = Object.hasOwn(input, "modelCard") ? input.modelCard : this.loadModels.peek?.(input.connection, input.model)
       const session = await this.openSession({ ...input, connection: input.connection, modelCard, effort: resolvePiEffort(modelCard, input.effort) })
-      return session.session.sessionFile ?? null
+      // Pi allocates a filename at setup but writes it only after the first conversation message.
+      const file = session.session.sessionFile
+      return file && existsSync(file) ? file : null
     })
   }
 
@@ -818,6 +826,9 @@ export class PiAgentManager {
   private async startTurnWithSignal(args: StartPiTurnArgs): Promise<HarnessTurn> {
     args.signal?.throwIfAborted()
     if (!args.connection) {
+      // A coordinator-driven turn (prepareContext present) must fail loudly so
+      // no submission is recorded for a synthetic failed turn.
+      if (args.prepareContext) throw new Error(MISSING_PI_CONNECTION_MESSAGE)
       return failedPiTurn(MISSING_PI_CONNECTION_MESSAGE)
     }
 
@@ -840,6 +851,7 @@ export class PiAgentManager {
       } })
     } catch (error) {
       args.signal?.throwIfAborted()
+      if (args.prepareContext) throw error
       return failedPiTurn(error instanceof Error ? error.message : String(error))
     }
     const session = chatSession.session
@@ -850,9 +862,7 @@ export class PiAgentManager {
       await session.abort()
     }
     args.signal?.throwIfAborted()
-    // Install this turn's dispatch only after the old prompt has fully aborted.
     const turnDispatch = args.memoryDispatch
-    chatSession.memoryInvoke = turnDispatch ?? null
     chatSession.outputSchema = args.outputSchema
     await args.onExecutionPolicyApplied?.(session.sessionFile ?? undefined)
     args.signal?.throwIfAborted()
@@ -862,8 +872,10 @@ export class PiAgentManager {
     if (prepared?.text) {
       await session.sendCustomMessage({ customType: "memosync-context", content: prepared.text, display: false }, { triggerTurn: false })
       args.signal?.throwIfAborted()
-      prepared.accepted()
     }
+    // Install this turn's dispatch only after metadata preparation succeeded —
+    // a rejected setup must not leave it live for a stale invocation.
+    chatSession.memoryInvoke = turnDispatch ?? null
     const queue = new AsyncQueue<HarnessEvent>()
     const startedAt = Date.now()
 
@@ -871,12 +883,25 @@ export class PiAgentManager {
     let turnCostUsd = 0
     let lastError: string | null = null
     let aborted = false
-
-    const pushSessionToken = () => {
-      if (session.sessionFile) {
-        queue.push({ type: "session_token", sessionToken: session.sessionFile })
-      }
+    // The context baseline commits only on proof the prompt entered the model
+    // stream — the user message_start — with the prompt() resolution as a
+    // fallback. Metadata submission alone is not native ingress.
+    let acknowledged = false
+    const acknowledge = () => {
+      if (acknowledged || finished || aborted || args.signal?.aborted || this.sessions.get(args.chatId) !== chatSession || args.isPolicyCurrent?.() === false) return
+      acknowledged = true
+      prepared?.accepted()
     }
+
+    let publishedFile: string | undefined
+    const pushSessionToken = () => {
+      const file = session.sessionFile
+      if (!file || publishedFile === file || !existsSync(file)) return
+      chatSession.provisional = false
+      publishedFile = file
+      queue.push({ type: "session_token", sessionToken: file })
+    }
+    let assistantItemId: string | undefined
 
     const finalize = (result: { isError: boolean; message: string; cancelled?: boolean }) => {
       if (finished) return
@@ -901,7 +926,23 @@ export class PiAgentManager {
     }
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      if (chatSession.provisional && (event.type === "entry_appended" || event.type === "message_start")) pushSessionToken()
       switch (event.type) {
+        case "message_start": {
+          const role = asRecord(event.message).role
+          if (role === "user") acknowledge()
+          if (role === "assistant") assistantItemId = crypto.randomUUID()
+          return
+        }
+
+        case "message_update": {
+          const chunk = event.assistantMessageEvent
+          if (chunk.type === "text_delta" && chunk.delta && !finished && !aborted && !args.signal?.aborted) {
+            queue.push({ type: "assistant_delta", itemId: assistantItemId ??= crypto.randomUUID(), delta: chunk.delta })
+          }
+          return
+        }
+
         case "message_end": {
           const message = asRecord(event.message)
           if (message.role !== "assistant") return
@@ -937,7 +978,7 @@ export class PiAgentManager {
               .join("")
             : ""
           if (text.trim()) {
-            queue.push({ type: "transcript", entry: timestamped({ kind: "assistant_text", text }) })
+            queue.push({ type: "transcript", entry: timestamped({ kind: "assistant_text", text }), itemId: assistantItemId })
           }
           return
         }
@@ -995,6 +1036,7 @@ export class PiAgentManager {
         } else if (lastError) {
           finalize({ isError: true, message: lastError })
         } else {
+          acknowledge()
           finalize({ isError: false, message: "" })
         }
       })

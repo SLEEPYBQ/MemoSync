@@ -9,6 +9,7 @@ import { cn } from "../../lib/utils"
 import { memoriesApi, recordUiMonitor } from "../../lib/memoriesApi"
 import { findCitationBlock, findQuoteBlock, flashQuoteBlock } from "../../lib/quoteJump"
 import { revealToolEvidence } from "../../lib/toolEvidence"
+import { countAuditVerdicts } from "../../lib/memoryTimeline"
 import { useTranscriptChatContext, useTranscriptRenderOptions } from "./render-context"
 import { AnimatedShinyText } from "../ui/animated-shiny-text"
 import { MemoryCitationChip, useEnsureMemoriesLoaded } from "./shared"
@@ -469,8 +470,7 @@ export function MemoryTraceMessage({ message: sourceMessage }: Props) {
 
   if (message.labels.length === 0) return null
 
-  const counts = { operational: 0, injected_without_effect: 0, violated: 0, not_applicable: 0 }
-  for (const label of message.labels) counts[label.userLabel ?? label.label] += 1
+  const counts = countAuditVerdicts(message.labels)
   // Four sections in severity order (2026-08-19 B2), all expanded initially
   // (2026-08-20); the two "didn't act" states keep their OWN collapsible
   // header so they never blur together.

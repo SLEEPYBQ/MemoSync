@@ -219,7 +219,7 @@ export const memoriesApi = {
         ...(previewId ? { previewId } : {}),
         operationId: controlOperationId("working-memory-ask"),
       }),
-    }).then((r) => unwrap<{ selectedIds: string[]; reply: string; replyUiText?: UiTextReference }>(r)),
+    }).then((r) => unwrap<{ selectedIds: string[]; reply: string; replyUiText?: UiTextReference; expectedUses?: ExpectedMemoryUse[] }>(r)),
 
   /** Explain how each newly selected memory should guide this turn. */
   planInjectionUses: (

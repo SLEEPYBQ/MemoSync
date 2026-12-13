@@ -67,7 +67,12 @@ test("Claude recovery removes deselected expected-use instructions and detail-to
     startClaudeSession: async () => {
       starts += 1
       return { provider: "claude", stream: events, interrupt: async () => {}, close() {}, setModel: async () => {}, setPermissionMode: async () => {},
-        async sendPrompt(prompt, context) { deliveries.push({ prompt, ids: context?.allowedMemoryIds }) },
+        async sendPrompt(prompt, context) {
+          deliveries.push({ prompt, ids: context?.allowedMemoryIds })
+          // Mimic the real SDK input replay ACK — without it the recovery
+          // resolution intentionally never persists.
+          context?.prepareContext?.({ nativeSession: 'main-session', nativeInstance: 'main-instance', version: 'synthetic' })?.accepted?.()
+        },
       }
     },
   })
@@ -82,9 +87,14 @@ test("Claude recovery removes deselected expected-use instructions and detail-to
     expect(deliveries[0].prompt).toContain(keptUse)
     events.push({ type: "transcript", origin: "human", entry: { _id: crypto.randomUUID(), createdAt: Date.now(), kind: "system_init", provider: "claude", model: "glm-5.3-flash", tools: [], agents: [], slashCommands: [], mcpServers: [] } })
     await until(() => store.getMessages(chat.id).some(message => message.kind === "system_init"))
+    const partial = `Earlier paragraph.\n\nStarted deploying before review [${removed.id}]`
+    events.push({ type: "assistant_delta", itemId: "partial", delta: partial })
+    await until(() => coordinator.getStreamingAssistantTexts().get(chat.id) === partial)
     await coordinator.interruptMemory({ chatId: chat.id, memoryId: removed.id, quote: "Started deploying before review" })
     events.push({ type: "transcript", origin: "human", entry: { _id: crypto.randomUUID(), createdAt: Date.now(), kind: "interrupted" } })
-    await until(() => store.getMessages(chat.id).filter(message => message.kind === "interrupted").length >= 2)
+    events.push({ type: "transcript", origin: "human", entry: { _id: crypto.randomUUID(), createdAt: Date.now(), kind: "status", status: "interrupt barrier" } })
+    await until(() => store.getMessages(chat.id).some(m => m.kind === "status" && m.status === "interrupt barrier"))
+    expect(store.getMessages(chat.id).filter(m => m.kind === "interrupted")).toEqual([expect.objectContaining({ assistantText: partial })])
     const interruption = store.getMessages(chat.id).find(message => message.kind === "memory_interrupt")
     if (interruption?.kind !== "memory_interrupt") throw new Error("Missing interruption")
     expect(interruption.turnSettings).toMatchObject({ provider: "claude", planMode: false })
@@ -92,9 +102,11 @@ test("Claude recovery removes deselected expected-use instructions and detail-to
     const reloaded = new EventStore(join(directory, "events"))
     await reloaded.initialize()
     expect(reloaded.getMessages(chat.id).find(message => message.kind === "memory_interrupt")).toEqual(interruption)
+    ;(coordinator as any).turnExpectedUses.set(chat.id, [{ id: kept.id, expectedUse: 'UNRELATED_LATER_PLAN' }])
     await coordinator.resumeInterrupted({ chatId: chat.id, interruptId: interruption.interruptId, correction: "Continue with the price rule only; do not deploy.", selectedIds: [kept.id] })
     await until(() => deliveries.length === 2)
     expect(deliveries[1].prompt).not.toContain(removedUse)
+    expect(deliveries[1].prompt).not.toContain('UNRELATED_LATER_PLAN')
     expect(deliveries[1].prompt).toContain(keptUse)
     expect(deliveries[1].prompt).toContain("RESUMING AN INTERRUPTED TURN")
     expect(deliveries[1].ids).toEqual([kept.id])

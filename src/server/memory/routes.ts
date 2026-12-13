@@ -97,6 +97,13 @@ function normalizeExpiry(value: unknown): string | null | undefined {
   return new Date(value).toISOString();
 }
 
+function guardMemoryReview(req: Request, item: { version: number; status: string }) {
+  const expected = req.headers.get('X-MemoSync-Review');
+  if (expected !== null && expected !== `${item.version}:${item.status}`) {
+    throw new RouteError(409, 'CONFLICT', 'This memory changed on another screen. Reload and review it again.');
+  }
+}
+
 function controlSurface(value: unknown): 'board' | 'chat_gate' | undefined;
 function controlSurface(value: unknown, chatArchive: true): 'board' | 'chat_gate' | 'chat_citation' | 'chat_audit' | undefined;
 function controlSurface(value: unknown, chatArchive = false): 'board' | 'chat_gate' | 'chat_citation' | 'chat_audit' | undefined {
@@ -461,10 +468,11 @@ export async function handleMemoryRequest(
     const revertMatch = pathname.match(/^\/api\/memories\/([^/]+)\/revert$/);
     if (revertMatch && req.method === 'POST') {
       const id = decodeURIComponent(revertMatch[1]);
+      const b = await readBody(req);
       const existing = memory.store.getById(id);
       if (!existing) throw new RouteError(404, 'NOT_FOUND', `memory not found: ${id}`);
+      guardMemoryReview(req, existing);
       assertNotTeam(id);
-      const b = await readBody(req);
       if (typeof b.toSeq !== 'number' || !Number.isFinite(b.toSeq)) {
         throw new RouteError(400, 'BAD_REQUEST', 'toSeq (a history event seq) is required');
       }
@@ -605,9 +613,11 @@ export async function handleMemoryRequest(
           ? services.workingMemoryRevise({ chatId: sessionId, previewId, instruction: b.instruction as string, selectedIds: effectiveIds })
           : services.reviseInjection!.revise({ instruction: b.instruction as string, pool, selectedIds: effectiveIds }))();
       const revisedSelection = new Set(result.selectedIds);
+      const livePool = new Set(livePoolIds);
       const effectiveResult = {
         ...result,
         selectedIds: livePoolIds.filter((id) => revisedSelection.has(id)),
+        ...(result.expectedUses ? { expectedUses: result.expectedUses.filter((use) => livePool.has(use.id)) } : {}),
       };
       // The Adjusting-stage act itself (selection still commits via Start →
       // memory.preview; without this the instruction would leave no trace).
@@ -662,6 +672,15 @@ export async function handleMemoryRequest(
         throw new RouteError(400, 'BAD_REQUEST', 'kind must be conflict | redundant | stale');
       }
       if (typeof b.id !== 'string' || !b.id) throw new RouteError(400, 'BAD_REQUEST', 'id is required');
+      if (req.headers.has('X-MemoSync-Review')) {
+        const reviewed = memory.store.getById(b.id);
+        if (!reviewed) throw new RouteError(409, 'CONFLICT', 'Memory no longer available.');
+        guardMemoryReview(req, reviewed);
+        if (typeof b.otherId === 'string') {
+          const other = memory.store.getById(b.otherId);
+          if (!other || b.otherReview !== `${other.version}:${other.status}`) throw new RouteError(409, 'CONFLICT', 'The other memory changed. Reload and review again.');
+        }
+      }
       const sessionId = typeof b.sessionId === 'string' ? b.sessionId : undefined;
       const surface = controlSurface(b.surface);
       const meta = { ...UI_ACTOR, sessionId, surface,  };
@@ -1302,6 +1321,7 @@ export async function handleMemoryRequest(
         const rawPatch = await readBody(req);
         const existing = memory.store.getById(id);
         if (!existing) throw new RouteError(404, 'NOT_FOUND', `memory not found: ${id}`);
+        guardMemoryReview(req, existing);
         // Surface is useful telemetry, but it is client-controlled. During the
         // blocking opening Board the durable receipt remains the authority, so
         // F12 cannot claim chat_gate and raw-accept a sensitive draft.
@@ -1446,6 +1466,7 @@ export async function handleMemoryRequest(
       if (req.method === 'DELETE') {
         const existing = memory.store.getById(id);
         if (!existing) throw new RouteError(404, 'NOT_FOUND', `memory not found: ${id}`);
+        guardMemoryReview(req, existing);
         const surface = controlSurface(url.searchParams.get('surface') ?? undefined);
         const via = surface ?? 'ui';
         const action = existing.status === 'candidate' ? 'dismiss' : 'archive';

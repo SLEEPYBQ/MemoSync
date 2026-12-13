@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { chromium, type Browser, type Page } from "playwright"
 import { createServer, type ViteDevServer } from "vite"
+import type {} from "../../test-fixtures/confirmation-ui/fixture"
 
 let vite: ViteDevServer
 let browser: Browser
@@ -21,6 +22,115 @@ beforeAll(async () => {
   await mkdir(artifacts, { recursive: true })
 })
 afterAll(async () => { await page?.close(); await browser?.close(); await vite?.close() })
+
+test("a manual review card keeps remove/add/start but no analysis affordances", async () => {
+  page = await browser.newPage({ viewport: { width: 1100, height: 1300 } })
+  page.setDefaultTimeout(5000)
+  await page.route("**/api/**", route => route.fulfill({ contentType: "application/json", body: '{"data":[]}' }))
+  let planCalls = 0
+  await page.route("**/api/memories/plan-injection-uses", route => {
+    planCalls++
+    return route.fulfill({ contentType: "application/json", body: '{"data":[]}' })
+  })
+  await page.goto(`${url}?analysis=1`)
+  const manual = page.locator("#manual")
+  await manual.getByText("Manual selection only. Choose a memory analysis model in Providers for suggestions and audits.").waitFor()
+  // No suggestion pass seeded the list — everything rides as manual picks, and
+  // the expected-use lines and the embedded ask box are absent entirely.
+  expect(await manual.getByRole("button", { name: "Start (5 injected)" }).count()).toBe(1)
+  expect(await manual.getByText("How the agent is expected to use it").count()).toBe(0)
+  expect(await manual.locator("[data-preview-ask]").count()).toBe(0)
+  await manual.screenshot({ path: join(artifacts, "manual-review.png") })
+  // Remove and re-add still work.
+  const row = manual.locator(".relative.min-w-0").filter({ hasText: "Keep fixtures isolated." })
+  await row.getByRole("button", { name: "Remove from this turn's working memory" }).click()
+  expect(await manual.getByText("Start (4 injected)").count()).toBe(1)
+  await manual.getByRole("button", { name: "Browse" }).click()
+  await manual.locator(".group\\/pool").filter({ hasText: "Keep fixtures isolated." }).getByRole("button", { name: "Add", exact: true }).click()
+  expect(await manual.getByText("Start (5 injected)").count()).toBe(1)
+  await manual.getByRole("button", { name: "Start (5 injected)" }).click()
+  // Manual confirmations send ids only — never fabricated expected uses.
+  expect(await page.evaluate(() => window.previewResponds)).toEqual([
+    ["preview-manual", "go_on", ["M-01", "M-02", "M-04", "M-05", "M-03"], []],
+  ])
+  // A granted card credits the analysis model quietly; the manual one does not.
+  const analyzed = page.locator("#analyzed")
+  await analyzed.getByText("Suggestions and audits by fixture-analysis-model").waitFor()
+  expect(await manual.getByText(/Suggestions and audits by/).count()).toBe(0)
+  // Review-only cards never plan expected uses — remove, re-add and Start all
+  // happened above without a single planning request.
+  expect(planCalls).toBe(0)
+  await page.close()
+})
+
+test("a revise reply refreshes expected uses for kept and re-added rows without replanning", async () => {
+  page = await browser.newPage({ viewport: { width: 1100, height: 1300 } })
+  page.setDefaultTimeout(5000)
+  await page.route("**/api/**", route => route.fulfill({ contentType: "application/json", body: '{"data":[]}' }))
+  let planCalls = 0
+  await page.route("**/api/memories/plan-injection-uses", route => {
+    planCalls++
+    return route.fulfill({ contentType: "application/json", body: '{"data":[]}' })
+  })
+  let reviseCalls = 0
+  await page.route("**/api/memories/revise-injection", route => {
+    reviseCalls++
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({ data: reviseCalls === 1 ? {
+        selectedIds: ["M-01", "M-02", "M-03"],
+        reply: "Revised the synthetic set.",
+        expectedUses: [
+          { id: "M-01", expectedUse: "REVISED USE M-01" },
+          { id: "M-02", expectedUse: "REVISED USE M-02" },
+          { id: "M-03", expectedUse: "REVISED USE M-03" },
+        ],
+      } : {
+        // Same ids, refined guidance for M-01: the row must re-render with the
+        // new text without any planning call.
+        selectedIds: ["M-01", "M-02", "M-03"],
+        reply: "Refined the synthetic set again.",
+        expectedUses: [
+          { id: "M-01", expectedUse: "REVISED AGAIN M-01" },
+          { id: "M-02", expectedUse: "REVISED USE M-02" },
+          { id: "M-03", expectedUse: "REVISED USE M-03" },
+        ],
+      } }),
+    })
+  })
+  await page.goto(`${url}?analysis=1`)
+  const revise = page.locator("#revise")
+  await revise.getByText("Start (5 injected)").waitFor()
+  // Take M-03 off the list so the reply has to re-add it — it sits behind the
+  // familiar-items disclosure first.
+  await revise.getByRole("button", { name: "Another 3 already confirmed" }).click()
+  const row = revise.locator(".relative.min-w-0").filter({ hasText: "Keep fixtures isolated." })
+  await row.getByRole("button", { name: "Remove from this turn's working memory" }).click()
+  expect(await revise.getByText("Start (4 injected)").count()).toBe(1)
+  await revise.locator("[data-preview-ask] input").fill("bring back the isolation item")
+  await revise.locator("[data-preview-ask] input").press("Enter")
+  await revise.getByText("Revised the synthetic set.").waitFor()
+  expect(await revise.getByText("Start (3 injected)").count()).toBe(1)
+  // Retained and re-added rows display the revision's own expected uses; the
+  // stale seeded line for M-01 is replaced, not kept.
+  expect(await revise.getByText("REVISED USE M-01").count()).toBe(1)
+  expect(await revise.getByText("REVISED USE M-03").count()).toBe(1)
+  expect(await revise.getByText("Apply M-01 to this synthetic task.").count()).toBe(0)
+  // The revision already carried uses for every id it returned — no second
+  // planning pass fires for the re-added row.
+  expect(planCalls).toBe(0)
+  await revise.screenshot({ path: join(artifacts, "revise-expected-uses.png") })
+  // A second revision with the SAME ids still refreshes the displayed
+  // guidance — a same-ids reply is not a no-op.
+  await revise.locator("[data-preview-ask] input").fill("tighten the first guidance")
+  await revise.locator("[data-preview-ask] input").press("Enter")
+  await revise.getByText("Refined the synthetic set again.").waitFor()
+  expect(await revise.getByText("REVISED AGAIN M-01").count()).toBe(1)
+  expect(await revise.getByText("REVISED USE M-01").count()).toBe(0)
+  expect(planCalls).toBe(0)
+  await page.close()
+})
+
 test("confirmation disclosure, selection and automatic receipt", async () => {
   page = await browser.newPage({ viewport: { width: 1100, height: 1300 } })
   page.setDefaultTimeout(5000)

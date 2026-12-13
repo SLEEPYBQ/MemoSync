@@ -135,6 +135,9 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
   const pending = message.decision === undefined && !stale
   const refreshing = message.refreshing === true
   const interactive = pending && !refreshing
+  // Local engines without an analysis grant: manual selection only — no
+  // suggestion pass, no expected-use planning, no embedded assistant.
+  const reviewOnly = message.reviewOnly === true
   const { chatId } = useParams<{ chatId: string }>()
   const storedMemories = useMemoryStore((state) => state.items)
   const archiveControl = useArchiveMemory("chat_gate", { localOnly: Boolean(previewDemo) })
@@ -152,6 +155,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
   const suggestionsMergedRef = useRef(false)
   const nextPlanTokenRef = useRef(0)
   const planTokenByIdRef = useRef(new Map<string, number>())
+  const reviseGenerationRef = useRef(0)
 
   useEffect(() => {
     suggestionsMergedRef.current = false
@@ -163,7 +167,11 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
     setPoolExpanded(false)
     setFamiliarExpanded(false)
     planTokenByIdRef.current.clear()
-  }, [message.refreshVersion])
+    // A refreshed or replaced preview owns no in-flight revision reply.
+    reviseGenerationRef.current += 1
+    setRevising(false)
+    setExchanges([])
+  }, [message.refreshVersion, message.previewId])
 
   const memoriesById = useMemo(() => new Map(message.memories.map((m) => [m.id, m])), [message.memories])
   const transferredIds = useMemo(() => new Set(message.transferredIds ?? []), [message.transferredIds])
@@ -176,6 +184,9 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
     setExpectedUsesById((current) => {
       const next = new Map(current)
       for (const use of uses) {
+        // Guidance planned or revised client-side is newer than a refreshed
+        // snapshot; the decision receipt stays authoritative.
+        if (!message.decisionExpectedUses && planTokenByIdRef.current.has(use.id)) continue
         if (memoriesById.has(use.id) && use.expectedUse.trim()) next.set(use.id, use.expectedUse.trim())
       }
       return next
@@ -265,6 +276,8 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
   const selectionError = failedSelected.length ? t("memory:expectedUsePlanningFailedForTheSelectedItems") : !selectionRecovered && message.selectionError ? translateServerUiText(message.selectionErrorUiText, message.selectionError) : undefined
 
   async function planExpectedUses(ids: string[]) {
+    // Manual-review cards never fabricate or request expected-use lines.
+    if (reviewOnly) return
     const uniqueIds = [...new Set(ids)].filter((id) => memoriesById.has(id))
     if (!uniqueIds.length) return
     if (previewDemo) {
@@ -396,6 +409,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
       setRevising(false)
       return
     }
+    const generation = reviseGenerationRef.current
     try {
       const result = await memoriesApi.reviseInjection(
         instruction,
@@ -404,10 +418,30 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
         chatId,
         message.previewId,
       )
+      // The preview was refreshed or replaced while this request was in
+      // flight — its reply belongs to the superseded revision.
+      if (reviseGenerationRef.current !== generation) return
       const changed =
         result.selectedIds.length !== injectedIds.length || result.selectedIds.some((id) => !selection?.has(id))
+      // The revision's own expected uses refresh the map for retained AND
+      // added rows on EVERY successful reply, including a same-ids revision;
+      // older in-flight plans must not overwrite them.
+      const revisedUses = (result.expectedUses ?? []).filter((use) => use.expectedUse.trim() && memoriesById.has(use.id))
+      const coveredByResult = new Set(revisedUses.map((use) => use.id))
+      if (revisedUses.length) {
+        setExpectedUsesById((current) => {
+          const next = new Map(current)
+          for (const use of revisedUses) next.set(use.id, use.expectedUse.trim())
+          return next
+        })
+        for (const use of revisedUses) planTokenByIdRef.current.set(use.id, -1)
+        // Covered rows are resolved: a superseded plan must not keep Start
+        // locked or show a stale failure.
+        setPlanningIds((current) => new Set([...current].filter((id) => !coveredByResult.has(id))))
+        setFailedPlanningIds((current) => new Set([...current].filter((id) => !coveredByResult.has(id))))
+      }
       if (changed) {
-        const addedIds = result.selectedIds.filter((id) => memoriesById.has(id) && !expectedUsesById.has(id))
+        const addedIds = result.selectedIds.filter((id) => memoriesById.has(id) && !expectedUsesById.has(id) && !coveredByResult.has(id))
         setSelection((prev) => {
           const next = new Map<string, InjectSource>()
           for (const [id, source] of prev ?? []) if (archivedIds.has(id)) next.set(id, source)
@@ -424,12 +458,13 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
       setSelectionRecovered(true)
       setExchanges((prev) => [...prev, { q: instruction, a: result.reply, uiText: result.replyUiText }])
     } catch (err) {
+      if (reviseGenerationRef.current !== generation) return
       setExchanges((prev) => [
         ...prev,
         { q: instruction, a: err instanceof Error ? t("memory:couldnTProcessThatValue0", { v0: err.message }) : t("memory:couldnTProcessThat") },
       ])
     } finally {
-      setRevising(false)
+      if (reviseGenerationRef.current === generation) setRevising(false)
     }
   }
 
@@ -457,9 +492,9 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
     if (submitting || seeding || revising || archiveControl.busyId || planningSelected || failedSelected.length) return
     if (message.memories.some((item) => (useMemoryStore.getState().pendingArchiveIds[item.id] ?? 0) > 0)) return
     // Zero injected = the honest "start with nothing" — same user model,
-    // existing server semantics.
+    // existing server semantics. Manual-review turns confirm ids only.
     if (injectedIds.length === 0) respond("without_memory")
-    else respond("go_on", injectedIds, selectedExpectedUses)
+    else respond("go_on", injectedIds, reviewOnly ? [] : selectedExpectedUses)
   }
 
   useEffect(() => {
@@ -511,11 +546,17 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
           <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
             <LibraryBig className="h-4 w-4" /> {t("memory:confirmation")}</span>
           <span className="text-sm font-semibold text-foreground">{t("memory:workingMemoryForThisTurn")}</span>
+          {message.analysisModel ? (
+            <span className="text-[11px] text-muted-foreground/70">{t("memory:analyzedByModel", { v0: message.analysisModel })}</span>
+          ) : null}
           {!pending ? <span className="ml-auto text-xs text-muted-foreground">{decidedText}</span> : null}
         </div>
         {pending ? (
           <p className="mt-1 text-xs text-muted-foreground">
             {t("memory:theseMemoriesWillGuideThisRunAdjustIfNeededThen")}</p>
+        ) : null}
+        {reviewOnly ? (
+          <p className="mt-1 text-[11px] italic text-muted-foreground/70">{t("memory:manualSelectionOnly")}</p>
         ) : null}
 
         {pending && selectionError ? <WorkingMemorySelectionError
@@ -628,7 +669,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
                         ) : null}
                         </div>
                       </div>
-                      <div className="mt-2 border-t border-border/60 pt-2">
+                      {!reviewOnly ? <div className="mt-2 border-t border-border/60 pt-2">
                         <p className="text-xs font-medium text-muted-foreground/75 dark:text-muted-foreground">
                           {t("memory:howTheAgentIsExpectedToUseIt")}</p>
                         {planning ? (
@@ -641,7 +682,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
                         ) : (
                           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{expectedUse}</p>
                         )}
-                      </div>
+                      </div> : null}
                     </div>
                   </RiseIn>
                   </Fragment>
@@ -710,7 +751,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
           </div>
         )}
 
-        {interactive && message.memories.length > 0 ? (
+        {interactive && !reviewOnly && message.memories.length > 0 ? (
           // data-preview-ask: spotlight anchor for the guide tour.
           <div data-preview-ask className="mt-3 border-t border-border/60 pt-3">
             {exchanges.length > 0 ? (

@@ -14,7 +14,9 @@ import { AgentCoordinator } from "./agent"
 import { EventStore } from "./event-store"
 import { MemoryService } from "./memory"
 import { createMemoryBranch } from "./memory/branch-runtime"
-import type { LocalAcpProvider } from "../shared/types"
+import { isolatedAnalysisFor } from "./memory/isolated-analysis"
+import type { MemoryAnalysisTarget } from "../shared/model-access"
+import type { LocalAcpProvider, TranscriptEntry } from "../shared/types"
 
 // Fully offline: every "CLI" is a synthetic newline-JSON-RPC peer launched
 // through a portable `#!/usr/bin/env bun` shebang; PATH points at the directory
@@ -819,4 +821,428 @@ describe("local ACP coordinator integration (reviewed memory only)", () => {
       memory.close()
     }
   }, 30000)
+})
+
+describe("local ACP isolated memory analysis", () => {
+  /** Chat-completions SSE loopback standing in for the user's chosen analysis model. */
+  interface AnalysisRequest { path: string; authorization: string | null; body: any }
+  function startAnalysisModel(route: (latest: string, requests: AnalysisRequest[]) => string | Promise<string>) {
+    const requests: AnalysisRequest[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      requests.push({ path: new URL(request.url).pathname, authorization: request.headers.get("authorization"), body: await request.json() })
+      const latest = requests.at(-1)!.body.messages?.at(-1)?.content
+      const text = await route(typeof latest === "string" ? latest : (latest ?? []).map((part: { text?: string }) => part.text ?? "").join("\n"), requests)
+      const chunks = [
+        { id: "c", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+        { id: "c", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } },
+      ]
+      return new Response(chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+    } })
+    return { server, requests, baseUrl: `http://127.0.0.1:${server.port}/v1` }
+  }
+
+  const readyLocalResolver = (engine: LocalAcpProvider, cli: string) =>
+    async (candidate: string) => candidate === engine
+      ? { state: "ready" as const, path: cli, version: engine === "devin" ? "3000.17.16" : "19.5.1", source: "path" as const }
+      : { state: "missing" as const }
+
+  async function analysisService(home: string, engine: LocalAcpProvider, cli: string, baseUrl: string, model = "analysis-model") {
+    const service = await new ModelAccessService({
+      keyring: testKeyring, dataDir: join(home, "data"),
+      env: { HOME: home, PATH: FIXTURE_PATH },
+      readLegacyPi: async () => null,
+      resolveExecutable: readyLocalResolver(engine, cli),
+    }).initialize()
+    const connection = await service.saveConnection({
+      name: "Analysis endpoint",
+      endpoints: [{ protocol: "openai-chat", baseUrl }],
+      models: [{ id: model }],
+      apiKey: "fixture-key",
+    })
+    const target: MemoryAnalysisTarget = { connectionId: connection.id, model, protocol: "openai-chat", baseUrl }
+    return { service, connection, target }
+  }
+
+  it("the opt-in grant is user-saved-connection only and exact — endpoint, model, key or delete changes revoke it, never retarget", async () => {
+    const home = mkdtempSync(join(tmpdir(), "memosync-acp-grant-")); roots.push(home)
+    const cli = writeLocalCli(home, "devin", localCliScript({}))
+    const { server, requests, baseUrl } = startAnalysisModel(() => "unused")
+    try {
+      const { service, connection, target } = await analysisService(home, "devin", cli, baseUrl)
+      setModelAccessService(service)
+
+      // Unconfigured: no grant, no branches.
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli })
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+
+      // Rejected grants: non-local engine, disabled engine, smuggled protocol/
+      // endpoint, unlisted model, unknown connection.
+      await expect(service.setEngine("claude", { access: { mode: "account" }, memoryAnalysis: target })).rejects.toThrow("engine-setup-invalid")
+      await expect(service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: false, memoryAnalysis: target })).rejects.toThrow("engine-setup-invalid")
+      await expect(service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, memoryAnalysis: { ...target, protocol: "openai-responses" } })).rejects.toThrow("engine-setup-invalid")
+      await expect(service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, memoryAnalysis: { ...target, baseUrl: `${baseUrl}-moved` } })).rejects.toThrow("engine-setup-invalid")
+      await expect(service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, memoryAnalysis: { ...target, model: "unlisted" } })).rejects.toThrow("engine-setup-invalid")
+      await expect(service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, memoryAnalysis: { ...target, connectionId: "ghost" } })).rejects.toThrow("engine-setup-invalid")
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+
+      // Valid opt-in: saved verbatim, resolvable live.
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      expect(service.setup("devin").memoryAnalysis).toEqual(target)
+      expect(isolatedAnalysisFor("devin")?.target).toEqual(target)
+
+      // Endpoint change revokes — the pinned baseUrl no longer matches.
+      await service.saveConnection({ id: connection.id, name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl: `${baseUrl}-moved` }], models: [{ id: "analysis-model" }] })
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+      expect(requests).toHaveLength(0)
+
+      // Model removal revokes.
+      await service.saveConnection({ id: connection.id, name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl }], models: [{ id: "analysis-model" }, { id: "other-model" }] })
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      await service.saveConnection({ id: connection.id, name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl }], models: [{ id: "other-model" }] })
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+
+      // Key replacement revokes — the consent was pinned to the credential too.
+      await service.saveConnection({ id: connection.id, name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl }], models: [{ id: "analysis-model" }] })
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      await service.saveConnection({ id: connection.id, name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl }], models: [{ id: "analysis-model" }], apiKey: "rotated-key" })
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+
+      // Deleting the connection revokes.
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      await service.deleteConnection(connection.id)
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+
+      // Explicit opt-out removes the grant without retargeting.
+      const connection2 = await service.saveConnection({ name: "Analysis endpoint", endpoints: [{ protocol: "openai-chat", baseUrl }], models: [{ id: "analysis-model" }], apiKey: "fixture-key" })
+      const target2: MemoryAnalysisTarget = { ...target, connectionId: connection2.id }
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target2 })
+      expect(isolatedAnalysisFor("devin")?.target).toEqual(target2)
+
+      // An unrelated save keeps the same stored grant OBJECT — the pinned
+      // reference survives without a new consent step.
+      const savedRef = service.setup("devin").memoryAnalysis
+      await service.setExecutablePath("devin", cli)
+      expect(service.setup("devin").memoryAnalysis).toBe(savedRef)
+
+      // Revoke + re-enable with the SAME choice is a new grant: a request that
+      // captured the old reference is revoked even though the values match.
+      const staleGrant = isolatedAnalysisFor("devin")!
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli })
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target2 })
+      expect(() => staleGrant.assertCurrent()).toThrow("memory-analysis-revoked")
+      expect(() => isolatedAnalysisFor("devin")!.assertCurrent()).not.toThrow()
+
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli })
+      expect(service.setup("devin").memoryAnalysis).toBeUndefined()
+      expect(isolatedAnalysisFor("devin")).toBeUndefined()
+    } finally { server.stop(true) }
+  }, 30000)
+
+  it("the granted model analyzes over real HTTP with no tools and retained history; the CLI only ever sees the approved selection", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-analysis-")); roots.push(root)
+    const log = join(root, "wire.jsonl")
+    // Three CLI phases: a completed first turn; a prompt that streams one chunk
+    // then parks (interrupted mid-turn); the recovery prompt that completes.
+    const cli = writeLocalCli(root, "devin", localCliScript({
+      log,
+      onPrompt: `
+if (promptText.includes('RESUMING')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered' } }); send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }) }
+else if (promptText.includes('Interrupt this turn')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } }); update({ sessionUpdate: 'tool_call', toolCallId: 't1', name: 'read_file', status: 'in_progress', rawInput: {} }) }
+else if (!promptText.includes('Missing receipt')) { update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } }); send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }) }
+`,
+    }))
+
+    let releaseAudit = () => {}
+    const auditGate = new Promise<void>(resolve => { releaseAudit = resolve })
+    const working: string[] = [], audits: string[] = []
+    let wCalls = 0
+    const { server, requests, baseUrl } = startAnalysisModel(latest => {
+      if (latest.includes("POST-TURN AUDIT (A)")) {
+        audits.push(latest)
+        return auditGate.then(() => JSON.stringify({ labels: [{ id: keptId, label: "operational", note: "Reply shows the rule.", quote: "done", toolId: null, cause: null, missing: null, impact: null }], summary: `[${keptId}] was applied.` }))
+      }
+      if (latest.includes("WORKING MEMORY (W)") || latest.includes("previous output was invalid")) {
+        working.push(latest)
+        wCalls += 1
+        // First W reply is malformed — the retained-history repair must resend
+        // the exchange and only then accept JSON.
+        return wCalls === 1 ? "not json" : JSON.stringify({ selected: [{ id: keptId, why: "Required", expectedUse: "APPLY_KEPT_EXPECTED_USE" }], reply: "SYNTHETIC_ANALYSIS_REPLY" })
+      }
+      return JSON.stringify({})
+    })
+
+    const { service, target } = await analysisService(root, "devin", cli, baseUrl)
+    await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+    setModelAccessService(service)
+
+    const store = new EventStore(join(root, "events"))
+    await store.initialize()
+    const project = await store.openProject(root, "Local ACP Project")
+    const chat = await store.createChat(project.id)
+    const memory = new MemoryService({ dbPath: ":memory:", dataDir: join(root, "memory") })
+    const kept = memory.store.create({ content: "KEPT_LOCAL_RULE_ALPHA", detail: "KEPT_DETAIL_MUST_NOT_SHIP", type: "constraint", scope: "project", projectId: project.id }, { actor: "user" })
+    const excluded = memory.store.create({ content: "EXCLUDED_LOCAL_RULE_BETA", type: "constraint", scope: "project", projectId: project.id }, { actor: "user" })
+    const keptId = kept.id
+    const coordinator = new AgentCoordinator({
+      store,
+      memory,
+      memoryBranches: true,
+      memoryPreview: true,
+      getMemorySettings: () => ({ enabled: true, learn: true, control: "auto" }),
+      getMemoryPreviewSettings: () => ({ enabled: true, autoProceedWhenEmpty: false, confirmationMode: "every_turn" }),
+      generateTitle: async () => ({ title: "Local Chat", usedFallback: true, failureMessage: null }),
+      onStateChange: () => {},
+    })
+    const prompts = () => readLog(log).filter(e => e.method === "session/prompt").map(e => (e.params as { prompt?: Array<{ text?: string }> }).prompt?.map(p => p.text ?? "").join("\n") ?? "")
+    try {
+      // Analyzed preview: the W assessment goes to the chosen model — the first
+      // reply fails the schema and the repair resends the retained exchange.
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "Summarize the rules" })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_preview_relevance"))
+      expect(requests.length).toBeGreaterThanOrEqual(2)
+      // The saved key rides the grant: 'fixture-key' is the test-only stored
+      // credential — nothing ambient (env or engine credential) may replace it.
+      expect(requests[0]).toMatchObject({ path: "/v1/chat/completions", authorization: "Bearer fixture-key" })
+      expect(requests[0]!.body.model).toBe("analysis-model")
+      // The tool-free transport: no tools ever offered, no env fallback key.
+      expect(requests[0]!.body.tools).toBeUndefined()
+      expect(JSON.stringify(requests[0]!.body)).not.toContain("synthetic-secret")
+      // The correction resends the malformed exchange — history is retained.
+      expect(JSON.stringify(requests[1]!.body.messages)).toContain("not json")
+      expect(JSON.stringify(requests[1]!.body.messages)).toContain("WORKING MEMORY (W)")
+      const preview = store.getMessages(chat.id).find(m => m.kind === "memory_preview")!
+      expect(preview.analysisModel).toBe("analysis-model")
+      expect(preview.reviewOnly).toBeUndefined()
+      const relevance = store.getMessages(chat.id).find(m => m.kind === "memory_preview_relevance")!
+      expect(relevance.expectedUses).toEqual([{ id: kept.id, expectedUse: "APPLY_KEPT_EXPECTED_USE" }])
+
+      // A go_on echoing guidance that was never shown rejects BEFORE any CLI
+      // ingress, and the gate stays retryable.
+      const shown = [{ id: kept.id, expectedUse: "APPLY_KEPT_EXPECTED_USE" }]
+      await expect(coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: [{ id: kept.id, expectedUse: "STALE_SHOWN_TEXT" }] }))
+        .rejects.toThrow("Working memory guidance changed")
+      expect(coordinator.getPendingMemoryPreviewId(chat.id)).toBe(preview.previewId)
+      expect(prompts()).toHaveLength(0)
+      // Approval ships the confirmed selection AND the expected-use guidance —
+      // never the detail, the excluded item, or the analysis exchange itself.
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: shown })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "result"))
+      expect(prompts()).toHaveLength(1)
+      expect(prompts()[0]).toContain("KEPT_LOCAL_RULE_ALPHA")
+      expect(prompts()[0]).toContain("APPLY_KEPT_EXPECTED_USE")
+      expect(prompts()[0]).not.toContain("KEPT_DETAIL_MUST_NOT_SHIP")
+      expect(prompts()[0]).not.toContain("EXCLUDED_LOCAL_RULE_BETA")
+      expect(prompts()[0]).not.toContain("SYNTHETIC_ANALYSIS_REPLY")
+      expect(prompts()[0]).not.toContain("WORKING MEMORY (W)")
+      expect(prompts()[0]).not.toContain("Assess memory only")
+
+      // The post-turn audit rides the same isolated grant.
+      releaseAudit()
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_trace" && m.status === "ok"))
+      expect(audits).toHaveLength(1)
+      expect(audits[0]).toContain("POST-TURN AUDIT (A)")
+      expect(prompts().some(p => p.includes("POST-TURN AUDIT"))).toBe(false)
+      const trace = store.getMessages(chat.id).find((m): m is Extract<TranscriptEntry, { kind: "memory_trace" }> => m.kind === "memory_trace" && m.status === "ok")!
+      expect(trace.labels?.map((l: { id: string }) => l.id)).toEqual([kept.id])
+      // The analysis grant never enabled capture: still just the two items.
+      expect(memory.store.list({ projectId: project.id })).toHaveLength(2)
+
+      // A per-memory stop before delivery evidence is refused.
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "Missing receipt" })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "memory_preview").length >= 2)
+      const preview2 = store.getMessages(chat.id).filter(m => m.kind === "memory_preview").at(-1)!
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview2.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: shown })
+      await waitFor(() => prompts().length >= 2)
+      await expect(coordinator.interruptMemory({ chatId: chat.id, memoryId: kept.id })).rejects.toThrow("have not reached this engine yet")
+      await coordinator.cancel(chat.id)
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "result").length >= 2)
+
+      // A delivered turn can be interrupted: the card persists only the
+      // semantic signatures, a session digest, the analysis-target digest and
+      // the delivered Expected Uses.
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "Interrupt this turn" })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "memory_preview").length >= 3)
+      const preview3 = store.getMessages(chat.id).filter(m => m.kind === "memory_preview").at(-1)!
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview3.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: shown })
+      await waitFor(() => prompts().length >= 3)
+      // A streamed tool_call entry is the transcript-visible proof that output
+      // (and therefore the prompt) reached the model — delivery is accepted.
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "tool_call"))
+      // foreign id cannot anchor an interrupt
+      await expect(coordinator.interruptMemory({ chatId: chat.id, memoryId: excluded.id })).rejects.toThrow("not part of the current turn's working memory")
+      await coordinator.interruptMemory({ chatId: chat.id, memoryId: kept.id })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_interrupt"))
+      const interrupt = store.getMessages(chat.id).find(m => m.kind === "memory_interrupt")!
+      expect(interrupt.turnSettings?.localReview?.signatures[kept.id]).toBeTruthy()
+      expect(interrupt.turnSettings?.localReview?.sessionHash).toBeTruthy()
+      expect(interrupt.turnSettings?.localReview?.analysisHash).toBeTruthy()
+      expect(JSON.stringify(interrupt.turnSettings)).not.toContain("local-session")
+
+      // Recovery validates the reviewed set: a foreign id fails, the exact
+      // reviewed set resumes on verified delivery.
+      await expect(coordinator.resumeInterrupted({ chatId: chat.id, interruptId: interrupt.interruptId, correction: "USE_CENTS_NOW", selectedIds: [excluded.id] })).rejects.toThrow("not in the interrupted turn's Working Memory")
+      await coordinator.resumeInterrupted({ chatId: chat.id, interruptId: interrupt.interruptId, correction: "USE_CENTS_NOW", selectedIds: [kept.id] })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_interrupt_resolution"))
+      await waitFor(() => prompts().length >= 4)
+      expect(prompts()[3]).toContain("RESUMING AN INTERRUPTED TURN")
+      expect(prompts()[3]).toContain("USE_CENTS_NOW")
+      expect(prompts()[3]).toContain("KEPT_LOCAL_RULE_ALPHA")
+      expect(prompts()[3]).toContain('APPLY_KEPT_EXPECTED_USE')
+      const resolution = store.getMessages(chat.id).find(m => m.kind === "memory_interrupt_resolution")!
+      expect(resolution.selectedIds).toEqual([kept.id])
+      // The saved evidence is single-use: a second resume is refused.
+      await expect(coordinator.resumeInterrupted({ chatId: chat.id, interruptId: interrupt.interruptId, correction: "AGAIN", selectedIds: [kept.id] })).rejects.toThrow("Interrupt already resumed")
+
+      // A selection edited between interrupt and resume is rejected — the
+      // reviewed signature no longer matches (version is part of it).
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "Interrupt this turn" })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "memory_preview").length >= 4)
+      const preview4 = store.getMessages(chat.id).filter(m => m.kind === "memory_preview").at(-1)!
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview4.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: shown })
+      await waitFor(() => prompts().length >= 5)
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "tool_call").length >= 2)
+      await coordinator.interruptMemory({ chatId: chat.id, memoryId: kept.id })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "memory_interrupt").length >= 2)
+      const interrupt2 = store.getMessages(chat.id).filter(m => m.kind === "memory_interrupt").at(-1)!
+      memory.store.update(kept.id, { content: "KEPT_LOCAL_RULE_CHANGED" }, { actor: "user" })
+      await expect(coordinator.resumeInterrupted({ chatId: chat.id, interruptId: interrupt2.interruptId, correction: "USE_CENTS_NOW", selectedIds: [kept.id] })).rejects.toThrow("changed since this turn was interrupted")
+      // The unresolved card stays open — the review evidence survives retries.
+      expect(store.getMessages(chat.id).filter(m => m.kind === "memory_interrupt_resolution")).toHaveLength(1)
+    } finally {
+      await coordinator.shutdownRuntime()
+      memory.close()
+      server.stop(true)
+    }
+  }, 60000)
+
+  it("a parked analyzed turn dies on opt-out or retarget — the saved grant can never reach the CLI or a different endpoint", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-optout-")); roots.push(root)
+    const log = join(root, "wire.jsonl")
+    const cli = writeLocalCli(root, "devin", localCliScript({ log }))
+    const { server, requests, baseUrl } = startAnalysisModel(latest =>
+      latest.includes("WORKING MEMORY (W)") || latest.includes("previous output was invalid")
+        ? JSON.stringify({ selected: [{ id: keptId, why: "Required", expectedUse: "APPLY" }], reply: "ok" })
+        : JSON.stringify({ labels: [], summary: "" }))
+    const { server: server2, requests: requests2, baseUrl: baseUrl2 } = startAnalysisModel(latest =>
+      latest.includes("WORKING MEMORY (W)") || latest.includes("previous output was invalid")
+        ? JSON.stringify({ selected: [{ id: keptId, why: "Required", expectedUse: "APPLY" }], reply: "ok" })
+        : JSON.stringify({ labels: [], summary: "" }))
+    const { service, target } = await analysisService(root, "devin", cli, baseUrl)
+    await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+    setModelAccessService(service)
+    const store = new EventStore(join(root, "events"))
+    await store.initialize()
+    const project = await store.openProject(root, "Local ACP Project")
+    const chat = await store.createChat(project.id)
+    const memory = new MemoryService({ dbPath: ":memory:", dataDir: join(root, "memory") })
+    const kept = memory.store.create({ content: "PARKED_RULE_GAMMA", type: "constraint", scope: "project", projectId: project.id }, { actor: "user" })
+    const keptId = kept.id
+    const coordinator = new AgentCoordinator({
+      store,
+      memory,
+      memoryBranches: true,
+      memoryPreview: true,
+      getMemorySettings: () => ({ enabled: true, learn: true, control: "auto" }),
+      getMemoryPreviewSettings: () => ({ enabled: true, autoProceedWhenEmpty: false, confirmationMode: "every_turn" }),
+      generateTitle: async () => ({ title: "Local Chat", usedFallback: true, failureMessage: null }),
+      onStateChange: () => {},
+    })
+    const prompts = () => readLog(log).filter(e => e.method === "session/prompt")
+    try {
+      // Opt-out while parked: the saved grant is re-verified before boot, so a
+      // late go_on must not start the engine.
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "hi" })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_preview_relevance"))
+      const preview = store.getMessages(chat.id).find(m => m.kind === "memory_preview")!
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli })
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: [{ id: kept.id, expectedUse: "APPLY" }] })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "result"))
+      expect(store.getMessages(chat.id).find(m => m.kind === "result")!.subtype).toBe("error")
+      expect(prompts()).toHaveLength(0)
+
+      // Retarget while parked: the turn resolved grant B at send time; pointing
+      // the engine back at endpoint A before go_on stales it — the turn dies at
+      // the boot-time re-verify and endpoint A never sees its analysis traffic.
+      const connection2 = await service.saveConnection({ name: "Other endpoint", endpoints: [{ protocol: "openai-chat", baseUrl: baseUrl2 }], models: [{ id: "analysis-model" }], apiKey: "fixture-key" })
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: { connectionId: connection2.id, model: "analysis-model", protocol: "openai-chat", baseUrl: baseUrl2 } })
+      const beforeA = requests.length
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "again" })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "memory_preview_relevance").length >= 2)
+      // The send-time grant legitimately drove this turn's W assessment.
+      expect(requests2.length).toBeGreaterThanOrEqual(1)
+      const preview2 = store.getMessages(chat.id).filter(m => m.kind === "memory_preview").at(-1)!
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview2.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: [{ id: kept.id, expectedUse: "APPLY" }] })
+      await waitFor(() => store.getMessages(chat.id).filter(m => m.kind === "result").length >= 2)
+      expect(store.getMessages(chat.id).filter(m => m.kind === "result").at(-1)!.subtype).toBe("error")
+      expect(prompts()).toHaveLength(0)
+      expect(requests.length).toBe(beforeA)
+    } finally {
+      await coordinator.shutdownRuntime()
+      memory.close()
+      server.stop(true)
+      server2.stop(true)
+    }
+  }, 60000)
+
+  it("revoking the grant while the audit is in flight writes a failed trace, never a false verdict", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-revoke-")); roots.push(root)
+    const log = join(root, "wire.jsonl")
+    const cli = writeLocalCli(root, "devin", localCliScript({ log }))
+    let releaseAudit = () => {}
+    const auditGate = new Promise<void>(resolve => { releaseAudit = resolve })
+    const { server, requests, baseUrl } = startAnalysisModel(latest => {
+      if (latest.includes("POST-TURN AUDIT (A)")) {
+        return auditGate.then(() => JSON.stringify({ labels: [{ id: keptId, label: "violated", note: "FABRICATED", quote: "x", toolId: null, cause: "not_followed", missing: null, impact: "none" }], summary: "FABRICATED_AUDIT" }))
+      }
+      return JSON.stringify({ selected: [{ id: keptId, why: "Required", expectedUse: "APPLY" }], reply: "ok" })
+    })
+    const { service, target } = await analysisService(root, "devin", cli, baseUrl)
+    await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+    setModelAccessService(service)
+    const store = new EventStore(join(root, "events"))
+    await store.initialize()
+    const project = await store.openProject(root, "Local ACP Project")
+    const chat = await store.createChat(project.id)
+    const memory = new MemoryService({ dbPath: ":memory:", dataDir: join(root, "memory") })
+    const kept = memory.store.create({ content: "REVOKE_RULE", type: "constraint", scope: "project", projectId: project.id }, { actor: "user" })
+    const keptId = kept.id
+    const coordinator = new AgentCoordinator({
+      store,
+      memory,
+      memoryBranches: true,
+      memoryPreview: true,
+      getMemorySettings: () => ({ enabled: true, learn: true, control: "auto" }),
+      getMemoryPreviewSettings: () => ({ enabled: true, autoProceedWhenEmpty: false, confirmationMode: "every_turn" }),
+      generateTitle: async () => ({ title: "Local Chat", usedFallback: true, failureMessage: null }),
+      onStateChange: () => {},
+    })
+    try {
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "devin", model: "swe-2-high", content: "hi" })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_preview_relevance"))
+      const preview = store.getMessages(chat.id).find(m => m.kind === "memory_preview")!
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview.previewId, decision: "go_on", memoryIds: [kept.id], expectedUses: [{ id: kept.id, expectedUse: "APPLY" }] })
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "result"))
+      // The audit request is held at the loopback; revoke the grant mid-flight.
+      await waitFor(() => requests.some(r => JSON.stringify(r.body).includes("POST-TURN AUDIT (A)")))
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli })
+      releaseAudit()
+      await waitFor(() => store.getMessages(chat.id).some(m => m.kind === "memory_trace" && m.status === "failed"))
+      // No verdict from the revoked call is ever written.
+      const trace = store.getMessages(chat.id).find((m): m is Extract<TranscriptEntry, { kind: "memory_trace" }> => m.kind === "memory_trace" && m.status === "failed")!
+      expect(trace.labels).toHaveLength(0)
+      expect(store.getMessages(chat.id).some(m => JSON.stringify(m).includes("FABRICATED_AUDIT"))).toBe(false)
+      expect(memory.store.latestTraceLabels().get(kept.id)).toBeUndefined()
+    } finally {
+      await coordinator.shutdownRuntime()
+      memory.close()
+      server.stop(true)
+    }
+  }, 60000)
 })

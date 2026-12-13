@@ -4,7 +4,7 @@ import { snapshotParentLaunch, type ParentLaunch, type ClaudeParentLaunch } from
 import { isRuntimeCommandSelection, runtimeCommandSelectionKey, type ChatCommandCatalog, type CodexReviewTarget, type ExecuteRuntimeCommand, type RuntimeCommand, type RuntimeCommandSelection } from '../shared/runtime-commands'
 import { CommandRegistry, type CommandExecutionOptions, type NativeCommandRuntime } from './command-registry'
 import { CODEX_INIT_PROMPT, createClaudeCommandRuntime, parseCodexReviewTarget, supportsClaudeInputReplay } from './native-command-drivers'
-import { compileContext, contextIdentity, HOST_CONTRACT, renderCompiledContext, type ContextBaseline, type NativeContextTarget, type PreparedNativeContext, type StableToolSchema } from './context-compiler'
+import { compileContext, contextIdentity, HOST_CONTRACT, renderCompiledContext, type ContextBaseline, type NativeContextTarget, type PrepareNativeContext, type PreparedNativeContext, type StableToolSchema } from './context-compiler'
 import type { NativeExecutionPolicy, PolicyCallScope } from '../shared/harness-capabilities'
 import { HarnessPolicyService, defaultExecutionPolicy, executionPolicyKey, isMemoryTool, isNativeExecutionPolicy } from './harness-policy'
 import { lastEngineExecutable } from './model-access/executables'
@@ -38,6 +38,7 @@ import type { MemoryService } from "./memory"
 import { getMemoryConfirmation, memoryConfirmationReasons, recordMemoryConfirmation } from "./memory/confirmation"
 import { MemoryBranchPipeline, type BranchRequest } from "./memory/branch-pipeline"
 import { createMemoryBranch, type MemoryBranch } from "./memory/branch-runtime"
+import { isolatedAnalysisFor, type IsolatedAnalysis } from "./memory/isolated-analysis"
 import { memoryStageSchema } from "./memory/branch-schemas"
 import {
   buildAuditBranchPrompt,
@@ -58,13 +59,15 @@ import { toCodexDynamicTools } from "./memory/codex-adapter"
 import type { RevisionService } from "./memory/evolution"
 import { runForkQuery } from "./memory/fork-query"
 import {
-  computeMemoryTurnDelta,
+  memoryDeltaFromSnapshot,
   normalizeMemorySelection,
   planMemoryInjection,
+  snapshotMemoryInjection,
   type MemoryInjectionPlan,
+  type MemoryInjectionSnapshot,
 } from "./memory/injection"
-import { buildMemoryBlock } from "./memory/prompt"
-import { compileMemoryView, relationLifecycleOverrides } from "./memory/view"
+import { planTurnMemoryDelivery } from "./memory/turn-delivery"
+import { compileMemoryView, relationLifecycleOverrides, semanticHash } from "./memory/view"
 import type { RelevanceService, RelevantMemory } from "./memory/relevance"
 import { buildMemoryToolSpecs, dispatchMemoryTool, type MemoryToolContext, type MemoryToolSpec } from "./memory/tools"
 import { coerceTraceOutcome, type TraceOutcome, type TraceService } from "./memory/trace"
@@ -299,6 +302,10 @@ interface ResumeInterruptedTurn {
   correction: string
   enforce?: boolean
   expectedAccess?: { connectionId?: string }
+  /** Digest of the native session the interrupted turn was delivered on;
+   *  boot and final admission both refuse any other session. */
+  expectedSessionHash?: string
+  expectedUses: ExpectedMemoryUse[]
   /** Server-owned interruption evidence; never trusted from the resume command. */
   quote?: string
   /** The recovery card's confirmed working set for this continuation only. */
@@ -328,6 +335,9 @@ interface StartTurnArgs {
   connectionId?: string
   engineRuntime?: EngineRuntime
   runtimeSelection?: string
+  /** Local ACP engines only: the user's isolated memory-analysis grant for
+   * THIS turn. In-memory only — never persisted or cloned. */
+  isolatedAnalysis?: IsolatedAnalysis
   memoryState?: TurnMemoryState
   memoryPreviewSettings?: Readonly<Required<MemoryPreviewSettings>>
   chatId: string
@@ -345,6 +355,8 @@ interface StartTurnArgs {
   codexPlanThread?: "continue" | "clear"
   /** Exact turn-only memory allowlist preserved across plan-approval continuations. */
   restrictMemoryIds?: string[]
+  /** The confirmed view for a plan continuation or interrupt recovery. */
+  continuationView?: MemoryInjectionPlan["view"]
   /** Preserve per-turn "proceed without memory" across plan-approval continuations. */
   memoryDisabledForTurn?: boolean
   steered?: boolean
@@ -373,9 +385,10 @@ interface StartTurnArgs {
   submittedContent?: string
   nativeCommand?: boolean
   /**
-   * Called only after Claude accepts the prompt, with the exact focused ids
-   * used by the delivery receipt. Interrupt recovery uses this server-owned
-   * result instead of persisting the client selection it started from.
+   * Called only after native prompt ingress is confirmed for this turn, with
+   * the exact focused ids used by the delivery receipt. Interrupt recovery
+   * uses this server-owned result instead of persisting the client selection
+   * it started from.
    */
   onMemoryDeliveryAccepted?: (focusedIds: readonly string[]) => void
   startupReservation?: StartupReservation
@@ -396,6 +409,8 @@ interface StartupReservation {
 interface ActiveTurn {
   engineRuntime?: EngineRuntime
   connectionId?: string
+  /** The isolated-analysis grant admitted for THIS turn (in-memory only). */
+  isolatedAnalysis?: IsolatedAnalysis
   parentLaunch?: ParentLaunch
   analysisPolicyKey?: string
   projectId?: string
@@ -440,9 +455,9 @@ interface ActiveTurn {
   citedIds: Set<string>
   /** User chose "proceed without memory" at the preview gate for this turn. */
   memoryDisabled?: boolean
-  /** Exact turn-only memory allowlist confirmed for this turn (preview or resume). */
-  memoryRestriction?: string[]
   memoryDeliveryAccepted?: boolean
+  /** Server-owned delivery resolution — invoked once on native prompt ingress. */
+  onMemoryDeliveryAccepted?: StartTurnArgs["onMemoryDeliveryAccepted"]
   /**
    * Snapshot of the memory ids injected for THIS turn, taken at engine boot.
    * Trace labels against this — a memory accepted mid-turn must not be
@@ -533,6 +548,8 @@ interface ClaudeSessionState {
    * updated after every delta append). null = memory off or non-skills mode.
    */
   memoryBaseline: import("./memory/injection").MemoryBaseline | null
+  /** Diff against the selected system append without claiming a prompt receipt. */
+  bootMemorySeed?: import("./memory/injection").MemoryBaseline
 }
 
 interface AgentCoordinatorArgs {
@@ -666,7 +683,7 @@ function assertClientRequestPayloadMatches(expectedDigest: string | undefined, a
 }
 
 interface DurableCaptureInput {
-  finished: Omit<PostTurnMemoryPassArgs, 'parentLaunch' | 'engineRuntime' | 'injectedMemories' | 'expectedUses'>
+  finished: Omit<PostTurnMemoryPassArgs, 'parentLaunch' | 'engineRuntime' | 'injectedMemories' | 'expectedUses' | 'isolatedAnalysis'>
   policyKey: string
   runtime?: { fingerprint: string; connectionId?: string; model: string }
 }
@@ -686,6 +703,8 @@ interface PostTurnMemoryPassArgs {
   /** Launch of the completed turn; detached passes must never use the next turn. */
   parentLaunch?: ParentLaunch
   engineRuntime?: EngineRuntime
+  /** The completed turn's isolated-analysis grant (in-memory only, never journaled). */
+  isolatedAnalysis?: IsolatedAnalysis
   analysisPolicyKey?: string
   memoryState?: TurnMemoryState
   chatId: string
@@ -1745,12 +1764,15 @@ export async function startClaudeSession(args: {
   const acceptedContexts = new Map<string, () => void>()
   const nativeStream = createClaudeHarnessStream(q, undefined, (toolUseId, origin) => {}, outboundOrigins, message => {
     hostCalls.observe(message)
-    const m = message as { type?: string; uuid?: string; user_message_uuid?: string; user_message_uuids?: string[]; session_id?: string }
-    const ids = m.type === 'user' ? [m.uuid] : m.type === 'result' ? [m.user_message_uuid, ...(m.user_message_uuids ?? [])] : []
-    for (const id of ids) {
-      if (!id) continue
-      const accepted = acceptedContexts.get(id)
-      if (accepted) { acceptedContexts.delete(id); accepted() }
+    const m = message as { type?: string; uuid?: string; subtype?: string; is_error?: boolean; origin?: { kind?: string }; parent_tool_use_id?: string | null }
+    if (!m.parent_tool_use_id && (!m.origin?.kind || m.origin.kind === 'human')) {
+      const ids = m.type === 'user' ? [m.uuid] : m.type === 'result' ? claudeResultPromptIds(message) ?? [] : []
+      for (const id of ids) {
+        if (!id) continue
+        const accepted = acceptedContexts.get(id)
+        acceptedContexts.delete(id)
+        if (m.type === 'user' || (m.subtype === 'success' && !m.is_error)) accepted?.()
+      }
     }
     return controls.observe(message)
   })
@@ -1830,7 +1852,7 @@ export async function startClaudeSession(args: {
     revokeHumanTurnReservation: (promptSeq) => {
       outboundOrigins.revokeHumanTurn(promptSeq)
       const id = hostPromptIds.get(promptSeq)
-      if (id) hostCalls.revoke(id)
+      if (id) { acceptedContexts.delete(id); hostCalls.revoke(id) }
     },
     discardHumanTurnReservations: (promptSeqs) => (
       outboundOrigins.discardHumanTurnReservations(promptSeqs)
@@ -1850,6 +1872,7 @@ export async function startClaudeSession(args: {
     supportedModels: async () => await q.supportedModels(),
     memoryPlan: plan,
     close: () => {
+      acceptedContexts.clear()
       hostCalls.close()
       controls.dispose()
       toolOriginResolver.clear()
@@ -1877,6 +1900,9 @@ interface PendingMemoryPreview {
   autoProceed?: boolean
   /** Local ACP engines: review UI only — no sidecars, planners or hidden passes. */
   reviewOnly?: boolean
+  /** The turn holds the user's isolated analysis grant: Start must echo the
+   * guidance it displayed so drift can never ship unchecked. */
+  isolatedAnalysis?: boolean
   assertCurrentView?: () => void
   proposalsId?: string
   transferId?: string
@@ -2113,26 +2139,34 @@ export class AgentCoordinator {
     this.now = args.now ?? Date.now
   }
 
-  private newMemoryBranch(args: Pick<StartTurnArgs, "chatId" | "provider" | "model" | "effort" | "serviceTier" | "engineRuntime">, purpose: string, parent?: string | null, parentLaunch?: ParentLaunch, completedTurn = false, turnId?: string) {
+  private newMemoryBranch(args: Pick<StartTurnArgs, "chatId" | "provider" | "model" | "effort" | "serviceTier" | "engineRuntime" | "isolatedAnalysis">, purpose: string, parent?: string | null, parentLaunch?: ParentLaunch, completedTurn = false, turnId?: string) {
     const chat = this.store.requireChat(args.chatId)
-    if (isLocalAcpProvider(args.provider)) throw new Error('Local ACP engines do not support memory branches')
+    // A local engine branch exists only through this turn's explicit
+    // isolated-analysis grant; the grant itself is re-verified live here so a
+    // revoked or changed setting can never start work.
+    if (isLocalAcpProvider(args.provider) && !args.isolatedAnalysis) throw new Error('Local ACP engines do not support memory branches')
+    args.isolatedAnalysis?.assertCurrent()
     if (this.isEngineStartBlocked(args.chatId) || chat.memoryDisabled || !this.getMemorySettings().enabled) throw new Error('Memory branch is no longer enabled')
     const project = this.store.getProject(chat.projectId)
     if (!project) throw new Error("Memory branch project is unavailable")
-    const runtime = args.engineRuntime ?? (completedTurn ? undefined : this.sessionRuntimes.get(args.chatId))
-    const parentSessionToken = parent === undefined ? chat.pendingForkSessionToken ?? chat.sessionToken : parent
+    const isolated = Boolean(args.isolatedAnalysis)
+    const runtime = isolated ? undefined : args.engineRuntime ?? (completedTurn ? undefined : this.sessionRuntimes.get(args.chatId))
+    const parentSessionToken = isolated ? null : parent === undefined ? chat.pendingForkSessionToken ?? chat.sessionToken : parent
     const branch = this.createMemoryBranchFn({
       provider: args.provider,
       parentSessionToken,
       localPath: project.localPath,
-      model: runtime?.model ?? args.model,
+      model: isolated ? args.isolatedAnalysis!.target.model : runtime?.model ?? args.model,
       effort: args.effort,
       serviceTier: args.serviceTier,
-      subprocessEnv: runtime?.env,
+      // The isolated transport never receives the native session: no parent
+      // launch, runtime, env or session token — only the analysis grant.
+      subprocessEnv: isolated ? undefined : runtime?.env,
       runtime,
+      isolatedAnalysis: args.isolatedAnalysis,
       purpose,
       // A completion snapshot also disambiguates successive models on one token.
-      parentLaunch: parentLaunch ?? (completedTurn ? undefined : this.sessionLaunches.get(`${args.provider}:${parentSessionToken}`) ?? this.parentLaunches.get(args.chatId)),
+      parentLaunch: isolated ? undefined : parentLaunch ?? (completedTurn ? undefined : this.sessionLaunches.get(`${args.provider}:${parentSessionToken}`) ?? this.parentLaunches.get(args.chatId)),
       onRequest: observation => {
         this.memory?.logger.event({ type: 'memory.latency', sessionId: args.chatId, turnId,
           stage: purpose, segment: 'branch_request', branchId: observation.branchId, durationMs: observation.durationMs,
@@ -2145,7 +2179,9 @@ export class AgentCoordinator {
     let branchDisposed = false
     // These isolated conversations cannot fork the parent. Seed each one
     // once, even if it first becomes eligible after an earlier review.
-    let needsDigest = args.provider === "antigravity" && !completedTurn
+    // The isolated local-analysis transport gets the same bounded digest for
+    // its working-memory preparation; audits of a finished turn get none.
+    let needsDigest = (args.provider === "antigravity" || isolated) && !completedTurn
     const tracked: MemoryBranch = {
       get id() { return branch.id },
       get mode() { return branch.mode },
@@ -2344,6 +2380,16 @@ export class AgentCoordinator {
     this.turnPayAttention.delete(chatId)
   }
 
+  // Consumes this turn's enforcement and resolves the delivery callback — only
+  // on verified native ingress, never on submission or a queued enqueue.
+  private acceptTurnMemory(active: ActiveTurn) {
+    if (this.activeTurns.get(active.chatId) !== active || active.cancelRequested || active.memoryDeliveryAccepted) return
+    active.memoryDeliveryAccepted = true
+    this.turnPayAttention.delete(active.chatId)
+    active.onMemoryDeliveryAccepted?.([...active.injectedIds])
+    active.onMemoryDeliveryAccepted = undefined
+  }
+
   private async refreshTransferAfterCandidateReview(args: StartTurnArgs, turnNumber: number) {
     if (!this.memoryBranches || !this.memoryTransferDetect) return false
     const chat = this.store.requireChat(args.chatId)
@@ -2480,6 +2526,10 @@ export class AgentCoordinator {
       if (command.decision === 'go_on' && this.memory) {
         const chat = this.store.requireChat(command.chatId)
         effectiveIds = normalizeMemorySelection({ memory: this.memory, projectId: chat.projectId, chatId: command.chatId, selectedIds: effectiveIds })
+        // Legacy every_turn previews have no assertCurrentView — the async
+        // planning above is a window for mid-await edits; revalidate the
+        // approved selection against the store before it can ship.
+        this.assertPreviewSelectionCurrent(pending, effectiveIds)
         if (auto && (pending.reviewOnly
           ? effectiveIds.length > 0
           : memoryConfirmationReasons(
@@ -2489,6 +2539,25 @@ export class AgentCoordinator {
             this.memory.fileDrift,
             this.memory.store,
           ).length)) throw new Error("Working memory needs confirmation.")
+      }
+
+      if (command.decision === "go_on" && !auto && (pending.isolatedAnalysis || command.expectedUses !== undefined)) {
+        // The grant pins guidance to the text the user actually confirmed: the
+        // client echoes the displayed selection and uses; any drift asks for
+        // another review. Legacy callers without an echo skip this entirely.
+        const requested = new Set(requestedIds)
+        if (requested.size !== requestedIds.length
+          || requested.size !== effectiveIds.length
+          || effectiveIds.some(id => !requested.has(id))) {
+          throw new Error("Working memory changed during review. Reopen preparation to review the updated items.")
+        }
+        const shown = new Map(command.expectedUses?.map(({ id, expectedUse }) => [id, expectedUse]))
+        if (shown.size !== (command.expectedUses?.length ?? 0)
+          || shown.size !== authoritativeExpectedUses.length
+          || (!pending.reviewOnly && authoritativeExpectedUses.length !== effectiveIds.length)
+          || authoritativeExpectedUses.some(use => shown.get(use.id) !== use.expectedUse)) {
+          throw new Error("Working memory guidance changed. Review the latest suggestions before starting.")
+        }
       }
 
       claim.submitted = true
@@ -2552,9 +2621,12 @@ export class AgentCoordinator {
     if (this.pendingPreviews.get(input.chatId) !== pending) throw new Error("Working-memory preview changed during revision")
     pending.assertCurrentView?.()
     const result = parseWorkingMemoryBranchResult(raw, branchInput)
-    for (const use of result.expectedUses) pending.expectedUseById.set(use.id, use.expectedUse)
+    // Cap before display AND storage in one pass — the receipt must equal
+    // what the card showed, byte for byte (same discipline as resolveExpectedUses).
+    const expectedUses = result.expectedUses.map(({ id, expectedUse }) => ({ id, expectedUse: expectedUse.slice(0, 220).trimEnd() }))
+    for (const use of expectedUses) pending.expectedUseById.set(use.id, use.expectedUse)
     for (const item of result.relevant) (pending.proposedIds ??= new Set()).add(item.id)
-    return { selectedIds: result.relevant.map(item => item.id), reply: typeof raw.reply === "string" ? raw.reply : "Updated working memory for this task." }
+    return { selectedIds: result.relevant.map(item => item.id), reply: typeof raw.reply === "string" ? raw.reply : "Updated working memory for this task.", expectedUses }
   }
 
   /** Return to Step 1 or Step 2 while the engine is still parked at preview. */
@@ -2952,10 +3024,12 @@ export class AgentCoordinator {
    */
   private autoApplyProposals(
     proposals: MemoryItem[],
-    args: { chatId: string; turnNumber?: number; memoryState?: TurnMemoryState },
+    args: { chatId: string; turnNumber?: number; memoryState?: TurnMemoryState; engine?: string },
   ): Set<string> {
     const applied = new Set<string>()
-    if (!this.memory) return applied
+    // Local ACP engines never auto-apply — every memory change waits for the
+    // explicit review card regardless of the stored delegation mode.
+    if (!this.memory || (args.engine !== undefined && isLocalAcpProvider(args.engine))) return applied
     const memoryState = args.memoryState ?? resolveTurnMemoryState(this.getMemorySettings(), this.store.requireChat(args.chatId).memoryDisabled)
     if (!memoryState.learnActive) return applied
     const mode = this.memory.store.getKv<{ mode?: string }>("evolution_policy")?.mode ?? "ask"
@@ -3071,10 +3145,11 @@ export class AgentCoordinator {
     // awaits have already allowed a successor to enter activeTurns.
     args.engineRuntime ??= active.engineRuntime
     args.parentLaunch ??= active.parentLaunch
+    args.isolatedAnalysis = active.isolatedAnalysis
     args.analysisPolicyKey ??= active.analysisPolicyKey
     args.projectId = active.projectId
+    args.injectedMemories = active.memoryPlan?.injectedMemories.map(item => ({ ...item })) ?? []
     if (this.memoryBranches) {
-      args.injectedMemories = active.memoryPlan?.injectedMemories.map(item => ({ ...item }))
       args.expectedUses = active.expectedUses
       args.model = active.model
       args.effort = active.effort
@@ -3148,7 +3223,8 @@ export class AgentCoordinator {
     if (!this.captureQueue || !this.capture?.buildBranchPrompt || !this.capture.captureFromBranch
       || args.memoryState?.control !== 'auto' || !args.memoryState.memoryActive
       || !args.memoryState.learnActive || args.memoryDisabled || this.isEngineStartBlocked(args.chatId)) return
-    const { parentLaunch, engineRuntime, injectedMemories, expectedUses, ...finished } = args
+    const { parentLaunch, engineRuntime, injectedMemories, expectedUses, isolatedAnalysis, ...finished } = args
+    void isolatedAnalysis
     const runtime = engineRuntime ? { fingerprint: captureRuntimeFingerprint(engineRuntime), connectionId: engineRuntime.connectionId, model: engineRuntime.model } : undefined
     const enqueued = this.captureQueue.enqueue({ chatId: args.chatId, turnId: args.turnId, projectId: args.projectId, turnNumber: args.turnNumber ?? 0 }, { finished, policyKey: this.memoryPolicyKey(), runtime })
     this.memory?.logger.event({ type: 'memory.scheduling', sessionId: args.chatId, turnId: args.turnId, stage: 'automatic-capture', ...enqueued })
@@ -3273,8 +3349,8 @@ export class AgentCoordinator {
     args: PostTurnMemoryPassArgs,
   ) {
     // Local ACP providers are review-only: no capture, branch, trace or audit
-    // passes ever run for them, including this post-turn path.
-    if (isLocalAcpProvider(args.engine)) return
+    // passes ever run for them without this turn's isolated-analysis grant.
+    if (isLocalAcpProvider(args.engine) && !(this.memoryBranches && args.isolatedAnalysis)) return
     if (args.memoryState?.memoryActive === false || !this.memory || (!args.userText.trim() && !args.assistantText.trim())) {
       return
     }
@@ -3285,6 +3361,9 @@ export class AgentCoordinator {
     // during the turn and never wait on either). Each pass keeps its own
     // error containment.
     const capturePass = async (): Promise<void> => {
+      // No automatic capture ever runs for a local engine — not even one that
+      // holds this turn's isolated-analysis grant.
+      if (isLocalAcpProvider(args.engine)) return
       // Review C stays pre-turn. Automatic C learns from this finished turn
       // independently of both the next turn and the concurrent audit.
       if (this.memoryBranches) {
@@ -3343,14 +3422,10 @@ export class AgentCoordinator {
       // pending skeleton stays quiet until a terminal verdict finds a violation.
       const automatic = args.memoryState?.control === "auto"
       try {
-        // "Used" = everything in play this turn: the BOOT-TIME injected
-        // snapshot plus any extra memories the model cited (e.g. pulled in via
-        // search_memory). Memories accepted mid-turn are not in play.
-        const usedIds = [...new Set([...args.injectedIds, ...args.citedIds])]
-        const injectedById = new Map((args.injectedMemories ?? []).map(item => [item.id, item]))
-        const usedMemories = usedIds
-          .map((id) => injectedById.get(id) ?? this.memory!.store.getById(id))
-          .filter((m): m is MemoryItem => Boolean(m && m.status === "active"))
+        // "Used" = the BOOT-TIME injected snapshot. Inline carryover citations
+        // remain telemetry, never permission to expand the audit or reread a
+        // new version.
+        const usedMemories = args.injectedMemories ?? []
         if (usedMemories.length) {
           // Publish the pending card before the bounded audit request; its
           // final entry for the same turn supersedes it at hydration.
@@ -3368,7 +3443,7 @@ export class AgentCoordinator {
           if (this.memoryBranches) {
             const provider = args.engine as AgentProvider
             const settings = { ...this.getProviderSettings(provider, { model: args.model, effort: args.effort }), serviceTier: args.serviceTier }
-            const branch = this.newMemoryBranch({ chatId: args.chatId, provider, ...settings, engineRuntime: args.engineRuntime }, "audit", args.sessionToken ?? args.claudeSessionToken ?? null, args.parentLaunch, true, args.turnId)
+            const branch = this.newMemoryBranch({ chatId: args.chatId, provider, ...settings, engineRuntime: args.engineRuntime, isolatedAnalysis: args.isolatedAnalysis }, "audit", args.sessionToken ?? args.claudeSessionToken ?? null, args.parentLaunch, true, args.turnId)
             const auditInput = { usedMemories, corrections, assistantText: args.assistantText, executionText: args.executionText, executionTools: args.executionTools, task: args.userText, expectedUses: args.expectedUses }
             try {
               const raw = await branch.ask(buildAuditBranchPrompt(auditInput), { schema: memoryStageSchema("audit") })
@@ -3383,7 +3458,9 @@ export class AgentCoordinator {
                 ].join("\n\n"), { schema: memoryStageSchema("audit"), budget: { maxTurns: 2, maxToolCalls: 0 } })
                 outcome = parseAuditBranchResult(repaired, auditInput)
               }
-              tracedVia = "fork"
+              // An isolated analysis call is independent of the engine session —
+              // never logged as a fork of it.
+              tracedVia = args.isolatedAnalysis ? "sidecar" : "fork"
             } finally { branch.dispose() }
           }
           if (
@@ -3477,7 +3554,7 @@ export class AgentCoordinator {
             // proposal — surfaced through the same review lane as capture
             // candidates. In Ask mode the user ratifies; in delegating/Auto
             // mode the proposal applies immediately with a revert handle.
-            if (this.memoryRevision && args.memoryState?.learnActive !== false) {
+            if (this.memoryRevision && args.memoryState?.learnActive !== false && !isLocalAcpProvider(args.engine)) {
               try {
                 const proposals = await this.memoryRevision.scanAndPropose({
                   sessionId: args.chatId,
@@ -3533,34 +3610,8 @@ export class AgentCoordinator {
             })
             this.emitStateChange(args.chatId)
           }
-        } else if (usedIds.length) {
-          await this.store.appendMessage(
-            args.chatId,
-            timestamped({
-              kind: "memory_trace",
-              hidden: automatic,
-              turn: args.turnNumber,
-              status: "discarded",
-              labels: [],
-              dropped: usedIds.length,
-            })
-          )
-          this.memory!.logger.event({
-            type: "memory.trace",
-            sessionId: args.chatId,
-            engine: args.engine,
-            turn: args.turnNumber,
-            status: "discarded",
-            stage: "cas",
-            labels: [],
-            dropped: usedIds.length,
-          })
-          this.emitStateChange(args.chatId)
         } else {
-          // Nothing was in play this turn (zero injected, zero cited). That is
-          // still a terminal the transcript must record: without it the chat
-          // shows no audit at all and the Memory Record's turn row waits as
-          // "running…" forever (2026-08-19 evening revision).
+          // An empty selection still needs a terminal entry in Memory Record.
           await this.store.appendMessage(
             args.chatId,
             timestamped({
@@ -3701,7 +3752,7 @@ export class AgentCoordinator {
   private readonly stableToolSchemas: NonNullable<AgentCoordinatorArgs["stableToolSchemas"]>
   private readonly contextBaselines = new Map<string, ContextBaseline>()
   private readonly contextGenerations = new Map<string, number>()
-  private readonly contextEpochs = new Map<string, { session: string; epoch: number }>()
+  private readonly contextEpochs = new Map<string, { session: string; instance: string; epoch: number }>()
   private readonly commandRegistry = new CommandRegistry(chatId => this.emitStateChange(chatId))
   private readonly commandPreparations = new Map<string, CommandPreparation>()
   private readonly commandSelections = new Map<string, RuntimeCommandSelection>()
@@ -3735,9 +3786,7 @@ export class AgentCoordinator {
           home: runtime?.env.HOME, claude: runtime?.env.CLAUDE_CONFIG_DIR, codex: runtime?.env.CODEX_HOME, xdg: runtime?.env.XDG_CONFIG_HOME }),
         workspace: project.localPath, mode: contextIdentity({ selection, planMode: selection?.planMode ?? chat.planMode, model: runtime?.model, connection: runtime?.connectionId, memoryDisabled: chat.memoryDisabled }) },
       native, busy: () => this.idleCloseBlocked(chatId),
-      restoreText: () => this.prepareCurrentContext(chatId, { nativeSession: native.session, nativeInstance: native.instance, version: native.version }).text,
-      contextAccepted: () => this.prepareCurrentContext(chatId, { nativeSession: native.session, nativeInstance: native.instance, version: native.version }).accepted(),
-      invalidateContext: () => this.invalidateNativeContext(chatId),
+      ...this.commandContextHooks(chatId, native),
       submit: (entry, args, hostClientId, submission) => {
         const sendCommand: Extract<ClientCommand, { type: 'chat.send' }> = {
           type: 'chat.send',
@@ -3951,6 +4000,9 @@ export class AgentCoordinator {
       const session = await this.startClaudeTurn({ engineRuntime: runtime, chatId, localPath: project.localPath, model: settings.model,
         effort: settings.effort, planMode: settings.planMode, sessionToken, forkSession: Boolean(chat.pendingForkSessionToken),
         projectId: chat.projectId, memoryEnabled, learnEnabled: memoryState.learnActive,
+        // A prewarmed command session bakes an empty selection; the first
+        // confirmed turn delivers its full selection as a delta.
+        restrictMemoryIds: [],
         signal, onToolRequest: async () => ({ cancelled: true }),
         executionControl: { permissionMode: policy.engine === 'claude' ? policy.permissionMode : 'default', isCurrent,
           canUseMemory: () => false, approve: async () => false, onToolRequest: async () => ({ cancelled: true }), onApplied: () => applied() },
@@ -3991,7 +4043,9 @@ export class AgentCoordinator {
     }
     signal.throwIfAborted()
     if (!isCurrent()) throw new Error('Stale command preparation')
-    if (preparedToken) {
+    // A new Codex thread has no forkable rollout until it receives a turn.
+    // Keep it warm in the manager; startTurn publishes the live thread token.
+    if (preparedToken && (selection.provider !== 'codex' || sessionToken)) {
       await this.store.setSessionToken(chatId, preparedToken)
       if (chat.pendingForkSessionToken) await this.store.setPendingForkSessionToken(chatId, null)
     }
@@ -4015,22 +4069,81 @@ export class AgentCoordinator {
 
   async cancelCommand(chatId: string, operationId: string) { await this.commandRegistry.cancel(chatId, operationId) }
 
+  // A /compact restore may only resend memory the native thread provably
+  // accepted before compaction — the live pool is never a fallback source.
+  private commandContextHooks(chatId: string, native: NativeCommandRuntime) {
+    let versions = new Map<string, number>()
+    let pending: PreparedNativeContext | undefined
+    let committed = false
+    return {
+      invalidateContext: () => {
+        const last = this.contextBaselines.get(chatId)
+        const owner = this.contextEpochs.get(chatId)
+        // Claude can use its instance id before the first session id is reported.
+        const owns = last && owner && owner.epoch === last.epoch && owner.instance === native.instance
+          && (last.nativeSession === native.session || last.nativeSession === native.instance)
+        versions = new Map(owns ? last.view.memories.map(m => [m.id, m.version] as const) : [])
+        pending = undefined
+        committed = false
+        this.invalidateNativeContext(chatId)
+      },
+      restoreText: () => {
+        const chat = this.store.requireChat(chatId)
+        const disabled = chat.memoryDisabled || !this.getMemorySettings().enabled
+        const plan = this.memory && !disabled && versions.size
+          ? planMemoryInjection({ memory: this.memory, projectId: chat.projectId, chatId, restrictToIds: [...versions.keys()] })
+          : null
+        if (plan?.injectedMemories.some(m => versions.get(m.id) !== m.version)) {
+          throw new Error('Previously accepted memory changed before context restoration')
+        }
+        const current = this.prepareCurrentContext(chatId,
+          { nativeSession: native.session, nativeInstance: native.instance, version: native.version },
+          { plan, disabled, memoryPayload: 'inline', onAccepted: () => {
+            committed = true
+            // An acknowledged inline restore reseeds the owning session's delta
+            // baseline — only when it already holds a confirmed baseline,
+            // never an unconfirmed seed.
+            const session = this.claudeSessions.get(chatId)
+            if (session && !session.retired && session.session.commandRuntime?.instance === native.instance && session.memoryBaseline) {
+              session.memoryBaseline = plan?.baseline ?? new Map()
+            }
+          } })
+        // Registry requests text again to detect drift; keep the callback for what was actually sent.
+        pending ??= current
+        return current.text
+      },
+      contextAccepted: (text: string) => {
+        if (!pending || pending.text !== text) throw new Error('Context restoration no longer current')
+        pending.accepted()
+        pending = undefined
+        versions.clear()
+        if (!committed) throw new Error('Context restoration invalidated before acknowledgement')
+      },
+    }
+  }
+
   private invalidateNativeContext(chatId: string) {
     this.contextGenerations.set(chatId, (this.contextGenerations.get(chatId) ?? 0) + 1)
     this.contextBaselines.delete(chatId)
     const session = this.claudeSessions.get(chatId)
-    if (session?.memoryBaseline) session.memoryBaseline = new Map()
+    if (session && (session.memoryBaseline || session.bootMemorySeed)) {
+      session.memoryBaseline = new Map()
+      session.bootMemorySeed = undefined
+    }
   }
 
   /** Build against the admitted memory view; compilation alone never advances native delivery. */
   private prepareCurrentContext(chatId: string, target: NativeContextTarget, options: {
-    plan?: MemoryInjectionPlan | null; disabled?: boolean; tools?: readonly StableToolSchema[]
-  } = {}): PreparedNativeContext {
+    plan: MemoryInjectionPlan | null
+    /** 'separate' ships projected upserts; 'inline' restores the full bodies. */
+    memoryPayload?: 'inline' | 'separate'
+    disabled?: boolean; tools?: readonly StableToolSchema[]
+    /** Fires only when this compile's own baseline is actually accepted. */
+    onAccepted?: () => void
+  }): PreparedNativeContext {
     const chat = this.store.requireChat(chatId)
-    const restriction = this.turnMemoryRestriction.get(chatId)
     const disabled = options.disabled ?? (chat.memoryDisabled || !this.getMemorySettings().enabled)
-    const plan = options.plan !== undefined ? options.plan : this.memory && !disabled
-      ? planMemoryInjection({ memory: this.memory, projectId: chat.projectId, chatId, restrictToIds: restriction }) : null
+    const plan = options.plan
     const memories = disabled ? [] : (plan?.injectedMemories ?? []).map(m => ({ id: m.id, version: m.version, content: m.content, scope: m.scope,
       semantics: { signature: plan?.view.signatures[m.id], hasDetail: Boolean(m.detail), type: m.type } }))
     const launch = this.parentLaunches.get(chatId)
@@ -4056,18 +4169,24 @@ export class AgentCoordinator {
     const generation = this.contextGenerations.get(chatId) ?? 0
     const previous = this.contextBaselines.get(chatId)
     const oldEpoch = this.contextEpochs.get(chatId)
-    const epoch = oldEpoch?.session === target.nativeSession ? oldEpoch.epoch : (oldEpoch?.epoch ?? -1) + 1
-    this.contextEpochs.set(chatId, { session: target.nativeSession, epoch })
+    const same = oldEpoch?.session === target.nativeSession && oldEpoch.instance === target.nativeInstance
+    const epoch = same ? oldEpoch.epoch : (oldEpoch?.epoch ?? -1) + 1
+    this.contextEpochs.set(chatId, { session: target.nativeSession, instance: target.nativeInstance, epoch })
     // A different native thread starts with a full view. It may be a fork/resume: do not assert history erasure.
-    const baseline = previous?.nativeSession === target.nativeSession ? previous : undefined
+    const baseline = previous?.epoch === epoch && previous.nativeSession === target.nativeSession ? previous : undefined
     const compiled = compileContext({ epoch, nativeSession: target.nativeSession, runtimeIdentity,
       capabilityRevision: contextIdentity(tools), policyRevision: policy?.effectiveRevision ?? 0, tools,
+      // Every normal route supplies a plan (even null) — the wire references
+      // ids/revisions only; a standalone restore has no memory channel and
+      // still ships full upserts.
+      memoryPayload: options.memoryPayload ?? 'separate',
       view: { revision: disabled ? contextIdentity({ disabled: true }) : plan?.view.revision ?? contextIdentity([]),
         selectionRevision: contextIdentity(memories.map(m => m.id)), memories } }, baseline)
     return { text: renderCompiledContext(compiled, !baseline), accepted: () => {
       // A stale native receipt cannot overwrite a newer accepted baseline or a compact invalidation.
-      if ((this.contextGenerations.get(chatId) ?? 0) === generation && this.contextBaselines.get(chatId) === previous && this.contextEpochs.get(chatId)?.session === target.nativeSession) {
+      if ((this.contextGenerations.get(chatId) ?? 0) === generation && this.contextBaselines.get(chatId) === previous && this.contextEpochs.get(chatId)?.epoch === epoch) {
         this.contextBaselines.set(chatId, compiled.nextBaseline)
+        options.onAccepted?.()
       }
     } }
   }
@@ -4243,18 +4362,17 @@ export class AgentCoordinator {
     this.onStateChange(chatId, options)
   }
 
-  private refreshClaudeModelCatalog(session: ClaudeSessionHandle) {
+  private refreshClaudeModelCatalog(owner: ClaudeSessionState, preparation?: AbortSignal) {
+    const session = owner.session
     if (!session.supportedModels) return
-    void session.supportedModels()
-      .then((models) => {
-        if (applyClaudeSdkModels(models)) {
-          this.emitStateChange(undefined, { immediate: true })
-        }
-      })
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : String(error)
-        this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
-      })
+    const current = () => !preparation?.aborted && !owner.retired && this.claudeSessions.get(owner.chatId) === owner
+    void session.supportedModels().then(models => {
+      if (current() && applyClaudeSdkModels(models)) this.emitStateChange(undefined, { immediate: true })
+    }).catch(error => {
+      if (!current()) return
+      const message = error instanceof Error ? error.message : String(error)
+      this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
+    })
   }
 
   getActiveTurnProfile(chatId: string): SendToStartingProfile | null {
@@ -4849,9 +4967,17 @@ export class AgentCoordinator {
     if (isLocalAcpProvider(args.provider)) {
       // Local ACP engines are review-only: the same existing gate shows the
       // confirmed selection, but nothing learns, branches or hides passes.
-      const enabled = args.memoryState.memoryActive && Boolean(this.memory && this.memoryPreview && args.memoryPreviewSettings.enabled && args.appendUserPrompt && !args.resume)
-      args.memoryState = { control: "review", memoryActive: enabled, learnActive: false }
+      // The single opt-in exception is the isolated, tool-free analysis model
+      // the user explicitly chose — an in-memory grant resolved per turn and
+      // re-verified at every call. A resumed run never picks up a new grant.
+      const enabled = args.memoryState.memoryActive && Boolean(this.memory && this.memoryPreview && args.memoryPreviewSettings.enabled && args.appendUserPrompt)
+      // A resumed turn keeps only the grant its saved recovery evidence names
+      // (set by resumeInterrupted); it never picks up a newly configured one.
+      args.isolatedAnalysis = enabled && this.memoryBranches ? (args.resume ? args.isolatedAnalysis : isolatedAnalysisFor(args.provider)) : undefined
+      args.memoryState = { control: "review", memoryActive: enabled, learnActive: Boolean(args.isolatedAnalysis) && args.memoryState.learnActive }
       args.memoryPreviewSettings = { ...args.memoryPreviewSettings, confirmationMode: "every_turn", autoProceedWhenEmpty: true }
+    } else {
+      args.isolatedAnalysis = undefined
     }
     if (this.activeTurns.has(args.chatId) || this.hasPendingPreviewActivity(args.chatId) || this.startingChats.has(args.chatId)) {
       throw new Error("Chat is already running")
@@ -4868,9 +4994,8 @@ export class AgentCoordinator {
     } else {
       this.turnMemoryRestriction.delete(args.chatId)
     }
-    // A review planner's task-specific guidance belongs to its own turn. Auto
-    // starts from the index; interrupt recovery retains its existing context.
-    if (args.memoryState.control === "auto" && !args.resume) this.turnExpectedUses.delete(args.chatId)
+    // A resume carries its own frozen guidance, never another turn's planner cache.
+    this.turnExpectedUses.delete(args.chatId)
     let reservationHandedOff = false
     let admissionFailed = false
     let newlyAppendedPrompt = false
@@ -5207,7 +5332,14 @@ export class AgentCoordinator {
         : await captureTask
       if (captureOutcome.kind === "error") {
         const error = captureOutcome.error
-        if (this.memoryBranches) throw error
+        if (this.memoryBranches) {
+          // Stop Transfer before this rejection releases its presentation barrier.
+          // Only the outer preparation finally resolves the cancellation's settled promise.
+          void prep?.cancellation.cancelAndWait()
+          await this.store.appendMessage(args.chatId, timestamped({ kind: "memory_proposals_decision", proposalsId, decision: "failed" }))
+          this.emitStateChange(args.chatId, { immediate: true })
+          throw error
+        }
         this.reportBackgroundError?.(
           `[memory-proposals] chat ${args.chatId} turn ${ctx.turnNumber}: ${error instanceof Error ? error.message : String(error)}`,
         )
@@ -5660,9 +5792,10 @@ export class AgentCoordinator {
     // settles. Progress arriving earlier buffers and flushes on settle.
     let stepOneDone = false
     const stepOneGate = (stepOneSettled ?? Promise.resolve())
-      .catch(() => {})
       .then(() => {
         stepOneDone = true
+      }, () => {
+        void cancellation.cancelAndWait()
       })
     // Serialize every transcript append for this gate — the shell and the
     // streamed results must land in order whatever async path produced them.
@@ -5703,6 +5836,15 @@ export class AgentCoordinator {
         await enqueue({ kind: "memory_transfer_decision", transferId, decision: "cancelled" })
       }
       return { decision: "cancelled" as const, transferId }
+    }
+    // A native-branch failure must never read as an empty scan: settle the
+    // visible shell as failed and rethrow, unless Stop already owned it.
+    const failScan = async (error: unknown) => {
+      if (cancelRequested()) return settleCancelledScan()
+      if (shellPublished) {
+        await enqueue({ kind: "memory_transfer_decision", transferId, decision: "failed" })
+      }
+      throw error
     }
 
     const maybePublishShell = () => {
@@ -5817,13 +5959,17 @@ export class AgentCoordinator {
     // Stop landed while the search ran: settle the visible shell before
     // unwinding. PEEK — never consume: the Step 1 coroutine beside us needs
     // the same flag; the caller's finally clears it.
-    if (this.cancelledDuringPreview.has(args.chatId)) return settleCancelledScan()
+    if (this.cancelledDuringPreview.has(args.chatId) || cancelRequested()) return settleCancelledScan()
 
     if (this.memoryBranches) {
-      const request = this.memoryTransferDetect!.buildTaskBranchPrompt!(taskCtx)
-      const updated = await this.continueMemoryBranch(args.chatId, "transfer", "Candidate review", request.dependencyKey, request)
-      result = await this.memoryTransferDetect!.materializeTaskFromBranch!(taskCtx, updated.raw, updated.dependencyKey)
-      if (!result) throw new Error("Memory transfer dependencies changed during review; prepare this turn again")
+      try {
+        const request = this.memoryTransferDetect!.buildTaskBranchPrompt!(taskCtx)
+        const updated = await this.continueMemoryBranch(args.chatId, "transfer", "Candidate review", request.dependencyKey, request)
+        result = await this.memoryTransferDetect!.materializeTaskFromBranch!(taskCtx, updated.raw, updated.dependencyKey)
+        if (!result) throw new Error("Memory transfer dependencies changed during review; prepare this turn again")
+      } catch (error) {
+        return failScan(error)
+      }
     }
 
     // Candidate and Transfer relevance ran in parallel. Candidate decisions
@@ -5863,6 +6009,7 @@ export class AgentCoordinator {
         taskFinished = true
       } catch (error) {
         taskFinished = true
+        if (this.memoryBranches) return failScan(error)
         this.reportBackgroundError?.(
           `[memory-transfer-landing-refresh] chat ${args.chatId} turn ${ctx.turnNumber}: ${error instanceof Error ? error.message : String(error)}`,
         )
@@ -6416,7 +6563,7 @@ export class AgentCoordinator {
     const fromRelevance = new Map(
       relevant
         .filter((item) => typeof item.expectedUse === "string" && item.expectedUse.trim())
-        .map((item) => [item.id, item.expectedUse!.trim().slice(0, 220)]),
+        .map((item) => [item.id, item.expectedUse!.trim().slice(0, 220).trimEnd()]),
     )
     const missing = selectedIds.filter((id) => !fromRelevance.has(id))
     const planned = missing.length ? await this.planExpectedMemoryUses(task, memories, missing) : []
@@ -6449,6 +6596,18 @@ export class AgentCoordinator {
     }))
   }
 
+  // Selected items must still match the snapshots the user approved — only
+  // the approved ids are checked; unrelated late arrivals don't invalidate.
+  private assertPreviewSelectionCurrent(pending: PendingMemoryPreview, selected: readonly string[]) {
+    for (const id of selected) {
+      const snapshot = pending.memories.find(item => item.id === id)
+      const current = this.memory?.store.getById(id)
+      if (!snapshot || !current || current.status !== "active" || current.version !== snapshot.version || current.content !== snapshot.content || current.detail !== snapshot.detail) {
+        throw new Error("Working memory changed during review. Reopen preparation to review the updated items.")
+      }
+    }
+  }
+
   private async ensurePendingPreviewExpectedUses(
     pending: PendingMemoryPreview,
     selectedIds: string[],
@@ -6456,15 +6615,7 @@ export class AgentCoordinator {
     pending.assertCurrentView?.()
     const allowed = new Set(pending.memoryIds)
     const selected = [...new Set(selectedIds)].filter((id) => allowed.has(id))
-    if (this.memoryBranches || pending.reviewOnly) {
-      for (const id of selected) {
-        const snapshot = pending.memories.find(item => item.id === id)
-        const current = this.memory?.store.getById(id)
-        if (!snapshot || !current || current.status !== "active" || current.version !== snapshot.version || current.content !== snapshot.content || current.detail !== snapshot.detail) {
-          throw new Error("Working memory changed during review. Reopen preparation to review the updated items.")
-        }
-      }
-    }
+    this.assertPreviewSelectionCurrent(pending, selected)
     // Review-only previews carry no expected-use planner, sidecar or hidden call.
     if (pending.reviewOnly) {
       pending.assertCurrentView?.()
@@ -6489,9 +6640,11 @@ export class AgentCoordinator {
       const plannedById = new Map(
         planned
           .filter((use) => missing.includes(use.id) && typeof use.expectedUse === "string" && use.expectedUse.trim())
-          .map((use) => [use.id, use.expectedUse.trim().slice(0, 220)]),
+          .map((use) => [use.id, use.expectedUse.trim().slice(0, 220).trimEnd()]),
       )
       for (const id of missing) {
+        // A revision that landed while the planner awaited owns the value.
+        if (pending.expectedUseById.has(id)) continue
         const memory = pending.memories.find((item) => item.id === id)
         if (!memory) continue
         pending.expectedUseById.set(
@@ -6570,7 +6723,9 @@ export class AgentCoordinator {
     const previewSettings = args.memoryPreviewSettings!
     const memoryIds = ctx.injected.map((memory) => memory.id)
     const attentionIds = (this.turnPayAttention.get(args.chatId) ?? []).map((e) => e.id).filter((id) => memoryIds.includes(id))
-    const reviewOnly = isLocalAcpProvider(args.provider)
+    // A local engine stays manual-selection-only unless THIS turn was granted
+    // the user's isolated analysis model.
+    const reviewOnly = isLocalAcpProvider(args.provider) && !args.isolatedAnalysis
     const willAssessRelevance = !reviewOnly && (this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0
 
     this.turnExpectedUses.delete(args.chatId)
@@ -6587,6 +6742,7 @@ export class AgentCoordinator {
       confirmationMode: previewSettings.confirmationMode,
       proposedIds: new Set(willAssessRelevance ? [] : memoryIds),
       reviewOnly,
+      isolatedAnalysis: Boolean(args.isolatedAnalysis),
       assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" || reviewOnly ? this.memoryViewGuard(args, true) : undefined,
       proposalsId: input.proposalsId,
       transferId: input.transferId,
@@ -6636,6 +6792,8 @@ export class AgentCoordinator {
         revision,
         memories: ctx.injected.map((memory) => ({ id: memory.id, content: memory.content, scope: memory.scope })),
         relevancePending: willAssessRelevance,
+        ...(reviewOnly ? { reviewOnly: true } : {}),
+        ...(args.isolatedAnalysis ? { analysisModel: args.isolatedAnalysis.target.model } : {}),
         ...(attentionIds.length ? { attentionIds } : {}),
       }),
     )
@@ -6844,8 +7002,10 @@ export class AgentCoordinator {
         // Pay-attention carryover (redesign 2026-08-07, 4.3.4 follow-up ①):
         // ids the user flagged on the last audit seed this turn's injected
         // list and ride the boot reminder. Consumed once.
+        const reviewOnly = isLocalAcpProvider(args.provider) && !args.isolatedAnalysis
         const attentionKey = `pay_attention:${args.chatId}`
-        const queuedAttention = this.memory!.store.getKv<Array<string | { id: string; quote?: string }>>(attentionKey)
+        // A revoked analysis grant cannot mark a manual-only selection as enforced or consume its queue.
+        const queuedAttention = reviewOnly ? undefined : this.memory!.store.getKv<Array<string | { id: string; quote?: string }>>(attentionKey)
         // Enforce entries (2026-08-19 D1) carry the violation quote; legacy
         // queues hold bare id strings — normalize both shapes.
         const queuedEntries = Array.isArray(queuedAttention)
@@ -6864,7 +7024,6 @@ export class AgentCoordinator {
         // is visible a respond can arrive, and it must find the gate. Parking
         // after the append left a microtask window where a fast respond threw
         // "No matching pending memory preview".
-        const reviewOnly = isLocalAcpProvider(args.provider)
         if (!autoProceed) {
           const finishWaiting = this.memoryWait(args.chatId, 'working-memory', args.turnId)
           const pending: PendingMemoryPreview = {
@@ -6879,6 +7038,7 @@ export class AgentCoordinator {
             confirmationMode: previewSettings.confirmationMode,
             proposedIds: new Set(reviewOnly || !(this.memoryBranches || Boolean(this.memoryRelevance)) || ctx.injected.length === 0 ? memoryIds : []),
             reviewOnly,
+            isolatedAnalysis: Boolean(args.isolatedAnalysis),
             assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" || reviewOnly ? this.memoryViewGuard(args, true) : undefined,
             proposalsId,
             transferId,
@@ -6940,6 +7100,8 @@ export class AgentCoordinator {
             // including reinforce-merges, so an accepted transfer is always
             // visibly accounted for in the receipt.
             ...(transferredIds.length ? { transferredIds } : {}),
+            ...(reviewOnly ? { reviewOnly: true } : {}),
+            ...(args.isolatedAnalysis ? { analysisModel: args.isolatedAnalysis.target.model } : {}),
             ...(willAssessRelevance ? { relevancePending: true } : {}),
             ...(attentionIds.length ? { attentionIds } : {}),
           })
@@ -6971,9 +7133,10 @@ export class AgentCoordinator {
             this.emitStateChange(args.chatId, { immediate: true })
             return
           }
-          // No memory in play this turn: record an automatic go_on (the
-          // preview entry above records the empty selection) and boot
-          // without parking — the friction is only spent when memory matters.
+          // No memory in play this turn: pin the admitted set to empty BEFORE
+          // the durable decision — a rule landing between the write and boot
+          // can never ride this turn unreviewed.
+          args.restrictMemoryIds = []
           await this.store.appendMessage(
             args.chatId,
             timestamped({ kind: "memory_preview_decision", previewId, decision: "go_on", auto: true })
@@ -7109,12 +7272,12 @@ export class AgentCoordinator {
         this.reserveStartup(args)
       }
       const selected = new Set(ctx.selectedIds ?? ctx.memoryIds)
-      if ((this.memoryBranches || ctx.confirmationMode === "on_change" || ctx.reviewOnly) && this.memory && decision === 'go_on') args.approvedMemoryViewRevision = planMemoryInjection({
+      if (this.memory && decision === 'go_on') args.approvedMemoryViewRevision = planMemoryInjection({
         memory: this.memory, projectId: ctx.chat.projectId, chatId: args.chatId, restrictToIds: [...selected],
       }).view.revision
       const expectedUses = (ctx.expectedUses ?? this.turnExpectedUses.get(args.chatId) ?? [])
         .filter((use) => selected.has(use.id) && typeof use.expectedUse === "string" && use.expectedUse.trim())
-        .map((use) => ({ id: use.id, expectedUse: use.expectedUse.trim().slice(0, 220) }))
+        .map((use) => ({ id: use.id, expectedUse: use.expectedUse.trim().slice(0, 220).trimEnd() }))
       await this.store.appendMessage(
         args.chatId,
         timestamped({ kind: "memory_preview_decision", previewId: ctx.previewId, decision, selectedIds: ctx.selectedIds, expectedUses,
@@ -7210,6 +7373,10 @@ export class AgentCoordinator {
     let admitTurn!: () => void
     const turnReady = new Promise<void>(resolve => { admitTurn = resolve })
     let turn: HarnessTurn
+    // Held outside the try: the Claude send portion below needs the same
+    // admitted snapshot/delivery the boot commit decided on.
+    let turnMemorySnapshot: MemoryInjectionSnapshot | null = null
+    let delivery!: ReturnType<typeof planTurnMemoryDelivery>
     try {
     this.disposeMemoryBranches(args.chatId)
     if (args.engineRuntime) {
@@ -7233,15 +7400,21 @@ export class AgentCoordinator {
     // off — the confirmed view can never reach the engine after that.
     const localMemoryDisabled = isLocalProvider
       && (this.store.getChat(args.chatId)?.memoryDisabled || !this.getMemorySettings().enabled || !this.memory)
-    const turnMemoryPlan =
+    turnMemorySnapshot =
       this.memory && !memoryDisabledForTurn && !localMemoryDisabled
-        ? planMemoryInjection({
+        ? snapshotMemoryInjection({
             memory: this.memory,
             projectId: chat.projectId,
             chatId: args.chatId,
             restrictToIds: turnRestriction,
           })
         : null
+    const turnMemoryPlan = turnMemorySnapshot?.plan ?? null
+    // Continuations must not silently pick up an edit after confirmation.
+    const prior = args.continuationView
+    if (prior && turnMemoryPlan && prior.selectedIds.some(id => turnMemoryPlan.view.versions[id] !== prior.versions[id] || turnMemoryPlan.view.signatures[id] !== prior.signatures[id])) {
+      throw new Error('Working memory changed after approval. Reopen preparation to review the updated view.')
+    }
     if (args.approvedMemoryViewRevision && args.approvedMemoryViewRevision !== turnMemoryPlan?.view.revision) {
       throw new Error('Working memory changed after approval. Reopen preparation to review the updated view.')
     }
@@ -7256,7 +7429,23 @@ export class AgentCoordinator {
     if (isLocalProvider && localMemoryDisabled && (turnRestriction || args.approvedMemoryViewRevision)) {
       throw new Error("Working memory was disabled while waiting for preview confirmation")
     }
-    const injectedIdsAtBoot = turnMemoryPlan?.injectedMemories.map((m) => m.id) ?? []
+    // One guided-selection rendering for every adapter (also enforces the
+    // resume hard-order before any engine starts).
+    delivery = planTurnMemoryDelivery({
+      provider: args.provider,
+      plan: turnMemoryPlan,
+      expectedUses: args.resume ? args.resume.expectedUses : this.turnExpectedUses.get(args.chatId),
+      enforced: this.turnPayAttention.get(args.chatId),
+      resume: args.resume,
+      analyzed: Boolean(args.isolatedAnalysis),
+    })
+    // Once a delivery is planned, only the entries actually enforced this turn
+    // stay eligible for requeue — a deselected pay-attention is a deliberate
+    // opt-out, not an undelivered order.
+    if (this.turnPayAttention.has(args.chatId)) {
+      if (delivery.enforced.length) this.turnPayAttention.set(args.chatId, [...delivery.enforced])
+      else this.turnPayAttention.delete(args.chatId)
+    }
     if (this.policyChanges.has(args.chatId)) throw new Error("Execution policy change in progress")
     const selectedPolicy = this.executionPolicyFor(args.chatId, args.provider)
     const executionPolicy = selectedPolicy.policy
@@ -7268,6 +7457,15 @@ export class AgentCoordinator {
     // A cached engineRuntime can outlive the opt-in — re-check the live
     // service at boot and on every policy acknowledgement so a disabled or
     // re-pointed local engine can never start or grant a late approval.
+    // A recovered turn may only ever touch the session its interrupt
+    // evidence was pinned to — a replaced or cleared token is never a
+    // silent fresh session.
+    const recoverySessionCurrent = () => {
+      if (!args.resume?.expectedSessionHash) return true
+      const saved = this.store.getChat(args.chatId)
+      return saved?.provider === args.provider && !saved.pendingForkSessionToken && !!saved.sessionToken && semanticHash([args.provider, saved.sessionToken]) === args.resume.expectedSessionHash
+    }
+    if (!recoverySessionCurrent()) throw new Error('The engine session changed since this turn was interrupted')
     const localAccessCurrent = () => {
       if (!isLocalProvider) return true
       const access = getModelAccessService()
@@ -7275,7 +7473,33 @@ export class AgentCoordinator {
       return access?.setup(args.provider).localAcpEnabled === true && status?.ready === true && status.executable.path === args.engineRuntime?.executable.path
     }
     if (!localAccessCurrent()) throw new Error('local-acp-disabled')
-    const isPolicyCurrent = () => localAccessCurrent() && !this.policyChanges.has(args.chatId) && this.harnessPolicies.isCurrent(policyScope)
+    // The analysis grant is pinned to the live settings — re-verify it at boot.
+    args.isolatedAnalysis?.assertCurrent()
+    // The analysis grant is re-verified at the final admission of the first
+    // ingress only — once the approved set verifiably reached the engine an
+    // opt-out must not silently kill the running turn's permissions (its
+    // audit then fails visibly on its own assertCurrent).
+    const analysisGrantCurrent = () => {
+      try { args.isolatedAnalysis?.assertCurrent(); return true } catch { return false }
+    }
+    const isPolicyCurrent = () => recoverySessionCurrent() && localAccessCurrent() && !this.policyChanges.has(args.chatId) && this.harnessPolicies.isCurrent(policyScope)
+      && (!args.isolatedAnalysis || Boolean(bootedActive?.memoryDeliveryAccepted) || analysisGrantCurrent())
+    // Shared by the Pi, OpenCode and Codex launches: a native append can be
+    // acknowledged before turn/start fails, so the commit waits for the turn's
+    // registration and can never mutate a successor's ownership.
+    const preparePromptContext = (specs: ReturnType<typeof buildMemoryToolSpecs>): PrepareNativeContext => target => {
+      if (startController.signal.aborted || !isPolicyCurrent()) return { text: '', accepted() {} }
+      const prepared = this.prepareCurrentContext(args.chatId, target, {
+        plan: turnMemoryPlan,
+        disabled: memoryDisabledForTurn,
+        tools: toCodexDynamicTools(specs).map(t => ({ name: t.name, description: t.description, schema: t.inputSchema })),
+        onAccepted: () => { if (bootedActive) this.acceptTurnMemory(bootedActive) },
+      })
+      const commit = () => {
+        if (bootedActive && this.activeTurns.get(args.chatId) === bootedActive && !bootedActive.cancelRequested && !startController.signal.aborted && isPolicyCurrent()) prepared.accepted()
+      }
+      return { text: prepared.text, accepted: () => { if (bootedActive) commit(); else void turnReady.then(commit) } }
+    }
     const onExecutionPolicyApplied = async (nativeSessionId?: string) => {
       if (!isPolicyCurrent()) throw new Error("Stale execution policy acknowledgement")
       const choice = this.harnessPolicies.registry.snapshot(args.provider, this.harnessRuntimeVersion(args.provider, args.engineRuntime?.executable.version ?? lastEngineExecutable(args.provider)?.version))
@@ -7340,6 +7564,7 @@ export class AgentCoordinator {
         planMode: args.planMode,
         sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
         forkSession: Boolean(chat.pendingForkSessionToken),
+        requireOriginalSession: Boolean(args.resume?.expectedSessionHash),
         executionControl: {
           hostDispatch: async (name, input, native, signal) => {
             if (!isPolicyCurrent()) return dispatchHostAction(undefined, undefined, name, input)
@@ -7394,7 +7619,7 @@ export class AgentCoordinator {
               capture: args.memoryState?.learnActive === false ? null : this.capture,
               onProposed: (created, info) => {
                 for (const item of created) if (item.projectId === chat.projectId) this.memory?.fileDrift.baseline(item.id, project.localPath)
-                const autoIds = info?.resurfaced ? new Set<string>() : this.autoApplyProposals(created, { chatId: args.chatId, memoryState: args.memoryState })
+                const autoIds = info?.resurfaced ? new Set<string>() : this.autoApplyProposals(created, { chatId: args.chatId, memoryState: args.memoryState, engine: args.provider })
                 const autoApplied = created.filter(({ id }) => autoIds.has(id))
                 if (!autoApplied.length) return
                 void this.store
@@ -7412,42 +7637,7 @@ export class AgentCoordinator {
           : []
       const piHostSpecs = this.hostActions ? hostActionToolSpecs() : []
       const piAllSpecs = [...piMemorySpecs, ...piHostSpecs]
-      const piSelected = new Set(piPlan?.injectedMemories.map(item => item.id) ?? [])
-      const piExpectedUses = (this.turnExpectedUses.get(args.chatId) ?? []).filter(use => piSelected.has(use.id))
-      const piEnforced = (this.turnPayAttention.get(args.chatId) ?? []).filter(item => piSelected.has(item.id))
-      const basePlanBlock = isLocalProvider
-        ? buildMemoryBlock({
-            memories: (piPlan?.injectedMemories ?? []).map(item => ({ ...item, detail: undefined })),
-            tools: false,
-          })
-        : args.provider === "antigravity"
-          ? (piPlan
-            ? [
-                buildMemoryBlock({ memories: piPlan.injectedMemories, tools: false, conflicts: piPlan.conflicts, viewRevision: piPlan.view.revision }),
-                ...piPlan.injectedMemories.filter(item => item.detail).map(item => `Memory detail [${item.id}]:\n${item.detail}`),
-              ].filter(Boolean).join("\n\n")
-            : "")
-          : (piPlan?.block ?? "")
-      const piMemoryBlock = isLocalProvider
-        ? basePlanBlock
-        : [
-            basePlanBlock,
-            piExpectedUses.length ? `How the selected memories are expected to guide this turn:\n${piExpectedUses.map(use => `[${use.id}] ${use.expectedUse}`).join("\n")}` : "",
-            ...piEnforced.map(item => `ENFORCED THIS RUN: [${item.id}] MUST be followed.${item.quote ? ` Previous violation: ${item.quote}` : ""}`),
-            args.resume ? `RESUMING AN INTERRUPTED TURN: continue the existing conversation and completed work. Correction: ${args.resume.correction}` : "",
-            args.resume?.enforce ? `ENFORCED THIS RUN: [${args.resume.memoryId}] MUST be followed. ${args.resume.correction}` : "",
-          ].filter(Boolean).join("\n\n")
-      if (args.resume?.enforce && !piSelected.has(args.resume.memoryId)) throw new Error("The enforced memory is no longer in Working Memory")
-      if (this.memory && piPlan && piMemoryBlock) {
-        this.memory.logger.event({
-          type: "memory.inject",
-          sessionId: args.chatId,
-          engine: args.provider,
-          memories: piPlan.injectedMemories.map((m) => ({ id: m.id, scope: m.scope })),
-          tokenEstimate: Math.ceil(piMemoryBlock.length / 4),
-          mode: piPlan.mode,
-        })
-      }
+      const piMemoryBlock = delivery.block
       const piMemoryDispatch = piAllSpecs.length
         ? async (name: string, toolArgs: Record<string, unknown>, signal?: AbortSignal, native?: HostNativeToolContext) => {
             if (isHostActionTool(name)) {
@@ -7461,7 +7651,7 @@ export class AgentCoordinator {
               sessionId: args.chatId,
               turn: turnNumber,
               engine: args.provider,
-              allowedMemoryIds: piPlan?.injectedMemories.map(item => item.id) ?? [],
+              allowedMemoryIds: [...delivery.ids],
               memoryView: piPlan?.view,
             })
           }
@@ -7472,8 +7662,7 @@ export class AgentCoordinator {
           content: buildPromptText(args.content, providerAttachments),
           model: args.engineRuntime?.model ?? args.model, runtime: args.engineRuntime,
           memoryContext: piMemoryBlock || undefined,
-          prepareContext: target => this.prepareCurrentContext(args.chatId, target, { plan: piPlan, disabled: memoryDisabledForTurn,
-            tools: toCodexDynamicTools(piMemorySpecs).map(t => ({ name: t.name, description: t.description, schema: t.inputSchema })) }),
+          prepareContext: preparePromptContext(piMemorySpecs),
           sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
           forkSession: Boolean(chat.pendingForkSessionToken),
           memorySpecs: piAllSpecs.length ? piAllSpecs : undefined,
@@ -7490,6 +7679,7 @@ export class AgentCoordinator {
           await this.store.setPendingForkSessionToken(args.chatId, null)
           throw new Error("This engine does not support forking chats")
         }
+        if (isLocalProvider && !localAccessCurrent()) throw new Error("local-acp-disabled")
         turn = await acpManager.startTurn({
           signal: startController.signal, chatId: args.chatId, cwd: project.localPath,
           content: buildPromptText(args.content, providerAttachments),
@@ -7498,7 +7688,7 @@ export class AgentCoordinator {
           nativeCommand: args.nativeCommand,
           sessionToken: args.provider === "antigravity" && args.codexPlanThread === "clear" ? null : chat.sessionToken,
           forkSession: false,
-          allowResumeFallback: args.provider === "antigravity" && args.codexPlanThread === "continue" ? false : undefined,
+          allowResumeFallback: args.resume || (args.provider === "antigravity" && args.codexPlanThread === "continue") ? false : undefined,
           planMode: args.provider === "antigravity" ? args.planMode : false,
           executionPolicy: !legacyExecution && executionPolicy.engine === args.provider ? executionPolicy : undefined,
           isPolicyCurrent, onExecutionPolicyApplied, onToolRequest,
@@ -7514,8 +7704,7 @@ export class AgentCoordinator {
         chatId: args.chatId,
         cwd: project.localPath,
         content: piMemoryBlock ? `${piMemoryBlock}\n\n${piPrompt}` : piPrompt,
-        prepareContext: target => this.prepareCurrentContext(args.chatId, target, { plan: piPlan, disabled: memoryDisabledForTurn,
-          tools: toCodexDynamicTools(piMemorySpecs).map(t => ({ name: t.name, description: t.description, schema: t.inputSchema })) }),
+        prepareContext: preparePromptContext(piMemorySpecs),
         model: args.engineRuntime?.model ?? args.model,
         effort: normalizePiModelOptions(undefined, args.effort).reasoningEffort,
         sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
@@ -7535,8 +7724,6 @@ export class AgentCoordinator {
         turn.close()
         return
       }
-      this.turnPayAttention.delete(args.chatId)
-      args.onMemoryDeliveryAccepted?.(piPlan?.injectedMemories.map(item => item.id) ?? [])
       logSendToStartingProfile(args.profile, "start_turn.provider_boot.ready", {
         chatId: args.chatId,
         provider: args.provider,
@@ -7554,15 +7741,7 @@ export class AgentCoordinator {
       // handler. File-mode contents are naturally fresh each turn.
       // "Proceed without memory" (preview gate): skip injection for this turn.
       // The dynamic tool declarations are thread-level and persist regardless.
-      const codexPlan: MemoryInjectionPlan | null =
-        this.memory && !memoryDisabledForTurn
-          ? planMemoryInjection({
-              memory: this.memory,
-              projectId: chat.projectId,
-              chatId: args.chatId,
-              restrictToIds: turnRestriction,
-            })
-          : null
+      const codexPlan: MemoryInjectionPlan | null = turnMemoryPlan
       // "Proceed without memory" must also cut off tool DISPATCH this turn —
       // not just the injected block (bug-hunt #9). (Codex dynamic-tool
       // DECLARATIONS are thread-level and persist across turns by protocol, but
@@ -7577,7 +7756,7 @@ export class AgentCoordinator {
                 // and surface at the NEXT turn's step-one gate. Only
                 // auto-applied ones (delegating policy) card immediately —
                 // they took effect without asking.
-                const autoIds = info?.resurfaced ? new Set<string>() : this.autoApplyProposals(created, { chatId: args.chatId, memoryState: args.memoryState })
+                const autoIds = info?.resurfaced ? new Set<string>() : this.autoApplyProposals(created, { chatId: args.chatId, memoryState: args.memoryState, engine: args.provider })
                 const autoApplied = created.filter(({ id }) => autoIds.has(id))
                 if (!autoApplied.length) return
                 void this.store
@@ -7594,27 +7773,7 @@ export class AgentCoordinator {
             })
           : []
       const codexAllSpecs = [...codexMemorySpecs, ...(this.hostActions ? hostActionToolSpecs() : [])]
-      const codexSelected = new Set(codexPlan?.injectedMemories.map(item => item.id) ?? [])
-      const expectedUses = (this.turnExpectedUses.get(args.chatId) ?? []).filter(use => codexSelected.has(use.id))
-      const enforced = (this.turnPayAttention.get(args.chatId) ?? []).filter(item => codexSelected.has(item.id))
-      const codexMemoryBlock = [
-        codexPlan?.block ?? "",
-        expectedUses.length ? `How the selected memories are expected to guide this turn:\n${expectedUses.map(use => `[${use.id}] ${use.expectedUse}`).join("\n")}` : "",
-        ...enforced.map(item => `ENFORCED THIS RUN: [${item.id}] MUST be followed.${item.quote ? ` Previous violation: ${item.quote}` : ""}`),
-        args.resume ? `RESUMING AN INTERRUPTED TURN: continue the existing conversation and completed work. Correction: ${args.resume.correction}` : "",
-        args.resume?.enforce ? `ENFORCED THIS RUN: [${args.resume.memoryId}] MUST be followed. ${args.resume.correction}` : "",
-      ].filter(Boolean).join("\n\n")
-      if (args.resume?.enforce && !codexSelected.has(args.resume.memoryId)) throw new Error("The enforced memory is no longer in Working Memory")
-      if (this.memory && codexPlan && codexMemoryBlock) {
-        this.memory.logger.event({
-          type: "memory.inject",
-          sessionId: args.chatId,
-          engine: "codex",
-          memories: codexPlan.injectedMemories.map((m) => ({ id: m.id, scope: m.scope })),
-          tokenEstimate: Math.ceil(codexMemoryBlock.length / 4),
-          mode: codexPlan.mode,
-        })
-      }
+      const codexMemoryBlock = delivery.block
       const onDynamicToolCall = codexAllSpecs.length
         ? async (name: string, toolArgs: Record<string, unknown>, native?: HostNativeToolContext) => {
             if (isHostActionTool(name)) {
@@ -7628,7 +7787,7 @@ export class AgentCoordinator {
               sessionId: args.chatId,
               turn: turnNumber,
               engine: "codex",
-              allowedMemoryIds: codexPlan?.injectedMemories.map(item => item.id) ?? [],
+              allowedMemoryIds: [...delivery.ids],
               memoryView: codexPlan?.view,
             })
             return { text: r.text, isError: r.isError }
@@ -7644,12 +7803,13 @@ export class AgentCoordinator {
         sessionToken: args.codexPlanThread === "clear" ? null : chat.sessionToken,
         pendingForkSessionToken: args.codexPlanThread === "clear" ? null : chat.pendingForkSessionToken,
         forceNewThread: args.codexPlanThread === "clear",
-        allowResumeFallback: args.codexPlanThread === "continue" ? false : undefined,
+        allowResumeFallback: args.resume || args.codexPlanThread === "continue" ? false : undefined,
         dynamicTools: codexAllSpecs.length ? toCodexDynamicTools(codexAllSpecs) : undefined,
         executionPolicy: !legacyExecution && executionPolicy.engine === "codex" ? executionPolicy : undefined,
       }
       this.parentLaunches.set(args.chatId, { provider: "codex", session: { model: codexLaunch.model, serviceTier: codexLaunch.serviceTier, dynamicTools: codexLaunch.dynamicTools, runtime: codexLaunch.runtime }, turn: { model: args.model, effort: args.effort as any, serviceTier: args.serviceTier, planMode: args.planMode, developerInstructions: codexMemoryBlock || undefined } })
       const sessionToken = await this.codexManager.startSession(codexLaunch)
+      if (args.resume?.expectedSessionHash && (!sessionToken || semanticHash(['codex', sessionToken]) !== args.resume.expectedSessionHash)) throw new Error('Codex did not restore the interrupted session')
       // thread/start|resume acknowledged this exact policy before the idle developer append.
       // turn/start still rechecks policy scope and acknowledges its own native boundary.
       if (codexLaunch.executionPolicy) await onExecutionPolicyApplied(sessionToken ?? undefined)
@@ -7685,8 +7845,7 @@ export class AgentCoordinator {
           nativeSkill: args.nativeSkill,
           reviewTarget: args.nativeReview,
           developerInstructions: codexMemoryBlock || undefined,
-          prepareContext: target => this.prepareCurrentContext(args.chatId, target, { plan: codexPlan, disabled: memoryDisabledForTurn,
-            tools: toCodexDynamicTools(codexMemorySpecs).map(t => ({ name: t.name, description: t.description, schema: t.inputSchema })) }),
+          prepareContext: preparePromptContext(codexMemorySpecs),
           onDynamicToolCall,
         })
       } catch (error) {
@@ -7699,8 +7858,6 @@ export class AgentCoordinator {
         turn.close()
         return
       }
-      this.turnPayAttention.delete(args.chatId)
-      args.onMemoryDeliveryAccepted?.(codexPlan?.injectedMemories.map(item => item.id) ?? [])
       logSendToStartingProfile(args.profile, "start_turn.provider_boot.ready", {
         chatId: args.chatId,
         provider: args.provider,
@@ -7714,16 +7871,30 @@ export class AgentCoordinator {
       return
     }
 
+    // The one-shot block was handed to the adapter — a submission record only,
+    // never proof of ingress. Enforcement and recovery settle on acceptTurnMemory.
+    if (args.provider !== 'claude') {
+      if (this.memory && turnMemoryPlan && delivery.block) {
+        try {
+          this.memory.logger.event({ type: "memory.inject", deliveryStage: "submitted_to_adapter",
+            sessionId: args.chatId, engine: args.provider,
+            memories: turnMemoryPlan.injectedMemories.map(({ id, scope }) => ({ id, scope })),
+            tokenEstimate: Math.ceil(delivery.block.length / 4), mode: turnMemoryPlan.mode })
+        } catch {}
+      }
+    }
+
     const parentLaunch = this.parentLaunches.get(args.chatId)
     const active: ActiveTurn = {
       engineRuntime: args.engineRuntime ? structuredClone(args.engineRuntime) : undefined,
       connectionId: args.connectionId,
+      isolatedAnalysis: args.isolatedAnalysis,
       parentLaunch: parentLaunch ? snapshotParentLaunch(parentLaunch) : undefined,
       analysisPolicyKey: this.memoryAnalysisPolicyKey(args.chatId, args.provider),
       projectId: chat.projectId,
       localPath: project.localPath,
       sessionToken: chat.sessionToken,
-      expectedUses: this.turnExpectedUses.get(args.chatId)?.map(use => ({ ...use })),
+      expectedUses: delivery.expectedUses.map(use => ({ ...use })),
       memoryState: args.memoryState ?? { control: "review", memoryActive: true, learnActive: true },
       chatId: args.chatId,
       provider: args.provider,
@@ -7749,15 +7920,17 @@ export class AgentCoordinator {
       assistantChunks: [],
       citedIds: new Set<string>(),
       memoryDisabled: memoryDisabledForTurn,
-      memoryRestriction: turnRestriction ? [...turnRestriction] : undefined,
-      // Pi accepts its memory block inside the user prompt (there is no
-      // developer_instructions channel) — delivery counts like Codex's.
-      memoryDeliveryAccepted: args.provider === "codex" || args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity" || isLocalAcpProvider(args.provider),
-      injectedIds: injectedIdsAtBoot,
+      // Set on verified native prompt ingress only — handing the block to the
+      // adapter is submission, not delivery.
+      memoryDeliveryAccepted: false,
+      onMemoryDeliveryAccepted: args.onMemoryDeliveryAccepted,
+      injectedIds: [...delivery.ids],
     }
     this.activeTurns.set(args.chatId, active)
     bootedActive = active
     admitTurn()
+    // turn/start acknowledgment is Codex's real native ingress signal.
+    if (args.provider === 'codex') this.acceptTurnMemory(active)
     } catch (error) {
       // A cancelled provider may reject after Hide/reopen admitted another
       // turn. Only the failing launch's own policy scope can be rejected.
@@ -7821,28 +7994,29 @@ export class AgentCoordinator {
       // agent keeps its propose_memory agency in mind. Quiet turns with no
       // nudge append nothing.
       let promptText = buildPromptText(args.content, providerAttachments)
-      let deliveredFocusIds = [...active.injectedIds]
-      let deliveredVisiblePool = active.memoryPlan?.bakedMemories ?? []
-      let deliveredFocusedMemories = active.memoryPlan?.injectedMemories ?? []
-      let deliveredExpectedUses: ExpectedMemoryUse[] = []
+      const deliveredFocusIds = active.injectedIds
+      const deliveredVisiblePool = turnMemorySnapshot?.visibleMemories ?? []
+      const deliveredFocusedMemories = active.memoryPlan?.injectedMemories ?? []
+      const deliveredExpectedUses = delivery.expectedUses
       let deliveredResumeInterruptId: string | undefined
       let nextMemoryBaseline: import("./memory/injection").MemoryBaseline | null = null
-      let deliveredMemoryView = active.memoryPlan?.view
-      if (session.memoryBaseline && this.memory) {
-        const delta = computeMemoryTurnDelta({
-          memory: this.memory,
-          projectId: chat.projectId,
-          chatId: args.chatId,
-          baseline: session.memoryBaseline,
-          restrictToIds: turnRestriction,
-        })
+      const deliveredMemoryView = active.memoryPlan?.view
+      // A compact invalidation landing while the native control handshake is
+      // awaited must not ship a prompt composed against the stale delta.
+      const promptGeneration = this.contextGenerations.get(args.chatId) ?? 0
+      // Delta comes from the same admitted snapshot — a store edit after boot
+      // planning can never expand what this turn was confirmed to send. The
+      // boot append is only a seed until a prompt receipt commits it.
+      const priorMemory = session.memoryBaseline ?? session.bootMemorySeed
+      if (priorMemory && turnMemorySnapshot) {
+        const delta = memoryDeltaFromSnapshot(
+          turnMemorySnapshot,
+          priorMemory,
+          turnRestriction !== undefined,
+        )
         // Commit the new baseline only after Claude accepts this prompt. If
         // sendPrompt fails, the next attempt must resend the same delta.
         nextMemoryBaseline = delta.nextBaseline
-        deliveredMemoryView = delta.view
-        deliveredFocusIds = delta.effectiveIds
-        deliveredVisiblePool = delta.visibleMemories
-        deliveredFocusedMemories = delta.effectiveMemories
         const reminderParts: string[] = []
         if (delta.block) reminderParts.push(delta.block)
         // The relevance PREDICTION (one-shot, best-effort): a hint, framed as
@@ -7855,12 +8029,9 @@ export class AgentCoordinator {
         // just a prediction-flavored hint.
         // Enforce (2026-08-19 D1): a hard order, not a nudge — the memory is
         // locked into this run and the order cites the violation evidence.
-        // An enforce the user cancelled at the confirmation card (removed from
-        // the selection) must not ride: filter by the turn's restriction.
-        const turnRestrictionForEnforce = turnRestriction
-        const payAttention = (this.turnPayAttention.get(args.chatId) ?? []).filter(
-          (e) => turnRestrictionForEnforce === undefined || turnRestrictionForEnforce.includes(e.id),
-        )
+        // Selection filtering happened at admission; the delivered set is
+        // already narrowed, so a late queue change cannot leak a quote.
+        const payAttention = delivery.enforced
         if (payAttention.length) {
           reminderParts.push(
             payAttention
@@ -7878,17 +8049,8 @@ export class AgentCoordinator {
         deliveredResumeInterruptId = resumeCtx?.interruptId
         if (resumeCtx) {
           if (resumeCtx.enforce) {
-            if (!deliveredFocusIds.includes(resumeCtx.memoryId)) {
-              // The pool changed after recovery preflight but before prompt
-              // composition. Abort without dispatching a false hard order or
-              // leaving the chat registered as running; the durable prompt id
-              // remains reusable by a corrected retry.
-              if (this.activeTurns.get(args.chatId) === active) this.activeTurns.delete(args.chatId)
-              this.releaseStartupStatus(args.chatId, args.startupReservation)
-              active.turn.close()
-              this.emitStateChange(args.chatId, { immediate: true })
-              throw new Error("The enforced memory is no longer in the current chat's effective Working Memory")
-            }
+            // planTurnMemoryDelivery already rejected an unselected enforce at
+            // boot — no late abort needed here.
             reminderParts.push(
               `ENFORCED THIS RUN: [${resumeCtx.memoryId}] MUST be followed — the user explicitly enforced it while recovering an interrupted turn.` +
                 (resumeCtx.quote ? ` Evidence of that violation: "${resumeCtx.quote}"` : "") +
@@ -7904,20 +8066,20 @@ export class AgentCoordinator {
               `continue from where it stopped.${selectionNote} User correction: ${resumeCtx.correction}`,
           )
         }
-        const expectedUses = (this.turnExpectedUses.get(args.chatId) ?? []).filter(use => deliveredFocusIds.includes(use.id))
+        const expectedUses = delivery.expectedUses
         if (this.memoryBranches) this.turnExpectedUses.set(args.chatId, expectedUses)
         else this.turnExpectedUses.delete(args.chatId)
-        if (expectedUses?.length) {
-          deliveredExpectedUses = expectedUses
-          const detailIds = expectedUses.filter((use) => Boolean(this.memory!.store.getById(use.id)?.detail)).map((use) => use.id)
+        if (expectedUses.length) {
+          const detailIds = deliveredFocusedMemories.filter(m => m.detail).map(m => m.id)
           const withDetail = new Set(detailIds)
+          const namedDetailIds = expectedUses.filter(use => withDetail.has(use.id)).map(use => use.id)
           reminderParts.push(
             "How the selected memories are expected to guide this turn:\n" +
               expectedUses
                 .map((use) => `- [${use.id}]${withDetail.has(use.id) ? " [+detail]" : ""} ${use.expectedUse}`)
                 .join("\n") +
-              (detailIds.length
-                ? ` Load the [+detail] ones (${detailIds.map((id) => `[${id}]`).join(", ")}) with load_memory_detail before relying on them.`
+              (namedDetailIds.length
+                ? ` Load the [+detail] ones (${namedDetailIds.map((id) => `[${id}]`).join(", ")}) with load_memory_detail before relying on them.`
                 : ""),
           )
         }
@@ -7927,10 +8089,9 @@ export class AgentCoordinator {
           (turnRestriction === undefined || turnRestriction.length > 0)
         if (memoryBearingTurn) {
           reminderParts.push(CITE_NUDGE)
-          // Tool salience for DeepSeek: only when the working set really has
-          // [+detail] items (stable string — constant cache cost).
-          const injectedNow = this.memory!.injectedFor(chat.projectId, args.chatId)
-          if (injectedNow.some((m) => m.detail && (turnRestriction === undefined || turnRestriction.includes(m.id)))) {
+          // Tool salience for DeepSeek: only when the delivered working set
+          // really has [+detail] items (stable string — constant cache cost).
+          if (deliveredFocusedMemories.some(m => m.detail)) {
             reminderParts.push(DETAIL_NUDGE)
           }
         }
@@ -7961,12 +8122,28 @@ export class AgentCoordinator {
           promptSeq,
           promptId,
           prepareContext: target => {
-            const prepared = this.prepareCurrentContext(args.chatId, target, { plan: active.memoryPlan ? { ...active.memoryPlan,
-              injectedMemories: deliveredFocusedMemories, view: deliveredMemoryView! } : null, disabled: memoryDisabledForTurn })
+            const current = () => !session.retired && !active.cancelRequested && this.activeTurns.get(args.chatId) === active
+              && !!args.policyScope && this.harnessPolicies.isCurrent(args.policyScope)
+            if (!current()) return { text: '', accepted() {} }
+            // A compact/invalidation during the awaited SDK setup means the
+            // delta above no longer matches what the native thread now holds.
+            if ((this.contextGenerations.get(args.chatId) ?? 0) !== promptGeneration) {
+              throw new Error('Native context changed before prompt submission')
+            }
+            const prepared = this.prepareCurrentContext(args.chatId, target, { plan: active.memoryPlan, disabled: memoryDisabledForTurn,
+              // The memory baseline and the delivery record advance only when
+              // this compile's context is accepted — a queued-but-unacked
+              // receipt or a stale compile can never move either one.
+              onAccepted: () => {
+                if (nextMemoryBaseline) {
+                  session.memoryBaseline = nextMemoryBaseline
+                  session.bootMemorySeed = undefined
+                }
+                this.acceptTurnMemory(active)
+              } })
             return { text: prepared.text, accepted: () => {
-              if (session.retired || active.cancelRequested) return
+              if (!current()) return
               prepared.accepted()
-              if (nextMemoryBaseline) session.memoryBaseline = nextMemoryBaseline
             } }
           },
         })
@@ -7987,11 +8164,6 @@ export class AgentCoordinator {
       if (reservation?.cancelled || active.cancelRequested || this.activeTurns.get(args.chatId) !== active) {
         return
       }
-      active.memoryDeliveryAccepted = true
-      this.turnPayAttention.delete(args.chatId)
-      active.injectedIds = deliveredFocusIds
-      if (active.memoryPlan) active.memoryPlan = { ...active.memoryPlan, injectedMemories: deliveredFocusedMemories.map(item => ({ ...item })) }
-      args.onMemoryDeliveryAccepted?.([...deliveredFocusIds])
       if (active.memoryState.memoryActive && this.memory) {
         try {
 
@@ -8033,6 +8205,7 @@ export class AgentCoordinator {
     planMode: boolean
     sessionToken: string | null
     forkSession: boolean
+    requireOriginalSession?: boolean
     executionControl?: ClaudeExecutionControl
     onToolRequest: (request: HarnessToolRequest) => Promise<unknown>
     projectId?: string
@@ -8077,6 +8250,7 @@ export class AgentCoordinator {
         : null
     const desiredMemoryHash = (turnPlan?.sessionRebuildKey ?? "memory-off")
       + (memoryEnabled ? `:learn=${args.learnEnabled !== false}` : "")
+    if (args.requireOriginalSession && (!args.sessionToken || args.forkSession || (session && !session.retired && session.sessionToken !== args.sessionToken))) throw new Error('The original Claude session is no longer available')
     if (
       !session ||
       session.retired ||
@@ -8093,6 +8267,7 @@ export class AgentCoordinator {
       // and the chat is permanently stuck. Validate and fall back to a fresh
       // session (context lost, chat alive).
       if (resumeToken && !this.claudeSessionFileExists(args.localPath, resumeToken, undefined, engineRuntime.env)) {
+        if (args.requireOriginalSession) throw new Error('The original Claude session is no longer available')
         console.warn(
           `[claude] resume token for chat ${args.chatId} has no session file (recreated container?) — starting fresh`,
         )
@@ -8130,7 +8305,7 @@ export class AgentCoordinator {
         onMemoryProposal: (created) => {
           if (!memoryEnabled || args.learnEnabled === false) return
           for (const item of created) if (item.projectId === args.projectId) this.memory?.fileDrift.baseline(item.id, args.localPath)
-          const autoIds = this.autoApplyProposals(created, { chatId: args.chatId, memoryState: this.activeTurns.get(args.chatId)?.memoryState })
+          const autoIds = this.autoApplyProposals(created, { chatId: args.chatId, memoryState: this.activeTurns.get(args.chatId)?.memoryState, engine: "claude" })
           const autoApplied = created.filter(({ id }) => autoIds.has(id))
           if (!autoApplied.length) return
           void this.store
@@ -8156,11 +8331,10 @@ export class AgentCoordinator {
         return null
       }
       if (started.parentLaunch) this.parentLaunches.set(args.chatId, started.parentLaunch)
-      this.refreshClaudeModelCatalog(started)
 
-      // Baseline = what the boot block actually baked (full set, ignoring any
-      // per-turn restriction). Prefer the plan the session function really
-      // used; test stubs that don't report one fall back to this turn's plan.
+      // Diff against the selected system append without claiming a prompt
+      // receipt. Prefer the plan the session function really used; test stubs
+      // that don't report one fall back to this turn's plan.
       const bootPlan = started.memoryPlan !== undefined ? started.memoryPlan : turnPlan
       session = {
         id: crypto.randomUUID(),
@@ -8184,12 +8358,11 @@ export class AgentCoordinator {
         memoryState: args.memoryState,
         memorySetHash: desiredMemoryHash,
         providerRuntimeKey,
-        memoryBaseline:
-          bootPlan?.mode === "skills"
-            ? bootPlan.baseline
-            : null,
+        memoryBaseline: null,
+        bootMemorySeed: bootPlan?.baseline,
       }
       this.claudeSessions.set(args.chatId, session)
+      this.refreshClaudeModelCatalog(session, args.signal)
       session.pump = this.runClaudeSession(session)
     } else {
       // Query callbacks outlive the boot turn; replace every turn's dispatch context.
@@ -8357,6 +8530,8 @@ export class AgentCoordinator {
   private endPolicyTurn(chatId: string, turnId?: string, release = true) {
     const scope = this.policyScopes.get(chatId)
     if (!scope || turnId && scope.turnId !== turnId) return
+    const owner = this.activeTurns.get(chatId)
+    if (owner && owner.turnId === scope.turnId && !owner.memoryDeliveryAccepted) this.restoreUndeliveredEnforcement(chatId)
     this.harnessPolicies.endTurn(scope)
     if (release) this.releasePolicyInteraction(chatId)
     for (const key of this.questionToolIds.keys()) if (key.startsWith(`${scope.chatId}:${scope.engine}:${scope.generation}:`)) this.questionToolIds.delete(key)
@@ -9402,10 +9577,17 @@ export class AgentCoordinator {
           pendingPromptSeqs: session.pendingPrompts.map(prompt => prompt.seq),
         })
 
-        if (event.entry.kind === "result" && active && active.claudePromptSeq !== undefined && completedPromptSeqs.includes(active.claudePromptSeq)) {
-          if (event.entry.isError) {
+        if ((event.entry.kind === "result" || event.entry.kind === "interrupted") && active && active.claudePromptSeq !== undefined && completedPromptSeqs.includes(active.claudePromptSeq)) {
+          if (event.entry.kind === "interrupted") {
+            // An unsolicited cancelled result for THIS prompt must not leave a
+            // stuck turn — settle it as a cancellation, not a finish.
+            await this.store.recordTurnCancelled(session.chatId)
+          } else if (event.entry.isError) {
             await this.store.recordTurnFailed(session.chatId, event.entry.result || "Turn failed")
           } else if (!active.cancelRequested) {
+            // A matching success proves the prompt reached the model — delivery
+            // fallback only; the context baseline still requires the real ACK.
+            this.acceptTurnMemory(active)
             await this.store.recordTurnFinished(session.chatId)
             const chat = this.store.getChat(session.chatId)
             if (!active.cancelRequested) this.launchPostTurnMemoryPasses({
@@ -9537,12 +9719,19 @@ export class AgentCoordinator {
           continue
         }
 
+        const antigravityOrAcp = active.provider === 'antigravity' || isLocalAcpProvider(active.provider)
         if (event.type === "assistant_delta") {
           this.appendAssistantDelta(active, event)
+          // ACP has no separate input echo: real assistant output is the
+          // earliest proof the prompt reached the model.
+          if (antigravityOrAcp && event.delta?.trim()) this.acceptTurnMemory(active)
           continue
         }
 
         if (!event.entry) continue
+        if (antigravityOrAcp && (event.entry.kind === 'tool_call' || (event.entry.kind === 'assistant_text' && event.entry.text.trim()))) {
+          this.acceptTurnMemory(active)
+        }
         if (event.entry.kind === "compact_boundary") this.invalidateNativeContext(active.chatId)
         if (event.entry.kind === "assistant_text") {
           this.retireFinalizedAssistantText(active, event.itemId, event.entry.text)
@@ -9565,8 +9754,16 @@ export class AgentCoordinator {
         }
 
         if (event.entry.kind === "result") {
+          // Terminal success proves the prompt reached the model even for SDK
+          // wrappers without an input echo — a delivery fallback only, never
+          // evidence for the context baseline.
+          if (!event.entry.isError && event.entry.subtype !== "cancelled") this.acceptTurnMemory(active)
           if (event.entry.isError) {
             await this.store.recordTurnFailed(active.chatId, event.entry.result || "Turn failed")
+          } else if (event.entry.subtype === "cancelled") {
+            // ACP/OpenCode emit subtype:'cancelled' with isError:false — an
+            // interrupted terminal, never grounds for post-turn memory passes.
+            await this.store.recordTurnCancelled(active.chatId)
           } else if (!active.cancelRequested) {
             await this.store.recordTurnFinished(active.chatId)
             const chat = this.store.getChat(active.chatId)
@@ -9644,7 +9841,8 @@ export class AgentCoordinator {
             planMode: active.postToolFollowUp.planMode,
             appendUserPrompt: false,
             turnId: active.turnId,
-            restrictMemoryIds: active.memoryRestriction,
+            restrictMemoryIds: active.injectedIds,
+            continuationView: active.memoryPlan?.view,
             memoryDisabledForTurn: active.memoryDisabled,
           })
         } catch (error) {
@@ -9704,12 +9902,32 @@ export class AgentCoordinator {
     const { chatId, memoryId } = args
     this.assertMemoSyncControl(chatId)
     const active = this.activeTurns.get(chatId)
-    if (!active) {
+    if (!active || active.cancelRequested || active.hasFinalResult) {
       throw new Error("A MemoSync turn must be running before a memory can interrupt it")
     }
     if (!active.memoryState.memoryActive) throw new Error("Memory is disabled for this turn")
-    // A per-memory interrupt would resume past the review gate locals require.
-    if (isLocalAcpProvider(active.provider)) throw new Error("This engine does not support memory interrupts")
+    // Local ACP engines recover only through the explicit review card: the
+    // interrupt is allowed once the confirmed selection verifiably reached the
+    // model, and the card persists the semantic evidence a resume re-checks.
+    const signatures = Object.fromEntries(
+      active.injectedIds
+        .map(id => [id, active.memoryPlan?.view.signatures[id]] as const)
+        .filter((entry): entry is readonly [string, string] => typeof entry[1] === "string"),
+    )
+    const localReview = isLocalAcpProvider(active.provider) ? (() => {
+      if (!active.memoryDeliveryAccepted) throw new Error("The confirmed memories have not reached this engine yet")
+      // Evidence is valid only while it still names the stored session: a
+      // cleared or replaced token must not hash into a resumable entry.
+      const storedChat = this.store.getChat(chatId)
+      if (storedChat?.provider !== active.provider || !active.sessionToken || storedChat.sessionToken !== active.sessionToken) {
+        throw new Error("The engine session changed before the interrupt could be recorded")
+      }
+      return {
+        signatures,
+        sessionHash: semanticHash([active.provider, active.sessionToken]),
+        ...(active.isolatedAnalysis ? { analysisHash: semanticHash([active.provider, active.isolatedAnalysis.target]) } : {}),
+      }
+    })() : undefined
     // Snapshot BEFORE cancel(): it tears down the active turn and drops the
     // streaming text this attribution is built from.
     const turnNumber = active.turnNumber
@@ -9744,6 +9962,11 @@ export class AgentCoordinator {
       effort: active.effort,
       serviceTier: active.serviceTier,
       planMode: active.planMode,
+      ...(active.expectedUses?.length ? { expectedUses: active.expectedUses.map(({ id, expectedUse }) => ({ id, expectedUse })) } : {}),
+      ...(localReview ? { localReview } : { nativeReview: {
+        signatures,
+        ...(active.sessionToken ? { sessionHash: semanticHash([active.provider, active.sessionToken]) } : {}),
+      } }),
     }
     // Cited-first in first-mention order (the user tends to click the last
     // chip they saw; earlier citations may also be wrong — C2 lower layer).
@@ -9765,7 +9988,7 @@ export class AgentCoordinator {
       turn: turnNumber,
       quote,
     })
-    await this.cancel(chatId, { skipPostTurnMemoryPasses: true })
+    await this.cancel(chatId, { skipPostTurnMemoryPasses: true, preserveStreamingText: true })
 
     this.memory?.store.recordTraceLabel(memoryId, "violated", { actor: "user", sessionId: chatId, turn: turnNumber })
     await this.store.appendMessage(
@@ -9815,25 +10038,89 @@ export class AgentCoordinator {
     const memory = this.memory
     if (!memory) throw new Error("Memory service is unavailable")
     const enforce = args.enforce === true
-    const selectedIds = normalizeMemorySelection({
-      memory,
-      projectId: chat.projectId,
-      chatId,
-      selectedIds: enforce ? [...args.selectedIds, entry.memoryId] : args.selectedIds,
-    })
+    if (new Set(args.selectedIds).size !== args.selectedIds.length) throw new Error('Duplicate selected memory in recovery')
+    const continuationView = planMemoryInjection({
+      memory, projectId: chat.projectId, chatId,
+      restrictToIds: enforce ? [...args.selectedIds, entry.memoryId] : args.selectedIds,
+    }).view
+    const selectedIds = [...continuationView.selectedIds]
     if (enforce && !selectedIds.includes(entry.memoryId)) {
       throw new Error("The enforced memory is no longer in the current chat's effective Working Memory")
     }
 
     const provider = entry.turnSettings?.provider ?? (chat.provider ?? "claude") as AgentProvider
-    if (isLocalAcpProvider(provider)) throw new Error("This engine does not support memory interrupt recovery")
+    // Local ACP recovery is explicit-review only: the interrupt entry must
+    // carry the evidence persisted from the delivered turn, the same provider,
+    // session and per-memory signatures must still hold, and the analysis
+    // grant continues only when its saved identity matches the live one.
+    let resumedAnalysis: IsolatedAnalysis | undefined
+    const local = isLocalAcpProvider(provider)
+    const review = local ? entry.turnSettings?.localReview : entry.turnSettings?.nativeReview
+    if ((local && !review) || (review && chat.provider !== provider)) throw new Error("This interrupt cannot be recovered for this engine")
+    if (!chat.sessionToken || chat.pendingForkSessionToken || (review && !review.sessionHash)) {
+      throw new Error('The engine session changed since this turn was interrupted')
+    }
+    if (review) {
+      if (semanticHash([provider, chat.sessionToken]) !== review.sessionHash) throw new Error("The engine session changed since this turn was interrupted")
+      const selectedRequest = new Set(args.selectedIds)
+      if (enforce) selectedRequest.add(entry.memoryId)
+      for (const id of selectedRequest) {
+        if (!Object.hasOwn(review.signatures, id)) throw new Error("A selected memory was not in the interrupted turn's Working Memory")
+        if (!continuationView.selectedIds.includes(id)) throw new Error("A selected memory is no longer in the current chat's effective Working Memory")
+        if (continuationView.signatures[id] !== review.signatures[id]) throw new Error("A selected memory changed since this turn was interrupted")
+      }
+    }
+    if (isLocalAcpProvider(provider)) {
+      const analysisHash = entry.turnSettings?.localReview?.analysisHash
+      if (analysisHash) {
+        const analysis = isolatedAnalysisFor(provider)
+        if (!analysis || semanticHash([provider, analysis.target]) !== analysisHash) throw new Error("The granted memory analysis model changed since this turn was interrupted")
+        resumedAnalysis = analysis
+      }
+    }
     const lastModel = messages.filter(message => message.kind === "system_init").at(-1)?.model
     const settings = entry.turnSettings ?? {
       ...this.getProviderSettings(provider, { model: lastModel }),
       planMode: chat.planMode ?? true,
     }
-    let deliveryAccepted = false
-    let deliveredSelectedIds: string[] = []
+    // The recovery decision becomes durable only on the native delivery
+    // receipt — which can land after startTurnForChat returns. Persisting is a
+    // local async closure so the send is never held to model completion; a
+    // failed provider boot leaves the card open and retryable.
+    const persistResolution = async (focusedIds: readonly string[]) => {
+      const deliveredSelectedIds = [...focusedIds]
+      await this.store.appendMessage(
+        chatId,
+        timestamped({
+          kind: "memory_interrupt_resolution",
+          interruptId: args.interruptId,
+          correction,
+          selectedIds: deliveredSelectedIds,
+          ...(enforce ? { enforced: true } : {}),
+        }),
+      )
+      this.memory?.logger.event({
+        type: "memory.resume",
+        eventId: `resume:${args.interruptId}`,
+        interruptId: args.interruptId,
+        sessionId: chatId,
+        chatId,
+        id: entry.memoryId,
+        enforced: enforce,
+      })
+      if (enforce) {
+        this.memory?.logger.event({
+          type: "memory.audit_action",
+          eventId: `enforce:${args.interruptId}`,
+          sessionId: chatId,
+          chatId,
+          id: entry.memoryId,
+          action: "enforce",
+        })
+      }
+      this.emitStateChange(chatId, { immediate: true })
+    }
+    let resolution: Promise<void> | undefined
     await this.startTurnForChat({
       chatId,
       provider,
@@ -9848,10 +10135,15 @@ export class AgentCoordinator {
       // Stable across retries: if provider boot fails after the prompt entry is
       // durable, startTurn reuses that entry and its turn number.
       turnId: args.interruptId,
+      continuationView,
       memoryState,
+      isolatedAnalysis: resumedAnalysis,
+      // The reviewed view revision is the explicit acceptance for local
+      // recovery: boot refuses any drift from it.
+      ...(review ? { approvedMemoryViewRevision: continuationView.revision } : {}),
       onMemoryDeliveryAccepted: (focusedIds) => {
-        deliveryAccepted = true
-        deliveredSelectedIds = [...focusedIds]
+        resolution = persistResolution(focusedIds)
+        void resolution.catch(() => this.reportBackgroundError?.(`[memory-resume] Failed to record recovery for chat ${chatId}`))
       },
       resume: {
         interruptId: args.interruptId,
@@ -9859,45 +10151,17 @@ export class AgentCoordinator {
         correction,
         selectedIds,
         ...(entry.turnSettings ? { expectedAccess: { connectionId: entry.turnSettings.connectionId } } : {}),
+        expectedSessionHash: review?.sessionHash ?? semanticHash([provider, chat.sessionToken]),
+        expectedUses: (entry.turnSettings?.expectedUses ?? []).filter(use => selectedIds.includes(use.id)),
         ...(enforce ? { enforce: true, quote: entry.quote } : {}),
       },
     })
-    if (!deliveryAccepted) {
+    if (resolution) await resolution
+    else if (this.activeTurns.get(chatId)?.turnId !== args.interruptId) {
       throw new Error("The coding agent did not accept the interrupt recovery delivery")
     }
-    // The recovery decision becomes durable only after Claude accepted the
-    // continuation. A failed provider boot therefore leaves the card open and
-    // retryable instead of falsely claiming the interrupt was resolved.
-    await this.store.appendMessage(
-      chatId,
-      timestamped({
-        kind: "memory_interrupt_resolution",
-        interruptId: args.interruptId,
-        correction,
-        selectedIds: deliveredSelectedIds,
-        ...(enforce ? { enforced: true } : {}),
-      }),
-    )
-    this.memory?.logger.event({
-      type: "memory.resume",
-      eventId: `resume:${args.interruptId}`,
-      interruptId: args.interruptId,
-      sessionId: chatId,
-      chatId,
-      id: entry.memoryId,
-      enforced: enforce,
-    })
-    if (enforce) {
-      this.memory?.logger.event({
-        type: "memory.audit_action",
-        eventId: `enforce:${args.interruptId}`,
-        sessionId: chatId,
-        chatId,
-        id: entry.memoryId,
-        action: "enforce",
-      })
-    }
-    this.emitStateChange(chatId, { immediate: true })
+    // Otherwise the turn is running and the receipt is still pending: the card
+    // settles when persistResolution fires on real prompt ingress.
   }
 
   async cancel(

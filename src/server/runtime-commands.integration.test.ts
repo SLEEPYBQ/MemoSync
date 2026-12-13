@@ -122,7 +122,7 @@ test('OpenCode command discovery and execution use the live server and existing 
   } finally { await manager.dispose(); rmSync(directory, { recursive: true, force: true }) }
 })
 
-async function preparationFixture(provider: AgentProvider, gate?: Promise<void>, draft = false, onOpenCodeClose?: () => Promise<void>) {
+async function preparationFixture(provider: AgentProvider, gate?: Promise<void>, draft = false, onOpenCodeClose?: () => Promise<void>, supportedModels?: () => Promise<never>, onClaudeClose?: () => void) {
   const directory = mkdtempSync(join(tmpdir(), 'memosync-preparation-'))
   const store = new EventStore(join(directory, 'data'))
   await store.initialize()
@@ -153,9 +153,10 @@ async function preparationFixture(provider: AgentProvider, gate?: Promise<void>,
     startClaudeSession: async args => {
       calls.preparations.push(args); entered.resolve(); install(args)
       return { ...turn, provider: 'claude', commandRuntime: native,
+        ...(supportedModels ? { supportedModels } : {}),
         initialize: async () => { if (gate) await Promise.race([gate, stopped.promise.then(() => { throw new Error('Closed') })]) },
         sendPrompt: async text => { calls.prompts.push(text) }, setModel: async () => {}, setPermissionMode: async () => {},
-        close: () => { close(); stopped.resolve() },
+        close: () => { onClaudeClose?.(); close(); stopped.resolve() },
       }
     },
     piManager: { prepareSession: prepare, getCommandRuntime: () => provider === 'pi' ? native : undefined,
@@ -185,6 +186,35 @@ async function preparationFixture(provider: AgentProvider, gate?: Promise<void>,
   }
 }
 
+test.each([false, true])('Claude model refresh reports only live errors (retired=%s)', async retired => {
+  const remote = Promise.withResolvers<never>()
+  const f = await preparationFixture('claude', undefined, false, undefined, () => remote.promise)
+  const errors: string[] = []
+  f.agent.setBackgroundErrorReporter(s => errors.push(s))
+  try {
+    await f.agent.readCommandCatalog(f.chat.id, false, f.selection); await f.settled()
+    if (retired) await f.agent.shutdownRuntime()
+    remote.reject(new Error('Synthetic catalog failure'))
+    await Bun.sleep(0)
+    expect(errors.filter(s => s.includes('Synthetic catalog failure'))).toHaveLength(retired ? 0 : 1)
+  } finally { await f.cleanup() }
+})
+
+test('cancelling prewarm owns Claude initialization rejection before registry retirement', async () => {
+  const remote = Promise.withResolvers<never>()
+  const pending = deferred(), started = deferred()
+  const f = await preparationFixture('claude', pending.promise, true, undefined, () => { started.resolve(); return remote.promise }, () => remote.reject(new Error('prewarm closed')))
+  const errors: string[] = []
+  f.agent.setBackgroundErrorReporter(s => errors.push(s))
+  try {
+    await f.agent.readCommandCatalog(f.chat.id, false, f.selection)
+    await started.promise
+    await f.agent.discardDraft(f.chat.id)
+    expect(f.calls.closed).toBe(1)
+    expect(errors.filter(s => s.includes('prewarm closed'))).toEqual([])
+  } finally { pending.resolve(); await f.cleanup() }
+})
+
 test.each(['claude', 'codex', 'pi', 'opencode'] as const)('%s prepares a selected native catalog before the first message and reuses its session', async provider => {
   const f = await preparationFixture(provider)
   try {
@@ -197,6 +227,10 @@ test.each(['claude', 'codex', 'pi', 'opencode'] as const)('%s prepares a selecte
     expect(f.calls.prompts).toEqual([])
     expect(f.store.getMessages(f.chat.id)).toEqual([])
     expect(f.store.requireChat(f.chat.id).provider).toBeNull()
+    if (provider === 'codex') {
+      expect(catalog.runtime?.nativeSession).toBeTruthy()
+      expect(f.store.requireChat(f.chat.id).sessionToken).toBeNull()
+    }
     await f.agent.send({ type: 'chat.send', chatId: f.chat.id, content: 'first real message', ...f.selection })
     expect(f.calls.preparations).toHaveLength(1)
     expect(f.agent.getCommandCatalog(f.chat.id).runtime?.nativeInstance).toBe(catalog.runtime?.nativeInstance)

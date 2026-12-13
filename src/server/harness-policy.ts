@@ -2,6 +2,7 @@ import type { AgentProvider } from "../shared/types"
 import { HOST_ACTION_CAPABILITY, HOST_ACTION_TOOL_NAMES } from "../shared/host-actions"
 import type { HostActionAdmissionPolicy, HostAdmissionLease, HostAdmissionScope } from "./host-actions"
 import type { ChatHarnessSnapshot, EngineCapabilities, ExecutionPolicyChoice, ExecutionPolicyState, NativeExecutionPolicy, PolicyCallScope } from "../shared/harness-capabilities"
+import { usesOpencodeV2 } from "./opencode-v2"
 
 export function defaultExecutionPolicy(engine: AgentProvider, legacy = false): NativeExecutionPolicy {
   switch (engine) {
@@ -62,13 +63,14 @@ export class CapabilityRegistry {
     const previous = this.revisions.get(engine)
     const revision = !previous ? 1 : previous.version === version ? previous.revision : previous.revision + 1
     this.revisions.set(engine, { version, revision })
+    const opencodeV2 = engine === "opencode" && usesOpencodeV2(version)
     const verified = engine === "pi" ? version === "1.5.0"
       : engine === "claude" ? ["2.1.241", "2.1.318"].includes(version ?? "")
       : engine === "codex" ? ["0.166.0-alpha.5.1", "0.166.0-alpha.6"].includes(version ?? "")
       : engine === "antigravity" ? Boolean(version && /^1\.5\.(?:1[7-9]|[2-9]\d)/.test(version))
       : engine === "devin" ? version === "3000.17.16"
       : engine === "omp" ? version === "19.5.1"
-      : version === "1.19.5"
+      : version === "1.19.5" || opencodeV2
     const policies: Array<[string, NativeExecutionPolicy]> = engine === "claude" ? [
       ["Ask for native approvals", { engine, permissionMode: "default" }],
       ["Accept file edits", { engine, permissionMode: "acceptEdits" }],
@@ -98,7 +100,7 @@ export class CapabilityRegistry {
         executionOwner: engine === "pi" ? "host" : "native-engine",
         boundary: engine === "pi" ? "tool-gating" : engine === "codex" ? "native-sandbox" : "native-permissions",
         availability: antigravityDeny ? "unavailable" : "available",
-        proof: { version: version ?? "unknown", source: engine === "pi" ? "Pinned @earendil-works/pi-coding-agent 1.5.0 beforeToolCall adapter" : engine === "claude" ? "Claude SDK 0.3.241 Query.setPermissionMode / canUseTool" : engine === "codex" ? "Codex f79b26cc app-server thread/turn policy API" : engine === "antigravity" ? "Antigravity ACP session/request_permission + session/set_config_option" : engine === "devin" ? "Devin Local ACP session/request_permission + session/set_config_option" : engine === "omp" ? "OMP ACP session/request_permission + elicitation/create write form + session/set_config_option" : "OpenCode SDK 1.19.5 session.update permission rules / permission.reply", level: "versioned-api" },
+        proof: { version: version ?? "unknown", source: engine === "pi" ? "Pinned @earendil-works/pi-coding-agent 1.5.0 beforeToolCall adapter" : engine === "claude" ? "Claude SDK 0.3.241 Query.setPermissionMode / canUseTool" : engine === "codex" ? "Codex f79b26cc app-server thread/turn policy API" : engine === "antigravity" ? "Antigravity ACP session/request_permission + session/set_config_option" : engine === "devin" ? "Devin Local ACP session/request_permission + session/set_config_option" : engine === "omp" ? "OMP ACP session/request_permission + elicitation/create write form + session/set_config_option" : opencodeV2 ? "OpenCode 2.5.1 /api/session permissions readback and permission reply" : "OpenCode SDK 1.19.5 session.update permission rules / permission.reply", level: "versioned-api" },
         reason: antigravityDeny
           ? "Antigravity ACP has no native deny-all override; actions already allowed by Antigravity permission rules run without sending session/request_permission."
           : [!verified ? `Runtime version ${version ?? "unknown"} differs from the verified baseline; the native API must acknowledge or reject this policy.` : "Native acknowledgement is required before this policy is effective.",
@@ -110,7 +112,7 @@ export class CapabilityRegistry {
     const hostVerified = engine === "claude" ? ["2.1.241", "2.1.325"].includes(version ?? "")
       : engine === "opencode" ? ["1.17.4", "1.19.5"].includes(version ?? "")
       : engine === "antigravity" || engine === "devin" || engine === "omp" ? false : verified
-    const hostAvailability = engine === "antigravity" || engine === "devin" || engine === "omp" ? "unavailable" : hostVerified ? "available" : "unknown"
+    const hostAvailability = engine === "antigravity" || engine === "devin" || engine === "omp" || opencodeV2 ? "unavailable" : hostVerified ? "available" : "unknown"
     return { engine, revision, executionPolicies, capabilities: [
       { id: "set-execution-policy", availability: "available", revision: 1, executionOwner: "host", proof: { version: "1", source: "MemoSync policy service (desired-state command)", level: "versioned-api" } },
       { id: HOST_ACTION_CAPABILITY, availability: hostAvailability, revision, executionOwner: "host",
@@ -118,8 +120,8 @@ export class CapabilityRegistry {
           : engine === "claude" ? "Claude SDK input replay UUID / tool_use / claudecode/toolUseId (loopback native probe)"
           : engine === "antigravity" ? "Antigravity ACP adapter (host-action MCP tools not wired)"
           : engine === "devin" ? "Devin Local ACP adapter (host-action MCP tools not wired)"
-          : engine === "omp" ? "OMP ACP adapter (host-action MCP tools not wired)" : "OpenCode native prompt parent / tool.execute.before / authenticated MCP ticket (loopback native probe)", level: "versioned-api" },
-        ...(engine === "antigravity" || engine === "devin" || engine === "omp" ? { reason: `Host UI action tools are not wired for ${engine === "devin" ? "Devin Local" : engine === "omp" ? "OMP" : "Antigravity"} ACP sessions.` } : !hostVerified ? { reason: "This runtime version has not been verified." } : {}) },
+          : engine === "omp" ? "OMP ACP adapter (host-action MCP tools not wired)" : opencodeV2 ? "OpenCode 2.5.1: no verified native host-action hook" : "OpenCode native prompt parent / tool.execute.before / authenticated MCP ticket (loopback native probe)", level: "versioned-api" },
+        ...(engine === "antigravity" || engine === "devin" || engine === "omp" ? { reason: `Host UI action tools are not wired for ${engine === "devin" ? "Devin Local" : engine === "omp" ? "OMP" : "Antigravity"} ACP sessions.` } : opencodeV2 ? { reason: "Host UI action tools are not wired for OpenCode 2.5.1." } : !hostVerified ? { reason: "This runtime version has not been verified." } : {}) },
     ] }
   }
 }

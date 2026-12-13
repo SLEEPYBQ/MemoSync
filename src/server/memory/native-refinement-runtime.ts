@@ -21,6 +21,7 @@ import {
 } from "../model-access/runtime";
 import { executableLauncher } from "../model-access/launcher";
 import { startOpencodeServer } from "../opencode-server";
+import { requestV2 } from "../opencode-v2";
 import { buildRegistryModel } from "../pi-agent";
 import { NativeMemoryError } from "./native-discovery";
 
@@ -610,6 +611,8 @@ async function opencodeCall(
       XDG_STATE_HOME: join(dir, "state"),
       OPENCODE_DISABLE_PROJECT_CONFIG: "1",
       OPENCODE_DISABLE_AUTOUPDATE: "1",
+      // Isolated endpoint fixtures have no remote catalog; account mode still needs it.
+      ...(runtime.connectionId ? { OPENCODE_DISABLE_MODELS_FETCH: "1" } : {}),
     },
     config: {
       ...runtime.opencodeConfig,
@@ -626,6 +629,7 @@ async function opencodeCall(
       },
     },
     signal: request.signal,
+    version: runtime.executable.version,
   });
   const call = async (path: string, body: unknown) => {
     const res = await fetch(server.url + path, {
@@ -641,6 +645,103 @@ async function opencodeCall(
     return res.json() as Promise<any>;
   };
   try {
+    if (server.v2) {
+      const req = (path: string, body?: unknown, method?: string) =>
+        requestV2(server, path, request.signal, body, method);
+      const selected = runtime.connectionId
+        ? `memosync/${runtime.model}`
+        : runtime.model;
+      const slash = selected.indexOf("/");
+      if (slash < 1) throw new Error("provider-model-required");
+      // Configured agents register only after native plugins settle.
+      const deadline = Date.now() + 6_000;
+      for (;;) {
+        request.signal.throwIfAborted();
+        const agents = await req("/agent").catch(() => ({ data: undefined }));
+        const registered = Array.isArray(agents.data)
+          && (agents.data as unknown[]).some((a) => a && typeof a === "object" && (a as { id?: unknown }).id === "native-refine");
+        if (registered) break;
+        if (Date.now() > deadline) throw new Error("opencode-failed");
+        await Bun.sleep(50);
+      }
+      const created = (await req("/session", {
+        title: "Ephemeral native refinement",
+        agent: "native-refine",
+        model: {
+          providerID: selected.slice(0, slash),
+          id: selected.slice(slash + 1),
+          ...(request.model.effort ? { variant: request.model.effort } : {}),
+        },
+        permissions: [{ action: "*", resource: "*", effect: "deny" }],
+      })).data;
+      const sid =
+        created && typeof created === "object"
+          ? (created as { id?: unknown }).id
+          : undefined;
+      if (typeof sid !== "string" || !sid) throw new Error("opencode-failed");
+      const box = encodeURIComponent(sid);
+      const promptID = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
+      const queued = (await req(`/session/${box}/prompt`, {
+        text: request.user,
+        id: promptID,
+      })).data;
+      const item =
+        queued && typeof queued === "object" ? (queued as Record<string, unknown>) : {};
+      const payload =
+        item.payload && typeof item.payload === "object"
+          ? (item.payload as Record<string, unknown>)
+          : {};
+      if (
+        item.id !== promptID ||
+        item.sessionID !== sid ||
+        item.type !== "user" ||
+        payload.text !== request.user
+      )
+        throw new Error("opencode-failed");
+      await req(`/experimental/session/${box}/wait`, undefined, "POST");
+      const history = await req(`/session/${box}/message`);
+      const items = Array.isArray(history.data)
+        ? (history.data as Record<string, unknown>[])
+        : [];
+      // One idle outcome, one assistant answer and this exact prompt; an earlier
+      // answer followed by failures or tool calls is not a clean completion.
+      const answers = items.filter((entry) => entry.type === "assistant");
+      if (
+        items[0]?.type !== "idle" ||
+        items[0].outcome !== "succeeded" ||
+        answers.length !== 1 ||
+        !items.some(
+          (entry) =>
+            entry.type === "user" &&
+            entry.id === promptID &&
+            entry.text === request.user,
+        )
+      )
+        throw new Error("opencode-failed");
+      const answer = answers[0];
+      if (!answer || answer.error || answer.finish !== "stop")
+        throw new Error("opencode-failed");
+      const content = Array.isArray(answer.content)
+        ? (answer.content as Array<{ type?: unknown; text?: unknown }>)
+        : [];
+      if (content.some((part) => part.type === "tool"))
+        throw new Error("unexpected-tool");
+      const text = content
+        .filter((part) => part.type === "text" && typeof part.text === "string")
+        .map((part) => part.text as string)
+        .join("");
+      const t = answer.tokens as { input?: number; output?: number; cache?: { read?: number } } | undefined;
+      return {
+        value: parseNativeModelJson(text),
+        usage: t
+          ? {
+              inputTokens: t.input,
+              outputTokens: t.output,
+              cachedInputTokens: t.cache?.read,
+            }
+          : undefined,
+      };
+    }
     const session = await call("/session", {
       title: "Ephemeral native refinement",
       permission: [{ permission: "*", pattern: "*", action: "deny" }],

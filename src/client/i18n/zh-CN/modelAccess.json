@@ -163,5 +163,16 @@
   "upgrade": "升级",
   "upgrading": "正在升级…",
   "upgradeFailed": "升级没有完成。你可以自己运行上面的命令。",
+  "memoryAnalysis": "记忆分析",
+  "memoryAnalysisDescription": "让一个独立模型评估记忆并审计回复。默认关闭。",
+  "memoryAnalysisManual": "仅人工选择",
+  "memoryAnalysisNoConnections": "添加一个兼容的 API 连接后才能启用记忆分析。",
+  "memoryAnalysisMissing": "之前选的连接已不可用",
+  "memoryAnalysisModel": "模型",
+  "memoryAnalysisEndpoint": "端点",
+  "memoryAnalysisConfirmTitle": "为 {{engine}} 启用记忆分析？",
+  "memoryAnalysisDisclosure": "这个独立的模型会收到任务、最近的对话、记忆池（包括未选中和跨项目的条目）、回复和工具结果，用于评估和审计。它不能使用工具。只有你批准的选择和指引才会发给 CLI。可能产生模型调用费用。",
+  "memoryAnalysisEnable": "启用分析",
+  "opencodeVersionSelect": "请选择兼容的 OpenCode 1.x 或 2.5.1 可执行文件。",
   "signedOutShort": "还没有登录"
 }

@@ -6,14 +6,20 @@
 // when its transcript entry exists, so the record can never claim more than
 // the conversation shows. Pure derivation over already-streamed hydrated
 // messages — no extra fetching, no model calls of its own.
-import type { HydratedTranscriptMessage, MemoryCheckupKind } from "../../shared/types"
+import type { HydratedTranscriptMessage, MemoryCheckupKind, MemoryProposalsDecisionEntry, MemoryTransferDecisionEntry } from "../../shared/types"
 
 export type AuditVerdict = "operational" | "injected_without_effect" | "violated" | "not_applicable"
+
+export function countAuditVerdicts(labels: ReadonlyArray<{ label: AuditVerdict; userLabel?: AuditVerdict }>) {
+  const counts: Record<AuditVerdict, number> = { operational: 0, injected_without_effect: 0, violated: 0, not_applicable: 0 }
+  for (const label of labels) counts[label.userLabel ?? label.label] += 1
+  return counts
+}
 
 export interface RecordCandidatesStage {
   entryId: string
   pending?: boolean
-  decision?: "reviewed" | "skipped" | "cancelled" | "expired" | "empty"
+  decision?: MemoryProposalsDecisionEntry["decision"]
   /** Content resolves from the memory store at render time (the transcript
    *  persists candidate ids alone — snapshot content only on old rows). */
   items: Array<{ id: string; content?: string; scope?: string }>
@@ -22,7 +28,7 @@ export interface RecordCandidatesStage {
 export interface RecordTransfersStage {
   entryId: string
   pending?: boolean
-  decision?: "handled" | "skipped" | "cancelled" | "expired" | "empty"
+  decision?: MemoryTransferDecisionEntry["decision"]
   items: Array<{ sourceId: string; sourceLabel: string; content: string }>
 }
 

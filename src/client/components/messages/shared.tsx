@@ -367,7 +367,9 @@ export function MemoryCitationChip({ id, children, note }: { id: string; childre
 
   const fireInterrupt = () => {
     // The anchor quote: the sentence block the chip sits in.
-    const block = chipRef.current?.closest("p, li, td, div")
+    const block = chipRef.current?.closest('p, li, td, div')?.cloneNode(true) as Element | undefined
+    // All citation controls share the sentence, including other chips' Stop buttons.
+    block?.querySelectorAll('[data-memory-interrupt]').forEach(control => control.remove())
     interruptApi!.interrupt(id, block?.textContent?.trim().slice(0, 300) || undefined)
   }
 

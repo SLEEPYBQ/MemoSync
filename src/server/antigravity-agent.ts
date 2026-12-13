@@ -646,7 +646,7 @@ export class AcpAgentManager {
               }
               const restoredId = text(resumed.sessionId)
               // A restore may never land on a different session for local engines.
-              if (isLocalAcpProvider(this.engine) && restoredId && restoredId !== sessionId) {
+              if ((isLocalAcpProvider(this.engine) || args.allowResumeFallback === false) && restoredId && restoredId !== sessionId) {
                 if (this.engine !== "omp") await chat.connection.request("session/close", { sessionId: restoredId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
                 throw new AcpSessionValidationError(`${this.label} returned a different session identifier`)
               }

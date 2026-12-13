@@ -21,7 +21,8 @@ import {
   stripPreviewPathPrefix,
 } from "../shared/preview-proxy"
 import type { ShareMode } from "../shared/share"
-import type { AgentProvider, ChatAttachment } from "../shared/types"
+import type { AgentProvider, ChatAttachment, LocalAcpProvider } from "../shared/types"
+import { isAgentProvider, isLocalAcpProvider } from "../shared/types"
 import { AgentCoordinator } from "./agent"
 import { HarnessPolicyService } from "./harness-policy"
 import { AppSettingsManager } from "./app-settings"
@@ -38,6 +39,7 @@ import { readLlmProviderSnapshot, validateLlmProviderCredentials, writeLlmProvid
 import { getMachineDisplayName } from "./machine-name"
 import { MemoryService } from "./memory"
 import { createBranchJsonCaller, memoryRequestContext } from "./memory/branch-caller"
+import { isolatedAnalysisFor } from "./memory/isolated-analysis"
 import { createCaptureService } from "./memory/capture"
 import { createCheckupService } from "./memory/checkup"
 import { createRevisionService } from "./memory/evolution"
@@ -192,13 +194,17 @@ export function validateUploadFiles(files: Array<{ name: string; size: number }>
 export function createAuditAdmission(args: {
   store: { getChat(chatId: string): { provider: AgentProvider | null } | null }
   isMemoryVisible: (chatId: string, memoryId: string) => boolean
+  hasAnalysisGrant?: (provider: LocalAcpProvider) => boolean
 }): ((input: { chatId: string; memoryId: string }) => string | null) | undefined {
   // Validate the target against the current chat and visible pool.
   return ({ chatId, memoryId }) => {
     const chat = args.store.getChat(chatId)
     if (!chat) return "This is not an active chat."
 
-    if (chat.provider !== "claude" && chat.provider !== "codex") return "Audit actions are only available in a supported MemoSync chat."
+    if (!isAgentProvider(chat.provider)) return "Audit actions are only available in a supported MemoSync chat."
+    if (isLocalAcpProvider(chat.provider) && !args.hasAnalysisGrant?.(chat.provider)) {
+      return "Enable memory analysis for this engine before using audit actions."
+    }
     if (!args.isMemoryVisible(chatId, memoryId)) {
       return "This memory is not in the current chat's Visible Memory Pool."
     }
@@ -856,6 +862,12 @@ async function startLockedMemoSyncServer(
     const model = current?.model ?? lastInit?.model ?? appSettings.getSnapshot().providerDefaults[provider].model
       ?? getServerProviderCatalog(provider).defaultModel
     const localPath = project?.localPath ?? process.cwd()
+    // Local ACP engines never expose their native session to a Board branch;
+    // the user's explicit isolated-analysis grant is the only route, and an
+    // unconfigured local gets no fallback.
+    if (isLocalAcpProvider(provider)) {
+      return { provider, localPath, model, parentSessionToken: null, isolatedAnalysis: isolatedAnalysisFor(provider) }
+    }
     const runtime = current?.runtime ?? await resolveEngineRuntime({ engine: provider, model })
     return { provider, localPath, model: runtime.model, parentSessionToken: chat?.sessionToken ?? null, subprocessEnv: runtime.env, runtime }
   } })
@@ -895,6 +907,9 @@ async function startLockedMemoSyncServer(
   if (memoryRevision) {
     const scan = memoryRevision.scanAndPropose.bind(memoryRevision)
     memoryRevision.scanAndPropose = input => branchMemory.run({ sessionId: input.sessionId }, () => scan(input))
+    // Drafting follows the chat that passed audit admission, not an unrelated route hint.
+    const draft = memoryRevision.draftFor.bind(memoryRevision)
+    memoryRevision.draftFor = (id, meta) => branchMemory.run({ sessionId: meta.sessionId }, () => draft(id, meta))
   }
   // Applies user-reviewed Checkup actions. Detection belongs to the
   // Checkup service; this service only validates and commits those actions.
@@ -941,6 +956,7 @@ async function startLockedMemoSyncServer(
   let agent: AgentCoordinator | null = null
   const auditAdmission = createAuditAdmission({
     store,
+    hasAnalysisGrant: provider => Boolean(isolatedAnalysisFor(provider)),
     isMemoryVisible: (chatId, memoryId) => {
       const chat = store.getChat(chatId)
       return Boolean(chat && memory.injectedFor(chat.projectId, chatId).some((item) => item.id === memoryId))

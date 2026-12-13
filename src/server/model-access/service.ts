@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { getDataDir, getLlmProviderFilePath } from "../../shared/branding"
-import { connectionSupport, compatibleEndpointForEngine, ENGINE_PROTOCOLS, type ApiConnection, type ApiConnectionInput, type EngineId, type EngineSetup, type EngineStatus, type ModelAccessSnapshot } from "../../shared/model-access"
+import { connectionSupport, compatibleEndpointForEngine, ENGINE_PROTOCOLS, memoryAnalysisTarget, type ApiConnection, type ApiConnectionInput, type EngineId, type EngineSetup, type EngineStatus, type ModelAccessSnapshot } from "../../shared/model-access"
 import type { LlmProviderSnapshot } from "../../shared/types"
 import { AGENT_PROVIDERS, isLocalAcpProvider } from "../../shared/types"
 import { readLlmProviderSnapshot } from "../llm-provider"
@@ -49,6 +49,9 @@ const ENGINE_MODEL_CACHE_VERSION = 2
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+function sameMemoryAnalysisTarget(a: NonNullable<EngineSetup["memoryAnalysis"]>, b: NonNullable<EngineSetup["memoryAnalysis"]>) {
+  return a.connectionId === b.connectionId && a.model === b.model && a.protocol === b.protocol && a.baseUrl === b.baseUrl
 }
 function modelString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 1000 && !/[\r\n\x00]/.test(value)
@@ -259,7 +262,7 @@ export class ModelAccessService {
   setup(engine: EngineId): EngineSetup {
     const configured = this.data.engines[engine]
     if (configured && (engine === "antigravity" || isLocalAcpProvider(engine)) && configured.access?.mode === "connection") {
-      return { ...(configured.executablePath !== undefined ? { executablePath: configured.executablePath } : {}), ...(isLocalAcpProvider(engine) && configured.localAcpEnabled === true ? { localAcpEnabled: true } : {}), access: { mode: "account" } }
+      return { ...(configured.executablePath !== undefined ? { executablePath: configured.executablePath } : {}), ...(isLocalAcpProvider(engine) && configured.localAcpEnabled === true ? { localAcpEnabled: true } : {}), ...(isLocalAcpProvider(engine) && configured.localAcpEnabled === true && configured.memoryAnalysis ? { memoryAnalysis: configured.memoryAnalysis } : {}), access: { mode: "account" } }
     }
     return configured ?? legacyEngineSetup(engine, this.env, this.connections())
   }
@@ -304,6 +307,8 @@ export class ModelAccessService {
     const previousKey = existing?.keySource === "stored" ? await this.readCredential(id) : undefined
     const key = input.apiKey === undefined ? previousKey : input.apiKey?.trim() || undefined
     const connection: ApiConnection = { ...clean, id, keySource: key ? "stored" : "none" }
+    // Whitelist metadata above; unknown request fields and apiKey can never reach this file.
+    const keyChanged = key !== previousKey
     const reconciledEngines = { ...this.data.engines }
     for (const engine of engines) {
       const setup = reconciledEngines[engine]
@@ -313,9 +318,16 @@ export class ModelAccessService {
         const { defaultModel: _, ...nextAccess } = access
         reconciledEngines[engine] = { ...setup, access: nextAccess }
       }
+      const target = reconciledEngines[engine]?.memoryAnalysis
+      if (target?.connectionId === id) {
+        const rebuilt = memoryAnalysisTarget(connection, target.model)
+        // The consent was pinned to an endpoint, model and key — any change revokes it.
+        if (keyChanged || !rebuilt || !sameMemoryAnalysisTarget(rebuilt, target)) {
+          const { memoryAnalysis: _revoked, ...nextSetup } = reconciledEngines[engine]!
+          reconciledEngines[engine] = nextSetup
+        }
+      }
     }
-    // Whitelist metadata above; unknown request fields and apiKey can never reach this file.
-    const keyChanged = key !== previousKey
     if (keyChanged) await this.writeCredential(id, key ?? null)
     try { this.persist({ ...this.data, connections: [...this.data.connections.filter(c => c.id !== id), connection], engines: reconciledEngines }) }
     catch (error) {
@@ -331,8 +343,15 @@ export class ModelAccessService {
     if (!connection) throw new Error("connection-missing")
     // Keep engine references so deletion reports connection-missing rather than silently using an account.
     const previousKey = connection.keySource === "stored" ? await this.readCredential(id) : undefined
+    const reconciledEngines = { ...this.data.engines }
+    for (const engine of engines) {
+      const setup = reconciledEngines[engine]
+      if (setup?.memoryAnalysis?.connectionId !== id) continue
+      const { memoryAnalysis: _revoked, ...nextSetup } = setup
+      reconciledEngines[engine] = nextSetup
+    }
     if (previousKey !== undefined) await this.writeCredential(id, null)
-    try { this.persist({ ...this.data, connections: this.data.connections.filter(c => c.id !== id) }) }
+    try { this.persist({ ...this.data, connections: this.data.connections.filter(c => c.id !== id), engines: reconciledEngines }) }
     catch (error) {
       if (previousKey !== undefined) await this.writeCredential(id, previousKey)
       throw error
@@ -355,8 +374,28 @@ export class ModelAccessService {
       if (!compatibleEndpointForEngine(engine, c)) throw new Error("connection-protocol-unsupported")
       if (access.defaultModel && !c.models.some(m => m.id === access.defaultModel)) throw new Error("model-unavailable")
     }
+    // The isolated memory analysis grant only exists for enabled local ACP engines,
+    // is rebuilt from the trusted connection so request fields can't be smuggled in,
+    // and must match the requested choice exactly — never silently retargeted.
+    let memoryAnalysis: EngineSetup["memoryAnalysis"]
+    if (setup.memoryAnalysis !== undefined) {
+      const requested = setup.memoryAnalysis
+      if (!isLocalAcpProvider(engine) || setup.localAcpEnabled !== true
+        || typeof requested !== "object" || !requested
+        || typeof requested.connectionId !== "string" || typeof requested.model !== "string"
+        || (requested.protocol !== "openai-chat" && requested.protocol !== "openai-responses")
+        || typeof requested.baseUrl !== "string") throw new Error("engine-setup-invalid")
+      const targetConnection = this.connection(requested.connectionId)
+      const rebuilt = targetConnection && !targetConnection.readOnly ? memoryAnalysisTarget(targetConnection, requested.model) : undefined
+      if (!rebuilt || !sameMemoryAnalysisTarget(rebuilt, requested)) throw new Error("engine-setup-invalid")
+      // An unrelated save that keeps the same choice keeps the SAME stored
+      // object — in-flight analysis grants are identity-pinned, and only a
+      // real revoke + re-enable may replace the reference.
+      const current = this.data.engines[engine]?.memoryAnalysis
+      memoryAnalysis = current && sameMemoryAnalysisTarget(current, rebuilt) ? current : rebuilt
+    }
     // localAcpEnabled persists only on the explicit opt-in form of the call.
-    this.persist({ ...this.data, engines: { ...this.data.engines, [engine]: { access, ...(setup.executablePath !== undefined ? { executablePath: setup.executablePath } : {}), ...(isLocalAcpProvider(engine) && setup.localAcpEnabled === true ? { localAcpEnabled: true } : {}) } } })
+    this.persist({ ...this.data, engines: { ...this.data.engines, [engine]: { access, ...(setup.executablePath !== undefined ? { executablePath: setup.executablePath } : {}), ...(isLocalAcpProvider(engine) && setup.localAcpEnabled === true ? { localAcpEnabled: true } : {}), ...(memoryAnalysis ? { memoryAnalysis } : {}) } } })
     await this.refreshExecutables()
   }) }
   /**
@@ -433,7 +472,7 @@ export class ModelAccessService {
       let account: OpencodeAccountResult | AntigravityAccountResult | LocalAcpAccountResult | undefined
       if (!problem && setup.access.mode === "account" && engine !== "pi") {
         if (accountIsolated) problem = "account-signed-out"
-        else if (engine === "opencode") { account = await probeOpencodeAccount(executable.path!, this.env); problem = account.problem }
+        else if (engine === "opencode") { account = await probeOpencodeAccount(executable.path!, this.env, executable.version); problem = account.problem }
         else if (engine === "antigravity") { account = await probeAntigravityAccount(executable.path!, this.env); problem = account.problem }
         else if (isLocalAcpProvider(engine)) {
           // Installed but not opted in is its own status; enabled engines run

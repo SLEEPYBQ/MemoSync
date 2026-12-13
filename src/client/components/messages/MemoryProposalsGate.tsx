@@ -40,6 +40,7 @@ const DECISION_LABELS: Record<NonNullable<MemoryProposalsHydratedMessage["decisi
   get cancelled() { return t("memory:cancelledWithTheTurn") },
   get expired() { return t("memory:expiredServerRestarted") },
   get empty() { return t("memory:nothingNew") },
+  get failed() { return t("memory:failed") },
 }
 
 export const MEMORY_PROPOSALS_HELP_COPY =
@@ -136,6 +137,13 @@ export function MemoryProposalsGate({
     return candidateReviewState(live, localDismissedIds.has(c.id)) === "candidate"
   }).length
   const handled = total - pendingCount
+
+  if (message.decision === "failed") return (
+    <div role="alert" className={MEMORY_CARD}>
+      <span className="font-medium">{t("memory:step1ReviewNewMemoryCandidates")}</span>{" "}
+      <span className="text-destructive">{t("memory:failed")}</span>
+    </div>
+  )
 
   if (message.pending && message.candidates.length === 0 && !message.decision) {
     return (

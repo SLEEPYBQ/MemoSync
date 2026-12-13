@@ -7,6 +7,7 @@ import { knownInstallDirectories, type ExecutableEnvironment } from "./discovery
 import { executableLauncher } from "./launcher"
 import { ANTIGRAVITY_MINIMUM_VERSION, meetsMinimumVersion, parseExecutableVersion, runExecutableProbe } from "./probe"
 import { readSdkInstallation, type SdkInstallation } from "./sdk-installation"
+import { usesOpencodeV2 } from "../opencode-v2"
 import { PI_SDK_MINIMUM, PiVersionError, readPiInstallation } from "./pi-installation"
 
 /** Dependency seam for tests: fake SDK and installation roots, never host CLIs. */
@@ -81,6 +82,9 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
             const name = engine === "antigravity" ? "Antigravity" : "OpenCode"
             return { state: "incompatible", version, belowMinimum: true, detail: `${name} ${version} is below the minimum ${minimumVersion}` }
           }
+          // Only the verified 2.5.1 wire adapter may carry an OpenCode 2.x runtime.
+          if (engine === "opencode" && Number(version.split(".")[0]) >= 2 && !usesOpencodeV2(version))
+            return { state: "incompatible", version, detail: `OpenCode ${version} has no verified server adapter. Select 2.5.1 or a compatible 1.x executable.` }
           if (engine === "codex") {
             const capability = await runExecutableProbe(launcher, ["app-server", "--help"], env, timeoutMs)
             if (!capability.ok) return { state: "incompatible", version, detail: `Codex app-server is unavailable: ${capability.detail}` }

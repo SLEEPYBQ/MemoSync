@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { executableLauncher } from './model-access/launcher'
 import { killProcessTree } from './process-utils'
+import { opencodeV2Config, usesOpencodeV2 } from './opencode-v2'
 import type { RuntimeEnv } from './model-access/legacy'
 
 export type OpencodeConfig = Record<string, unknown>
@@ -30,6 +31,7 @@ export interface OpencodeServer {
   child: ChildProcess
   url: string
   authorization: string
+  v2?: boolean
   close(): Promise<void>
 }
 
@@ -51,14 +53,17 @@ export async function stopOpencodeProcess(child: ChildProcess): Promise<void> {
 
 export async function startOpencodeServer(args: {
   executable: string; cwd: string; env: RuntimeEnv; config?: OpencodeConfig; signal?: AbortSignal
+  version?: string; systemPrompt?: string
 }): Promise<OpencodeServer> {
   args.signal?.throwIfAborted()
   const launcher = await executableLauncher(args.executable, args.env)
   args.signal?.throwIfAborted()
+  const v2 = usesOpencodeV2(args.version)
+  const config = v2 ? opencodeV2Config(args.config ?? {}, args.systemPrompt) : { ...args.config, share: 'disabled', autoupdate: false }
   const password = randomUUID()
   const child = spawn(launcher.command, [...launcher.args, 'serve', '--hostname=127.0.0.1', '--port=0'], {
     cwd: args.cwd, env: { ...args.env, OPENCODE_CLIENT: 'app', OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...args.config, share: 'disabled', autoupdate: false }) },
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config) },
     detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
   })
   let closing: Promise<void> | undefined
@@ -77,7 +82,7 @@ export async function startOpencodeServer(args: {
       const timer = setTimeout(() => fail({ code: 'STARTUP_TIMEOUT' }), 9000)
       const data = (chunk: Buffer) => {
         output = (output + chunk.toString()).slice(-4096)
-        const match = /opencode server listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(output)
+        const match = (v2 ? /(?:^|\n)server listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/ : /opencode server listening on (http:\/\/127\.0\.0\.1:\d+)\r?\n/).exec(output)
         if (match) resolve(match[1]!)
       }
       child.stdout!.on('data', data)
@@ -92,7 +97,7 @@ export async function startOpencodeServer(args: {
     child.stderr!.off('data', collect)
     child.stderr!.resume()
     child.stdout!.resume()
-    return { child, url, authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, close }
+    return { child, url, authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, close, v2 }
   } catch (error) {
     await close()
     throw error
