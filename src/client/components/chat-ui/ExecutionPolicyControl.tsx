@@ -14,6 +14,8 @@ export function executionPolicyKey(policy: NativeExecutionPolicy | null): string
     case "pi": return `pi:${policy.toolGate}`
     case "opencode": return `opencode:${policy.permission}`
     case "antigravity": return `antigravity:${policy.permission}`
+    case "devin":
+    case "omp": return `${policy.engine}:${policy.permission}`
   }
 }
 
@@ -43,6 +45,9 @@ export function executionPolicyLabel(policy: NativeExecutionPolicy | null): stri
     case "opencode":
     case "antigravity":
       return policy.permission === "ask" ? t("harness:ask") : policy.permission === "allow" ? t("harness:allowTools") : t("harness:denyTools")
+    case "devin":
+    case "omp":
+      return t("harness:localAcpAsk")
   }
 }
 
@@ -67,6 +72,8 @@ export function policyIcon(policy: NativeExecutionPolicy): LucideIcon {
     case "pi": return policy.toolGate === "read-only" ? Eye : policy.toolGate === "ask" ? Hand : ShieldOff
     case "opencode":
     case "antigravity": return policy.permission === "deny" ? Ban : policy.permission === "ask" ? Hand : ShieldOff
+    case "devin":
+    case "omp": return Hand
   }
 }
 
@@ -82,6 +89,8 @@ function policyDescription(policy: NativeExecutionPolicy): string {
     case "pi": return t(`harness:desc_pi_${policy.toolGate}`)
     case "opencode": return t(`harness:desc_opencode_${policy.permission}`)
     case "antigravity": return t(`harness:desc_antigravity_${policy.permission}`)
+    case "devin":
+    case "omp": return t(`harness:desc_${policy.engine}_ask`)
   }
 }
 

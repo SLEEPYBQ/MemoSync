@@ -1,20 +1,24 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { realpath } from "node:fs/promises"
 import { createHash } from "node:crypto"
-import type { TranscriptEntry } from "../shared/types"
+import type { LocalAcpProvider, TranscriptEntry } from "../shared/types"
+import { isLocalAcpProvider } from "../shared/types"
 import type { RuntimeCommand, RuntimeSourceProof } from "../shared/runtime-commands"
 import { normalizeToolCall } from "../shared/tools"
 import { discovery, type NativeCommandRuntime } from "./command-registry"
 import type { HarnessEvent, HarnessToolRequest, HarnessTurn } from "./harness-types"
 import { resolveEngineRuntime, type EngineRuntime } from "./model-access/runtime"
+import { localAcpCatalog } from "./model-access/local-acp"
 import { executableLauncher } from "./model-access/launcher"
 import { acpV1Capabilities, boundedWait, terminateAcpProcess } from "./acp-client"
 import { AcpSessionConnection } from "./acp-session"
+import { createOmpAcpConnection } from "./omp-acp"
 import type { NativeExecutionPolicy } from "../shared/harness-capabilities"
 import type { AntigravityParentLaunch } from "./memory/parent-launch"
 
 type JsonObject = Record<string, unknown>
-type AntigravityPolicy = Extract<NativeExecutionPolicy, { engine: "antigravity" }>
+export type AcpEngineId = "antigravity" | LocalAcpProvider
+type AcpPolicy = Extract<NativeExecutionPolicy, { engine: AcpEngineId }>
 const record = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {}
 const array = (value: unknown): JsonObject[] => Array.isArray(value) ? value.map(record) : []
 const text = (value: unknown) => typeof value === "string" ? value : ""
@@ -206,12 +210,14 @@ interface ChatAcp {
   instance: string
   key: string
   cwd: string
-  connection: AntigravityAcpConnection
+  connection: AcpSessionConnection
   runtime: EngineRuntime
   agentCapabilities?: JsonObject
   sessionId?: string
   initializingSessionId?: string
   systemPrompt?: string
+  /** configOptions reported by the session/new or restore that opened sessionId. */
+  configOptions?: JsonObject[]
   commands: Map<string, AdvertisedCommand>
   commandListeners: Set<() => void>
   commandRuntime?: NativeCommandRuntime
@@ -222,6 +228,8 @@ interface ChatAcp {
     promptSettled: Promise<void>
     notification(method: string, params: JsonObject): void
     serverRequest(id: string | number, method: string, params: JsonObject): void
+    /** OMP one-shot write-approval form; live turn closure, never the first args. */
+    form?: (request: { id: string | number; sessionId: string; message: string; signal: AbortSignal }) => Promise<boolean>
     fail(message: string): void
     cancel(): void
   }
@@ -241,7 +249,7 @@ export interface StartAntigravityTurnArgs {
   allowResumeFallback?: boolean
   planMode?: boolean
   signal?: AbortSignal
-  executionPolicy?: AntigravityPolicy
+  executionPolicy?: AcpPolicy
   isPolicyCurrent?: () => boolean
   onExecutionPolicyApplied?: (nativeSessionId?: string) => Promise<void>
   onToolRequest?: (request: HarnessToolRequest) => Promise<unknown>
@@ -250,11 +258,20 @@ export interface StartAntigravityTurnArgs {
 }
 
 const DEFAULT_SYSTEM_PROMPT = "Use the memory context supplied with the current user message for that turn. Earlier memory blocks are historical snapshots and may have been updated."
+// Only manager-owned errors and fixed codes may reach the local chat transcript.
+class AcpSessionValidationError extends Error {}
+const SAFE_LOCAL_STARTUP_ERRORS = new Set([
+  "model-unavailable",
+  "Stale execution policy acknowledgement",
+  "ACP session recovery not supported",
+  "ACP session id required",
+  "ACP session busy or requires reconnect",
+])
 const MAX_TRACKED_SESSION_CWDS = 1024
 const sameCwd = (left: string, right: string) =>
   process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right
 
-export class AntigravityAgentManager {
+export class AcpAgentManager {
   private readonly chats = new Map<string, ChatAcp>()
   private readonly pending = new Map<string, { promise: Promise<ChatAcp>; controller: AbortController }>()
   private readonly generations = new Map<string, number>()
@@ -262,7 +279,8 @@ export class AntigravityAgentManager {
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly sessionCwds = new Map<string, string>()
   private disposed = false
-  constructor(private readonly spawnProcess: typeof spawn = spawn) {}
+  constructor(readonly engine: AcpEngineId, private readonly spawnProcess: typeof spawn = spawn) {}
+  private get label() { return this.engine === "devin" ? "Devin Local" : this.engine === "omp" ? "OMP" : "Antigravity" }
 
   private async stop(chat: ChatAcp) {
     if (chat.closed) return
@@ -279,10 +297,13 @@ export class AntigravityAgentManager {
       }
     }
     await chat.initializing?.done.catch(() => {})
-    if (!chat.connection.isClosed && chat.sessionId) {
+    // OMP treats session/close as discarding a never-prompted thread. A stop
+    // can race the first prompt after MemoSync has already stored its handle,
+    // so the connection retirement alone reaps it.
+    if (this.engine !== "omp" && !chat.connection.isClosed && chat.sessionId) {
       await chat.connection.request("session/close", { sessionId: chat.sessionId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
     }
-    chat.connection.fail(new Error("Antigravity session closed"))
+    chat.connection.fail(new Error(`${this.label} session closed`))
     chat.commandListeners.clear()
     await terminateAcpProcess(chat.connection)
   }
@@ -291,6 +312,7 @@ export class AntigravityAgentManager {
     const chat = this.chats.get(chatId)
     if (!chat?.sessionId || chat.closed) return undefined
     const version = chat.runtime.executable.version ?? "unknown"
+    const label = this.label
     const commandSource: RuntimeSourceProof = { api: "ACP session/update available_commands_update", version, evidence: "native-response" }
     const unsupportedSource: RuntimeSourceProof = { api: "ACP session/new", version, evidence: "public-api" }
     return chat.commandRuntime ??= {
@@ -318,8 +340,8 @@ export class AntigravityAgentManager {
         }))
         return {
           commands: discovery("ready", items, commandSource),
-          skills: discovery("unsupported", [], unsupportedSource, "Antigravity ACP does not expose skill inventory"),
-          connectors: discovery("unsupported", [], unsupportedSource, "Antigravity ACP does not expose MCP connector status"),
+          skills: discovery("unsupported", [], unsupportedSource, `${label} ACP does not expose skill inventory`),
+          connectors: discovery("unsupported", [], unsupportedSource, `${label} ACP does not expose MCP connector status`),
         }
       },
     }
@@ -363,10 +385,26 @@ export class AntigravityAgentManager {
     this.sessionCwds.set(sessionId, cwd)
   }
 
+  // A set_config_option reply may carry only the option it changed — merge by
+  // id so e.g. a mode-only ack never drops the tracked model config.
+  private trackConfigOptions(chat: ChatAcp, options: JsonObject[]) {
+    if (!options.length) return
+    const merged = new Map<string, JsonObject>()
+    for (const option of array(chat.configOptions)) {
+      const id = text(option.id)
+      if (id) merged.set(id, option)
+    }
+    for (const option of options) {
+      const id = text(option.id)
+      if (id) merged.set(id, { ...merged.get(id), ...option })
+    }
+    chat.configOptions = [...merged.values()]
+  }
+
   private async verifySessionCwdOwnership(chat: ChatAcp, sessionId: string, cwd: string, signal: AbortSignal) {
     const known = this.sessionCwds.get(sessionId)
     if (known && !sameCwd(known, cwd)) {
-      throw new Error("Antigravity session belongs to a different project directory")
+      throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
     }
     if (known && sameCwd(known, cwd)) return
     const listCap = record(record(chat.agentCapabilities).sessionCapabilities).list
@@ -383,7 +421,7 @@ export class AntigravityAgentManager {
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
             this.rememberSessionCwd(id, resolvedItemCwd)
             if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
-              throw new Error("Antigravity session belongs to a different project directory")
+              throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
             }
           }
           if (id === sessionId) listedInCwd = true
@@ -402,7 +440,7 @@ export class AntigravityAgentManager {
             const resolvedItemCwd = await realpath(itemCwd).catch(() => itemCwd)
             this.rememberSessionCwd(id, resolvedItemCwd)
             if (id === sessionId && !sameCwd(resolvedItemCwd, cwd)) {
-              throw new Error("Antigravity session belongs to a different project directory")
+              throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
             }
           }
           allCursor = text(allListed.nextCursor) || undefined
@@ -410,7 +448,7 @@ export class AntigravityAgentManager {
         }
       }
     } catch (error) {
-      if (error instanceof Error && error.message.includes("different project directory")) throw error
+      if (error instanceof AcpSessionValidationError) throw error
       signal.throwIfAborted()
       // Ignore optional session/list errors (-32601 etc.) on servers that do not implement listing.
     }
@@ -423,19 +461,26 @@ export class AntigravityAgentManager {
     const generation = this.generations.get(args.chatId) ?? 0
     if (previous) await this.retire(args.chatId, previous)
     args.signal?.throwIfAborted()
-    if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error("Antigravity start cancelled")
+    if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error(`${this.label} start cancelled`)
     const launcher = runtime.launcher ?? await executableLauncher(runtime.executable.path!, runtime.env)
     args.signal?.throwIfAborted()
-    if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error("Antigravity start cancelled")
+    if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error(`${this.label} start cancelled`)
     const child = this.spawnProcess(launcher.command, [...launcher.args, ...(runtime.args.length ? runtime.args : ["acp"])], {
       cwd: args.cwd, env: runtime.env as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32", windowsHide: true,
     })
-    const connection = new AntigravityAcpConnection(child)
+    // OMP installs the live-turn approval-form closure, never the first args;
+    // it cannot be used until initialize completes (chat.turn is set per turn).
+    let chat!: ChatAcp
+    const connection: AcpSessionConnection = this.engine === "omp"
+      ? createOmpAcpConnection(child, request => chat?.turn?.form?.(request) ?? Promise.resolve(false))
+      : this.engine === "devin"
+        ? new AcpSessionConnection(child, this.label)
+        : new AntigravityAcpConnection(child)
     let stderr = ""
     child.stderr?.setEncoding("utf8")
     child.stderr?.on("data", chunk => { stderr = `${stderr}${chunk}`.slice(-8_000) })
-    const chat: ChatAcp = {
+    chat = {
       instance: crypto.randomUUID(),
       key,
       cwd: args.cwd,
@@ -471,12 +516,14 @@ export class AntigravityAgentManager {
     try {
       chat.agentCapabilities = (await connection.initialize(args.signal)).agentCapabilities
       args.signal?.throwIfAborted()
-      if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error("Antigravity start cancelled")
+      if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error(`${this.label} start cancelled`)
       this.chats.set(args.chatId, chat)
       return chat
     } catch (error) {
       await terminateAcpProcess(connection).catch(() => {})
-      const detail = stderr.trim()
+      // Startup stderr is Antigravity diagnostics only; local engine failures
+      // never echo peer output into the transcript.
+      const detail = this.engine === "antigravity" ? stderr.trim() : ""
       throw error instanceof Error && detail ? new Error(`${error.message}${error.message.includes(detail) ? "" : `: ${detail}`}`) : error
     }
   }
@@ -491,39 +538,45 @@ export class AntigravityAgentManager {
     const assertCurrent = () => {
       args.signal?.throwIfAborted()
       if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) {
-        throw new Error("Antigravity start cancelled")
+        throw new Error(`${this.label} start cancelled`)
       }
     }
     assertCurrent()
-    if (args.forkSession) throw new Error("Antigravity ACP does not support session fork")
+    if (args.forkSession) throw new Error(`${this.label} ACP does not support session fork`)
+    if (isLocalAcpProvider(this.engine) && args.planMode) throw new Error(`${this.label} ACP does not support plan mode`)
     if (args.executionPolicy?.permission === "deny") {
-      throw new Error("Antigravity ACP cannot enforce a deny-all execution policy because actions allowed by Antigravity rules bypass session/request_permission")
+      throw new Error(`${this.label} ACP cannot enforce a deny-all execution policy because actions allowed by ${this.label} rules bypass session/request_permission`)
     }
     args = { ...args, cwd: await realpath(args.cwd) }
     assertCurrent()
-    const runtime = args.runtime ?? await resolveEngineRuntime({ engine: "antigravity", model: args.model })
-    if (runtime.engine !== "antigravity") throw new Error("engine-runtime-mismatch")
+    const runtime = args.runtime ?? await resolveEngineRuntime({ engine: this.engine, model: args.model })
+    if (runtime.engine !== this.engine) throw new Error("engine-runtime-mismatch")
     assertCurrent()
     await Promise.all([this.interruptions.get(args.chatId), this.stopping.get(args.chatId)])
     assertCurrent()
-    if (this.pending.has(args.chatId)) throw new Error("Antigravity chat is starting")
+    if (this.pending.has(args.chatId)) throw new Error(`${this.label} chat is starting`)
     const startController = new AbortController()
     const signalForStart = args.signal ? AbortSignal.any([args.signal, startController.signal]) : startController.signal
     const pending = { controller: startController, promise: this.ensureConnection({ ...args, signal: signalForStart }, runtime) }
     this.pending.set(args.chatId, pending)
     let chat: ChatAcp
-    try { chat = await pending.promise } finally { if (this.pending.get(args.chatId) === pending) this.pending.delete(args.chatId) }
+    try { chat = await pending.promise } catch (error) {
+      args.signal?.throwIfAborted()
+      throw this.sanitizedLocalStartupError(error)
+    } finally { if (this.pending.get(args.chatId) === pending) this.pending.delete(args.chatId) }
     startController.signal.throwIfAborted()
     assertCurrent()
-    if (chat.closed) throw new Error("Antigravity start cancelled")
-    if (chat.turn || chat.initializing) throw new Error("Antigravity chat is already running")
-    const systemPrompt = args.systemPrompt ?? DEFAULT_SYSTEM_PROMPT
-    args.onLaunch?.({ provider: "antigravity", options: { model: runtime.model || args.model, runtime, systemPrompt } })
+    if (chat.closed) throw new Error(`${this.label} start cancelled`)
+    if (chat.turn || chat.initializing) throw new Error(`${this.label} chat is already running`)
+    // AG's systemPrompt _meta is Antigravity dialect; local ACP engines get none.
+    const systemPrompt = this.engine === "antigravity" ? (args.systemPrompt ?? DEFAULT_SYSTEM_PROMPT) : undefined
+    if (this.engine === "antigravity") args.onLaunch?.({ provider: "antigravity", options: { model: runtime.model || args.model, runtime, systemPrompt } })
     let initialized!: () => void
     const initialization = { controller: new AbortController(), done: new Promise<void>(resolve => { initialized = resolve }) }
     chat.initializing = initialization
     const initSignal = args.signal ? AbortSignal.any([args.signal, initialization.controller.signal]) : initialization.controller.signal
     let sessionId = ""
+    let confirmedModel = ""
     try {
       try {
         sessionId = args.sessionToken === null ? "" : (args.sessionToken || chat.sessionId || "")
@@ -532,6 +585,7 @@ export class AntigravityAgentManager {
           chat.sessionId = undefined
           chat.systemPrompt = undefined
           chat.commandRuntime = undefined
+          chat.configOptions = undefined
           chat.commands.clear()
           for (const listener of chat.commandListeners) listener()
           await chat.connection.request("session/close", { sessionId: previousSessionId }, CLOSE_REQUEST_TIMEOUT_MS, initSignal).catch(() => {})
@@ -547,10 +601,12 @@ export class AntigravityAgentManager {
             mcpServers: [],
             ...(systemPrompt ? { _meta: { antigravity: { systemPrompt: { append: systemPrompt } } } } : {}),
           }, 20_000, initSignal)
+          chat.configOptions = array(created.configOptions)
           const createdId = text(created.sessionId)
           if (createdId) chat.initializingSessionId = createdId
           return createdId
         }
+        const creatingSession = !sessionId
         if (sessionId) {
           await this.verifySessionCwdOwnership(chat, sessionId, args.cwd, initSignal)
           if (sessionId !== chat.sessionId || chat.systemPrompt !== systemPrompt) {
@@ -571,8 +627,9 @@ export class AntigravityAgentManager {
             try {
               // Capability-gated shared restore quarantines replayed history;
               // legacy peers advertising neither still accept the adapter's
-              // historical session/resume.
-              const resumed = load || resume
+              // historical session/resume. Local peers never receive an
+              // unadvertised resume — restore goes through capabilities only.
+              const resumed = isLocalAcpProvider(this.engine) || load || resume
                 ? await chat.connection.restoreSession(capabilities, restoreParams, initSignal)
                 : await chat.connection.request("session/resume", restoreParams, 15_000, initSignal)
               const resumedCwd = text(resumed.cwd) || text(record(resumed._meta).cwd)
@@ -581,18 +638,40 @@ export class AntigravityAgentManager {
                 if (!sameCwd(resolvedResumedCwd, args.cwd)) {
                   const foreignId = text(resumed.sessionId) || sessionId
                   this.rememberSessionCwd(foreignId, resolvedResumedCwd)
-                  await chat.connection.request("session/close", { sessionId: foreignId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
-                  throw new Error("Antigravity session belongs to a different project directory")
+                  // Never close a foreign OMP thread — it may be live in
+                  // another client; dropping the connection releases it.
+                  if (this.engine !== "omp") await chat.connection.request("session/close", { sessionId: foreignId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
+                  throw new AcpSessionValidationError(`${this.label} session belongs to a different project directory`)
                 }
               }
-              sessionId = text(resumed.sessionId) || sessionId
+              const restoredId = text(resumed.sessionId)
+              // A restore may never land on a different session for local engines.
+              if (isLocalAcpProvider(this.engine) && restoredId && restoredId !== sessionId) {
+                if (this.engine !== "omp") await chat.connection.request("session/close", { sessionId: restoredId }, CLOSE_REQUEST_TIMEOUT_MS).catch(() => {})
+                throw new AcpSessionValidationError(`${this.label} returned a different session identifier`)
+              }
+              // The restored session's own options replace — never merge with —
+              // what a different session announced.
+              chat.configOptions = array(resumed.configOptions)
+              if (isLocalAcpProvider(this.engine)) {
+                // A restored session reporting a restrictive mode is never
+                // silently widened to an editing mode.
+                const reportedMode = text(chat.configOptions.find(option => text(option.id) === "mode")?.currentValue)
+                const restrictive = reportedMode === "plan" || (this.engine === "devin" && reportedMode === "ask")
+                if (restrictive) throw new AcpSessionValidationError(`${this.label} session is in ${reportedMode} mode; a restrictive mode is never widened`)
+              }
+              sessionId = restoredId || sessionId
               chat.initializingSessionId = sessionId
             } catch (error) {
               initSignal.throwIfAborted()
               assertCurrent()
               // Only the legacy, unadvertised resume path retains missing-draft
               // fallback; any advertised restore must fail rather than silently
-              // substitute a new session for the persisted conversation.
+              // substitute a new session for the persisted conversation. Local
+              // engines never fall back to unadvertised resume or session/new.
+              if (isLocalAcpProvider(this.engine)) {
+                throw this.sanitizedLocalStartupError(error, `${this.label} could not restore the saved session. Check the CLI account and project.`)
+              }
               if (load || resume || args.allowResumeFallback === false || !isRecoverableAntigravityResumeError(error)) {
                 throw error
               }
@@ -604,12 +683,28 @@ export class AntigravityAgentManager {
         }
         initSignal.throwIfAborted()
         assertCurrent()
-        if (!sessionId) throw new Error("Antigravity did not return a session identifier")
+        if (!sessionId) throw new AcpSessionValidationError(`${this.label} did not return a session identifier`)
         this.rememberSessionCwd(sessionId, args.cwd)
-        const desiredMode = args.planMode ? "plan" : "default"
-        const desiredModel = args.model || runtime.model
-        if (desiredModel) {
-          await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: desiredModel }, 10_000, initSignal)
+        // Devin runs accept-edits (native Code), OMP default — a restrictive
+        // user choice is never silently switched to a broader mode.
+        const desiredMode = isLocalAcpProvider(this.engine) ? (this.engine === "devin" ? "accept-edits" : "default") : args.planMode ? "plan" : "default"
+        confirmedModel = args.model || runtime.model
+        if (isLocalAcpProvider(this.engine)) {
+          // The catalog this session announced governs — the global account
+          // service may describe a different account or executable. A restored
+          // session that omitted its listing relies on the native ack alone.
+          const catalog = localAcpCatalog({ configOptions: chat.configOptions ?? [] })
+          const requested = confirmedModel || catalog.accountDefaultModel || ""
+          if (!requested || (creatingSession && !catalog.accountDefaultModel)) throw new Error("model-unavailable")
+          if (catalog.accountModels.length && !catalog.accountModels.some(m => m.id === requested)) throw new Error("model-unavailable")
+          const result = await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: requested }, 10_000, initSignal)
+          initSignal.throwIfAborted()
+          assertCurrent()
+          this.trackConfigOptions(chat, array(result.configOptions))
+          if (!array(result.configOptions).some(option => option.id === "model" && option.currentValue === requested)) throw new Error("model-unavailable")
+          confirmedModel = requested
+        } else if (confirmedModel) {
+          await chat.connection.request("session/set_config_option", { sessionId, configId: "model", value: confirmedModel }, 10_000, initSignal)
           initSignal.throwIfAborted()
           assertCurrent()
         }
@@ -617,8 +712,13 @@ export class AntigravityAgentManager {
         initSignal.throwIfAborted()
         assertCurrent()
         const options = array(modeResult.configOptions)
+        this.trackConfigOptions(chat, options)
         const mode = options.find(option => option.id === "mode")
-        if (!mode || mode.currentValue !== desiredMode) throw new Error("Antigravity did not confirm the requested session mode")
+        if (!mode || mode.currentValue !== desiredMode) throw new AcpSessionValidationError(`${this.label} did not confirm the requested session mode`)
+        if (isLocalAcpProvider(this.engine)) {
+          const echoed = options.find(option => option.id === "model")
+          if (echoed && text(echoed.currentValue) && text(echoed.currentValue) !== confirmedModel) throw new Error("model-unavailable")
+        }
         if (args.executionPolicy) {
           if (args.isPolicyCurrent?.() === false) throw new Error("Stale execution policy acknowledgement")
           await args.onExecutionPolicyApplied?.(sessionId)
@@ -633,19 +733,28 @@ export class AntigravityAgentManager {
         if (chat.initializing === initialization) chat.initializing = undefined
         initialized()
       }
-      return { chat, runtime, sessionId }
+      return { chat, runtime, sessionId, model: confirmedModel }
     } catch (error) {
       // An uncorrelated restore or prompt boundary quarantines the session on
       // this connection, so the chat is retired and a retry opens a fresh one.
-      if (initSignal.aborted || this.disposed || generation !== (this.generations.get(args.chatId) ?? 0) || chat.connection.requiresReconnect(sessionId)) {
+      // A failed local startup can never leave a half-configured child running.
+      if (isLocalAcpProvider(this.engine) || initSignal.aborted || this.disposed || generation !== (this.generations.get(args.chatId) ?? 0) || chat.connection.requiresReconnect(sessionId)) {
         await this.retire(args.chatId, chat)
       }
-      throw error
+      throw this.sanitizedLocalStartupError(error)
     }
   }
 
+  // Peer error text can carry account details — only this manager's own
+  // messages reach the transcript for local engines.
+  private sanitizedLocalStartupError(error: unknown, fallback?: string): unknown {
+    if (!isLocalAcpProvider(this.engine)) return error
+    if (error instanceof AcpSessionValidationError || (error instanceof Error && SAFE_LOCAL_STARTUP_ERRORS.has(error.message))) return error
+    return new AcpSessionValidationError(fallback ?? `${this.label} session startup failed`)
+  }
+
   async startTurn(args: StartAntigravityTurnArgs): Promise<HarnessTurn> {
-    const { chat, runtime, sessionId } = await this.initializeSession(args)
+    const { chat, sessionId, model: confirmedModel } = await this.initializeSession(args)
     const queue = new Queue<HarnessEvent>()
     const started = Date.now()
     let finished = false, cancelRequested = false, assistant = "", segment = 0
@@ -743,12 +852,14 @@ export class AntigravityAgentManager {
       const id = text(update.toolCallId)
       if (!id) return
       // Interactive questions publish through their permission request so options
-      // and answer controls correlate with bindPolicyQuestion.
-      if (id.startsWith("interaction_")) return
+      // and answer controls correlate with bindPolicyQuestion. interaction_/
+      // ask_question is Antigravity's dialect — a local tool id must not be
+      // dropped just because it happens to start with the same prefix.
+      if (this.engine === "antigravity" && id.startsWith("interaction_")) return
       const status = text(update.status)
       const isTerminal = status === "completed" || status === "failed" || status === "cancelled" || status === "error" || status === "rejected"
       const current = mergeTrackedTool(id, update)
-      if (current.name === "ask_question" && !isTerminal) return
+      if (this.engine === "antigravity" && current.name === "ask_question" && !isTerminal) return
       // Flush preceding assistant prose as soon as a tool step begins, even if
       // the tool card itself waits for non-empty arguments to arrive.
       flushAssistant()
@@ -776,7 +887,8 @@ export class AntigravityAgentManager {
       }
     }
     const permissionOutcome = async (id: string | number, request: JsonObject, tracked?: TrackedTool) => {
-      const permission = args.executionPolicy?.permission ?? "ask"
+      // Local engines only know ask: never allow/deny-all or a broad grant.
+      const permission = isLocalAcpProvider(this.engine) ? "ask" : args.executionPolicy?.permission ?? "ask"
       if (permission === "allow") return true
       if (permission === "deny") return false
       const call = record(request.toolCall)
@@ -803,7 +915,9 @@ export class AntigravityAgentManager {
         ? trackedBefore.name
         : (text(call.name) || text(record(call._meta).toolName))
       try {
-        if (toolId.startsWith("interaction_") || callName === "ask_question") {
+        // interaction_/ask_question is Antigravity's question dialect; local
+        // engines answer permissions through the generic ask path instead.
+        if (this.engine === "antigravity" && (toolId.startsWith("interaction_") || callName === "ask_question")) {
           const effectiveToolId = toolId || `interaction_${String(id)}`
           const requestKey = `${String(id)}:${effectiveToolId}`
           if (questions.has(requestKey)) return
@@ -846,11 +960,11 @@ export class AntigravityAgentManager {
                   toolId: effectiveToolId,
                   isError: true,
                   content: !selectable.length
-                    ? "Interactive question dismissed: Antigravity provided no selectable options."
+                    ? `Interactive question dismissed: ${this.label} provided no selectable options.`
                     : "Interactive question dismissed: user input is unavailable for this turn.",
                 })
               }
-              try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize("Antigravity permission reply failed", true) }
+              try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize(`${this.label} permission reply failed`, true) }
               return
             }
             let trackedQuestion = tools.get(effectiveToolId)
@@ -897,7 +1011,7 @@ export class AntigravityAgentManager {
             } catch (error) {
               emitQuestionError(error instanceof Error ? error.message : "Interactive question failed")
               if (!finished) {
-                try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize("Antigravity permission reply failed", true) }
+                try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize(`${this.label} permission reply failed`, true) }
               } else {
                 respondCancelled(id)
               }
@@ -932,13 +1046,13 @@ export class AntigravityAgentManager {
           if (tracked && !tracked.result) {
             emitTrackedCall(toolId, tracked)
             tracked.result = true
-            transcript({ kind: "tool_result", toolId, isError: true, content: "Antigravity permission rejected" })
+            transcript({ kind: "tool_result", toolId, isError: true, content: `${this.label} permission rejected` })
           }
         }
         if (option) chat.connection.respond(id, { outcome: { outcome: "selected", optionId: text(option.optionId) } })
         else chat.connection.respond(id, { outcome: { outcome: "cancelled" } })
       } catch {
-        try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize("Antigravity permission reply failed", true) }
+        try { chat.connection.respond(id, { outcome: { outcome: "cancelled" } }) } catch { finalize(`${this.label} permission reply failed`, true) }
       }
     }
     const notification = (method: string, params: JsonObject) => {
@@ -1022,13 +1136,18 @@ export class AntigravityAgentManager {
       sessionId,
       promptSettled,
       notification,
+      form: async ({ id, sessionId: sid, message, signal }) => {
+        if (sid !== sessionId || finished || signal.aborted || args.isPolicyCurrent?.() === false || !args.onPermissionRequest) return false
+        const approved = await args.onPermissionRequest({ id, sessionId: sid }, { name: "OMP file write", input: { message } })
+        return approved === true && !finished && !signal.aborted && args.isPolicyCurrent?.() !== false
+      },
       serverRequest: (id, method, params) => {
         if (method === "session/request_permission") {
           if (params.sessionId !== sessionId) respondCancelled(id)
           else void answerPermission(id, params)
         } else try { chat.connection.respondError(id, -32601, `Method not found: ${method}`) } catch {}
       },
-      fail: message => finalize(message, true),
+      fail: message => finalize(isLocalAcpProvider(this.engine) ? `${this.label} connection failed` : message, true),
       cancel: () => finalize("", false, true),
     }
     args.signal?.addEventListener("abort", onAbort, { once: true })
@@ -1036,7 +1155,7 @@ export class AntigravityAgentManager {
       resolvePromptSettled()
       await abort()
       args.signal?.throwIfAborted()
-      throw new Error("Antigravity start cancelled")
+      throw new Error(`${this.label} start cancelled`)
     }
     if (args.isPolicyCurrent?.() === false) {
       resolvePromptSettled()
@@ -1044,7 +1163,7 @@ export class AntigravityAgentManager {
       throw new Error("Stale execution policy turn")
     }
     queue.push({ type: "session_token", sessionToken: sessionId })
-    transcript({ kind: "system_init", provider: "antigravity", model: runtime.model || args.model || "default", tools: ["Read", "Bash", "Edit", "Write", "Grep", "Glob"], agents: [], slashCommands: [...chat.commands.keys()], mcpServers: [] })
+    transcript({ kind: "system_init", provider: this.engine, model: confirmedModel || "default", tools: this.engine === "antigravity" ? ["Read", "Bash", "Edit", "Write", "Grep", "Glob"] : [], agents: [], slashCommands: [...chat.commands.keys()], mcpServers: [] })
     const trimmedContent = args.content.trimStart()
     const isSlashCommand = Boolean(args.nativeCommand) || /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(trimmedContent)
     // ACP slash commands must lead the prompt; keep the command in its own
@@ -1082,8 +1201,9 @@ export class AntigravityAgentManager {
             const reason = stop === "max_tokens" ? "reached the token limit"
               : stop === "max_turn_requests" ? "reached the model request limit"
               : stop === "refusal" ? "refused to continue"
+              : isLocalAcpProvider(this.engine) ? "stopped unexpectedly"
               : `stopped unexpectedly (${stop || "missing stop reason"})`
-            return finalize(`Antigravity ${reason}.`, true)
+            return finalize(`${this.label} ${reason}.`, true)
           }
           let latestPlanText = ""
           if (args.planMode) for (const markdown of planMarkdown.values()) latestPlanText = markdown
@@ -1115,7 +1235,7 @@ export class AntigravityAgentManager {
         })
         .catch(error => {
           resolvePromptSettled()
-          finalize(error instanceof Error ? error.message : "Antigravity prompt failed", true)
+          finalize(!isLocalAcpProvider(this.engine) && error instanceof Error ? error.message : `${this.label} prompt failed`, true)
           // A prompt whose reply boundary was lost (timeout, abort) leaves the
           // session quarantined; retire so a retry opens a fresh connection.
           if (chat.connection.requiresReconnect(sessionId)) void this.retire(args.chatId, chat)
@@ -1123,6 +1243,11 @@ export class AntigravityAgentManager {
     } else {
       resolvePromptSettled()
     }
-    return { provider: "antigravity", stream: queue, interrupt: abort, close: () => { if (!finished) void abort() } }
+    return { provider: this.engine, stream: queue, interrupt: abort, close: () => { if (!finished) void abort() } }
   }
+}
+
+/** The Antigravity dialect of the shared ACP session manager. */
+export class AntigravityAgentManager extends AcpAgentManager {
+  constructor(spawnProcess: typeof spawn = spawn) { super("antigravity", spawnProcess) }
 }

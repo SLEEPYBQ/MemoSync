@@ -60,7 +60,9 @@ export function BrandTile({
   )
 }
 
-export const ENGINE_BRANDS: Record<EngineId, BrandId | "pi"> = { claude: "claude", codex: "openai", pi: "pi", opencode: "opencode", antigravity: "gemini" }
+// No official mark ships for the local ACP CLIs — null lets callers supply a
+// neutral Lucide tile instead of pretending to have the vendor logo.
+export const ENGINE_BRANDS: Record<EngineId, BrandId | "pi" | null> = { claude: "claude", codex: "openai", pi: "pi", opencode: "opencode", antigravity: "gemini", devin: null, omp: null }
 
 /** Best-effort vendor mark for a connection, from its preset id or name. */
 export function brandForConnection(connection: { presetId?: string; name: string; id?: string }): BrandId | null {

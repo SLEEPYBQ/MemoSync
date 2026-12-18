@@ -4,7 +4,16 @@ import type { ChatCommandCatalog } from "./runtime-commands"
 export const STORE_VERSION = 2 as const
 export const PROTOCOL_VERSION = 1 as const
 
-export type AgentProvider = "claude" | "codex" | "pi" | "opencode" | "antigravity"
+export const AGENT_PROVIDERS = ["claude", "codex", "pi", "opencode", "antigravity", "devin", "omp"] as const
+export type AgentProvider = typeof AGENT_PROVIDERS[number]
+/** Local ACP CLIs that run under the user's own sign-in: Devin Local and OMP. */
+export type LocalAcpProvider = "devin" | "omp"
+export function isLocalAcpProvider(value: unknown): value is LocalAcpProvider {
+  return value === "devin" || value === "omp"
+}
+export function isAgentProvider(value: unknown): value is AgentProvider {
+  return typeof value === "string" && (AGENT_PROVIDERS as readonly string[]).includes(value)
+}
 export type LlmProviderKind = "openai" | "openrouter" | "custom"
 export type AppThemePreference = "light" | "dark" | "system"
 export type ChatSoundPreference = "never" | "unfocused" | "always"
@@ -223,12 +232,17 @@ export type OpencodeModelOptions = Record<string, never>
 /** Antigravity model IDs already encode their thinking level (for example gemini-3.8-flash-medium). */
 export type AntigravityModelOptions = Record<string, never>
 
+/** Local ACP engines expose only the session's own model/mode pickers; no MemoSync options. */
+export type LocalAcpModelOptions = Record<string, never>
+
 export interface ProviderModelOptionsByProvider {
   claude: ClaudeModelOptions
   codex: CodexModelOptions
   pi: PiModelOptions
   opencode: OpencodeModelOptions
   antigravity: AntigravityModelOptions
+  devin: LocalAcpModelOptions
+  omp: LocalAcpModelOptions
 }
 
 export interface ProviderPreference<TModelOptions> {
@@ -243,6 +257,8 @@ export type ChatProviderPreferences = {
   pi: ProviderPreference<PiModelOptions>
   opencode: ProviderPreference<OpencodeModelOptions>
   antigravity: ProviderPreference<AntigravityModelOptions>
+  devin: ProviderPreference<LocalAcpModelOptions>
+  omp: ProviderPreference<LocalAcpModelOptions>
 }
 
 export type ModelOptions = Partial<{
@@ -416,6 +432,14 @@ export const PROVIDERS: ProviderCatalogEntry[] = [
   {
     id: "antigravity", label: "Antigravity", defaultModel: "",
     supportsPlanMode: true, models: [], efforts: [],
+  },
+  {
+    id: "devin", label: "Devin Local", defaultModel: "",
+    supportsPlanMode: false, models: [], efforts: [],
+  },
+  {
+    id: "omp", label: "OMP", defaultModel: "",
+    supportsPlanMode: false, models: [], efforts: [],
   },
 ]
 
@@ -652,6 +676,8 @@ export interface AppSettingsPatch {
     pi?: Partial<ProviderPreference<PiModelOptions>>
     opencode?: Partial<ProviderPreference<OpencodeModelOptions>>
     antigravity?: Partial<ProviderPreference<AntigravityModelOptions>>
+    devin?: Partial<ProviderPreference<LocalAcpModelOptions>>
+    omp?: Partial<ProviderPreference<LocalAcpModelOptions>>
   }
   memory?: Partial<MemorySettings>
   memoryPreview?: Partial<MemoryPreviewSettings>

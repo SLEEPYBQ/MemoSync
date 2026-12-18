@@ -18,6 +18,7 @@ import {
   PROVIDERS,
   isClaudeReasoningEffort,
   isCodexReasoningEffort,
+  isLocalAcpProvider,
   isPiReasoningEffort,
   normalizeClaudeContextWindow,
   normalizePiModelId,
@@ -73,6 +74,7 @@ export function deployedProviders(env: Readonly<Record<string, string | undefine
       else if (provider.id === "codex") models.unshift(...HARD_CODED_CODEX_MODELS)
       else if (provider.id === "opencode") models.unshift(...(access.getSnapshot().engines.opencode?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
       else if (provider.id === "antigravity") models.unshift(...(access.getSnapshot().engines.antigravity?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
+      else if (isLocalAcpProvider(provider.id)) models.unshift(...(access.getSnapshot().engines[provider.id]?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
     }
     const connectionId = setup.access.mode === "connection" ? setup.access.connectionId : undefined
     const selected = connections.find(c => c.id === connectionId)
@@ -83,7 +85,9 @@ export function deployedProviders(env: Readonly<Record<string, string | undefine
         ? access.getSnapshot().engines.opencode?.accountDefaultModel || ""
         : provider.id === "antigravity"
           ? access.getSnapshot().engines.antigravity?.accountDefaultModel || ""
-          : live?.defaultModel || live?.models[0]?.id || (provider.id === "claude" ? "sonnet" : provider.defaultModel)
+          : isLocalAcpProvider(provider.id)
+            ? access.getSnapshot().engines[provider.id]?.accountDefaultModel || ""
+            : live?.defaultModel || live?.models[0]?.id || (provider.id === "claude" ? "sonnet" : provider.defaultModel)
     return { ...provider, models, defaultModel }
   })
   return SERVER_PROVIDERS.map((provider) => {
@@ -176,6 +180,9 @@ export function normalizeServerModel(provider: AgentProvider, model?: string): s
     }
     return requested
   }
+  // A remembered local model id stays literal — a stale one fails validation
+  // at launch instead of silently remapping to a different account model.
+  if (isLocalAcpProvider(provider)) return model?.trim() || catalog.defaultModel
   if (provider === "pi") return normalizePiModelId(model, catalog.defaultModel)
   // A user who chose their account runs its own models. A connection's ids stay in the catalog for
   // its picker, but launching one on the account fails, so a remembered one falls back. Without an

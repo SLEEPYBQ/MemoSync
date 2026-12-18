@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { readAppSettingsSnapshot } from "../../../server/app-settings"
 import { SELF_UPDATE_ENABLED } from "../../../shared/branding"
-import { PROVIDERS, type AppSettingsSnapshot } from "../../../shared/types"
+import { AGENT_PROVIDERS, PROVIDERS, type AppSettingsSnapshot } from "../../../shared/types"
 import { TooltipProvider } from "../../components/ui/tooltip"
 import { useTerminalPreferencesStore } from "../../stores/terminalPreferencesStore"
 import { EngineCard, antigravityInstallCommand } from "./EngineCard"
@@ -41,7 +41,7 @@ describe("settings registry and section rendering", () => {
       notifications: renderToStaticMarkup(<GeneralSection state={generalState} appVersion="1.0.0" part="notifications" />),
       about: renderToStaticMarkup(<GeneralSection state={generalState} appVersion="1.0.0" part="about" />),
       memory: memoryHtml(),
-      providers: renderToStaticMarkup(<ProvidersSection state={{ handleWriteAppSettings: async () => {}, availableProviders: PROVIDERS }} defaultExpanded={["claude", "codex", "pi", "opencode", "antigravity"]} />),
+      providers: renderToStaticMarkup(<ProvidersSection state={{ handleWriteAppSettings: async () => {}, availableProviders: PROVIDERS }} defaultExpanded={AGENT_PROVIDERS} />),
       skills: renderToStaticMarkup(<SkillsSection state={{ connectionStatus: "connected", socket: { command: async () => ({ skills: [] }) } as never }} />),
       keybindings: renderToStaticMarkup(<KeybindingsSection state={{ keybindings: null, socket: { command: async () => ({}) } as never }} />),
       sharing: renderToStaticMarkup(
@@ -73,12 +73,21 @@ describe("settings registry and section rendering", () => {
   test("engines start collapsed; a deep link opens only the engine holding its row", () => {
     const render = (hash?: string) => renderToStaticMarkup(<ProvidersSection state={{ handleWriteAppSettings: async () => {}, availableProviders: PROVIDERS }} hash={hash} />)
     const collapsed = render()
-    for (const id of ["claudeDefaults", "codexDefaults", "piDefaults", "opencodeDefaults", "antigravityDefaults"]) expect(collapsed).not.toContain(`id="${id}"`)
-    expect(collapsed.match(/aria-expanded="false" aria-controls="engine-details-/g)?.length).toBe(5)
+    for (const engine of AGENT_PROVIDERS) expect(collapsed).not.toContain(`id="${engine}Defaults"`)
+    expect(collapsed.match(/aria-expanded="false" aria-controls="engine-details-/g)?.length).toBe(AGENT_PROVIDERS.length)
     const linked = render("#codexDefaults")
     expect(linked).toContain('id="codexDefaults"')
     expect(linked).not.toContain('id="claudeDefaults"')
     expect(linked).toContain('aria-expanded="true" aria-controls="engine-details-codex"')
+    // Disabled local engines assign their Defaults anchor to the CLI account
+    // row, so the deep link still has a real scroll target.
+    for (const engine of ["devin", "omp"]) {
+      const local = render(`#${engine}Defaults`)
+      expect(local).toContain(`aria-expanded="true" aria-controls="engine-details-${engine}"`)
+      expect(local).toContain(`id="${engine}Defaults" data-settings-row`)
+      expect(local).toContain("Enable and load models")
+      expect(local).not.toContain('id="codexDefaults"')
+    }
   })
   test("memory-off dims and disables dependents with actionable reasons", () => {
     const html = memoryHtml({ enabled: false })

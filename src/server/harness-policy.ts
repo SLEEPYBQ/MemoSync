@@ -10,6 +10,9 @@ export function defaultExecutionPolicy(engine: AgentProvider, legacy = false): N
     case "pi": return { engine, toolGate: legacy ? "allow" : "ask" }
     case "opencode": return { engine, permission: legacy ? "allow" : "ask" }
     case "antigravity": return { engine, permission: legacy ? "allow" : "ask" }
+    // Local ACP engines only ever ask: there is no native allow/deny-all override.
+    case "devin":
+    case "omp": return { engine, permission: "ask" }
   }
 }
 
@@ -24,6 +27,8 @@ export function isNativeExecutionPolicy(value: unknown): value is NativeExecutio
     case "pi": return ["read-only", "ask", "allow"].includes(p.toolGate as string)
     case "opencode":
     case "antigravity": return ["ask", "allow", "deny"].includes(p.permission as string)
+    case "devin":
+    case "omp": return p.permission === "ask"
     default: return false
   }
 }
@@ -45,6 +50,8 @@ export function executionPolicyKey(policy: NativeExecutionPolicy): string {
     case "pi": return `pi:${policy.toolGate}`
     case "opencode": return `opencode:${policy.permission}`
     case "antigravity": return `antigravity:${policy.permission}`
+    case "devin": return `devin:${policy.permission}`
+    case "omp": return `omp:${policy.permission}`
   }
 }
 
@@ -57,7 +64,11 @@ export class CapabilityRegistry {
     this.revisions.set(engine, { version, revision })
     const verified = engine === "pi" ? version === "1.5.0"
       : engine === "claude" ? ["2.1.241", "2.1.318"].includes(version ?? "")
-      : engine === "codex" ? ["0.166.0-alpha.5.1", "0.166.0-alpha.6"].includes(version ?? "") : engine === "antigravity" ? Boolean(version && /^1\.5\.(?:1[7-9]|[2-9]\d)/.test(version)) : version === "1.19.5"
+      : engine === "codex" ? ["0.166.0-alpha.5.1", "0.166.0-alpha.6"].includes(version ?? "")
+      : engine === "antigravity" ? Boolean(version && /^1\.5\.(?:1[7-9]|[2-9]\d)/.test(version))
+      : engine === "devin" ? version === "3000.17.16"
+      : engine === "omp" ? version === "19.5.1"
+      : version === "1.19.5"
     const policies: Array<[string, NativeExecutionPolicy]> = engine === "claude" ? [
       ["Ask for native approvals", { engine, permissionMode: "default" }],
       ["Accept file edits", { engine, permissionMode: "acceptEdits" }],
@@ -73,6 +84,8 @@ export class CapabilityRegistry {
       ["Ask before tools with side effects", { engine, toolGate: "ask" }],
       ["Read tools only", { engine, toolGate: "read-only" }],
       ["Allow tools", { engine, toolGate: "allow" }],
+    ] : engine === "devin" || engine === "omp" ? [
+      ["Ask on native requests", { engine, permission: "ask" }],
     ] : [
       ["Ask for native permissions", { engine, permission: "ask" }],
       ["Deny native tools", { engine, permission: "deny" }],
@@ -85,7 +98,7 @@ export class CapabilityRegistry {
         executionOwner: engine === "pi" ? "host" : "native-engine",
         boundary: engine === "pi" ? "tool-gating" : engine === "codex" ? "native-sandbox" : "native-permissions",
         availability: antigravityDeny ? "unavailable" : "available",
-        proof: { version: version ?? "unknown", source: engine === "pi" ? "Pinned @earendil-works/pi-coding-agent 1.5.0 beforeToolCall adapter" : engine === "claude" ? "Claude SDK 0.3.241 Query.setPermissionMode / canUseTool" : engine === "codex" ? "Codex f79b26cc app-server thread/turn policy API" : engine === "antigravity" ? "Antigravity ACP session/request_permission + session/set_config_option" : "OpenCode SDK 1.19.5 session.update permission rules / permission.reply", level: "versioned-api" },
+        proof: { version: version ?? "unknown", source: engine === "pi" ? "Pinned @earendil-works/pi-coding-agent 1.5.0 beforeToolCall adapter" : engine === "claude" ? "Claude SDK 0.3.241 Query.setPermissionMode / canUseTool" : engine === "codex" ? "Codex f79b26cc app-server thread/turn policy API" : engine === "antigravity" ? "Antigravity ACP session/request_permission + session/set_config_option" : engine === "devin" ? "Devin Local ACP session/request_permission + session/set_config_option" : engine === "omp" ? "OMP ACP session/request_permission + elicitation/create write form + session/set_config_option" : "OpenCode SDK 1.19.5 session.update permission rules / permission.reply", level: "versioned-api" },
         reason: antigravityDeny
           ? "Antigravity ACP has no native deny-all override; actions already allowed by Antigravity permission rules run without sending session/request_permission."
           : [!verified ? `Runtime version ${version ?? "unknown"} differs from the verified baseline; the native API must acknowledge or reject this policy.` : "Native acknowledgement is required before this policy is effective.",
@@ -96,15 +109,17 @@ export class CapabilityRegistry {
     })
     const hostVerified = engine === "claude" ? ["2.1.241", "2.1.325"].includes(version ?? "")
       : engine === "opencode" ? ["1.17.4", "1.19.5"].includes(version ?? "")
-      : engine === "antigravity" ? false : verified
-    const hostAvailability = engine === "antigravity" ? "unavailable" : hostVerified ? "available" : "unknown"
+      : engine === "antigravity" || engine === "devin" || engine === "omp" ? false : verified
+    const hostAvailability = engine === "antigravity" || engine === "devin" || engine === "omp" ? "unavailable" : hostVerified ? "available" : "unknown"
     return { engine, revision, executionPolicies, capabilities: [
       { id: "set-execution-policy", availability: "available", revision: 1, executionOwner: "host", proof: { version: "1", source: "MemoSync policy service (desired-state command)", level: "versioned-api" } },
       { id: HOST_ACTION_CAPABILITY, availability: hostAvailability, revision, executionOwner: "host",
         proof: { version: version ?? "unknown", source: engine === "pi" ? "Pi native session/custom-tool call correlation" : engine === "codex" ? "Codex app-server process/thread/turn/call correlation"
           : engine === "claude" ? "Claude SDK input replay UUID / tool_use / claudecode/toolUseId (loopback native probe)"
-          : engine === "antigravity" ? "Antigravity ACP adapter (host-action MCP tools not wired)" : "OpenCode native prompt parent / tool.execute.before / authenticated MCP ticket (loopback native probe)", level: "versioned-api" },
-        ...(engine === "antigravity" ? { reason: "Host UI action tools are not wired for Antigravity ACP sessions." } : !hostVerified ? { reason: "This runtime version has not been verified." } : {}) },
+          : engine === "antigravity" ? "Antigravity ACP adapter (host-action MCP tools not wired)"
+          : engine === "devin" ? "Devin Local ACP adapter (host-action MCP tools not wired)"
+          : engine === "omp" ? "OMP ACP adapter (host-action MCP tools not wired)" : "OpenCode native prompt parent / tool.execute.before / authenticated MCP ticket (loopback native probe)", level: "versioned-api" },
+        ...(engine === "antigravity" || engine === "devin" || engine === "omp" ? { reason: `Host UI action tools are not wired for ${engine === "devin" ? "Devin Local" : engine === "omp" ? "OMP" : "Antigravity"} ACP sessions.` } : !hostVerified ? { reason: "This runtime version has not been verified." } : {}) },
     ] }
   }
 }
@@ -304,6 +319,8 @@ export class HarnessPolicyService implements HostActionAdmissionPolicy {
       case "pi": return p.toolGate === "read-only" ? "deny" : p.toolGate
       case "opencode":
       case "antigravity": return p.permission
+      case "devin":
+      case "omp": return "ask"
       case "codex": return p.sandbox === "read-only" ? "deny" : p.approvalPolicy === "never" ? "allow" : "ask"
       case "claude": return p.permissionMode === "dontAsk" ? "deny" : "ask"
     }

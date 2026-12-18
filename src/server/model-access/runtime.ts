@@ -11,6 +11,8 @@ import { executableLauncher } from "./executables"
 import type { ExecutableLauncher } from "./launcher"
 import { connectionNeedsKey, getModelAccessService, ModelAccessService, validateConnection } from "./service"
 import { cleanConnectionEnv, executableEnvironment, type RuntimeEnv } from "./legacy"
+import { localAcpArgs, localAcpEnv } from "./local-acp"
+import { isLocalAcpProvider } from "../../shared/types"
 export { cleanConnectionEnv } from "./legacy"
 
 export interface EngineRuntime {
@@ -71,18 +73,40 @@ async function withLauncher(runtime: EngineRuntime): Promise<EngineRuntime> {
 export async function resolveEngineRuntime(input: {
   engine: EngineId; model?: string; connectionId?: string; env?: RuntimeEnv; service?: ModelAccessService; inherited?: EngineRuntime
 }): Promise<EngineRuntime> {
+  const local = isLocalAcpProvider(input.engine)
+  // A supplied connection is rejected before any shortcut can satisfy a local
+  // engine — inherited, cached or prepared runtimes included.
+  if (local && input.connectionId) throw new Error("engine-setup-invalid")
   if (input.inherited) {
     if (input.inherited.engine !== input.engine) throw new Error("engine-runtime-mismatch")
+    if (local) {
+      // A connection runtime can never satisfy an account-only local engine.
+      if (input.inherited.connectionId) throw new Error("engine-setup-invalid")
+      // Authorization can never be skipped by reusing a resolved runtime.
+      const service = input.service ?? (input.env ? undefined : getModelAccessService()) ?? await new ModelAccessService({ env: input.env }).initialize()
+      if (!service.setup(input.engine).localAcpEnabled) throw new Error("local-acp-disabled")
+      const status = service.getSnapshot().engines[input.engine]
+      if (!status?.ready) throw new Error(status?.problem ?? "local-acp-disabled")
+    }
     return input.inherited
   }
   const previous = runtimeForEnv(input.env)
-  if (previous?.engine === input.engine) return previous
+  if (previous?.engine === input.engine && !local) return previous
   const service = input.service ?? (input.env ? undefined : getModelAccessService()) ?? await new ModelAccessService({ env: input.env }).initialize()
   const base = input.env ?? service.env
   const setup = service.setup(input.engine)
+  if (local) {
+    // Explicit opt-in gate, enforced on every resolve so a cached or stale
+    // runtime cannot survive the toggle or smuggle in a connection.
+    if (previous?.engine === input.engine && previous.connectionId) throw new Error("engine-setup-invalid")
+    if (!setup.localAcpEnabled) throw new Error("local-acp-disabled")
+    const status = service.getSnapshot().engines[input.engine]
+    if (!status?.ready) throw new Error(status?.problem ?? "local-acp-disabled")
+    if (previous?.engine === input.engine) return previous
+  }
   let access = setup.access
   if (input.connectionId) {
-    if (input.engine === "antigravity") throw new Error("engine-setup-invalid")
+    if (input.engine === "antigravity" || isLocalAcpProvider(input.engine)) throw new Error("engine-setup-invalid")
     access = { mode: "connection", connectionId: input.connectionId }
   }
   else if (!service.hasExplicitSetup(input.engine) && input.model && input.engine === "claude") {
@@ -96,6 +120,11 @@ export async function resolveEngineRuntime(input: {
   if (access.mode === "account") {
     if (input.engine === "pi") throw new Error("connection-missing")
     if (isCliIsolationEnabled(base)) throw new Error("account-signed-out")
+    if (isLocalAcpProvider(input.engine)) {
+      // Account-only ACP argv/env; the model must validate live before a prompt.
+      const status = service.getSnapshot().engines[input.engine]
+      return withLauncher({ engine: input.engine, executable, env: localAcpEnv(base), args: localAcpArgs(input.engine), model: input.model?.trim() || status?.accountDefaultModel || "", isolated: false })
+    }
     // Own CLI login/profile; never inject a vendor or inherit ambient API credentials.
     const env = cleanConnectionEnv(base)
     if (base.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = base.CLAUDE_CONFIG_DIR

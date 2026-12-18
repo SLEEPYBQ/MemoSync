@@ -43,6 +43,7 @@ beforeAll(async () => {
   url = `http://127.0.0.1:${address.port}`
   browser = await chromium.launch({ headless: true })
   await mkdir(screenshots, { recursive: true })
+  await mkdir(join(import.meta.dir, "../../../artifacts"), { recursive: true })
 })
 afterEach(async () => {
   await page?.close()
@@ -766,3 +767,182 @@ test("Antigravity stays account-only and shows the agy install command when miss
   expect(await card.textContent()).toContain("antigravity.google/cli/install")
   expect(await card.textContent()).not.toContain("@openai/codex")
 })
+
+test("local ACP engines opt in from their card, search their account catalog, and submit literally", async () => {
+  await open()
+  // Disabled is the default: muted badge, no connection controls, a
+  // sentence instead of an install command, no model defaults yet.
+  for (const engine of ["devin", "omp"] as const) {
+    const card = page.locator(`[data-engine="${engine}"]`)
+    await card.locator(`button[aria-controls="engine-details-${engine}"]`).click()
+    await card.getByText("Not enabled", { exact: true }).first().waitFor()
+    await card.getByText("CLI account", { exact: true }).waitFor()
+    expect(await card.getByRole("radio", { name: "API connection" }).count()).toBe(0)
+    expect(await card.getByLabel("API connection").count()).toBe(0)
+    expect(await card.getByRole("button", { name: "Default model" }).count()).toBe(0)
+    // While disabled the Defaults anchor lives on the CLI account row so its
+    // deep link has a real target.
+    expect(await card.locator(`#${engine}Defaults[data-settings-row]`).count()).toBe(1)
+  }
+  const devin = page.locator('[data-engine="devin"]')
+  const omp = page.locator('[data-engine="omp"]')
+  expect(await devin.textContent()).toContain("Code mode can edit files")
+  expect(await omp.textContent()).toContain("one write at a time")
+  // Not opted in: neither shows up as a chat provider or a default choice.
+  await page.getByLabel("Default engine", { exact: true }).click()
+  expect(await page.getByRole("option", { name: "Devin Local" }).count()).toBe(0)
+  expect(await page.getByRole("option", { name: "OMP", exact: true }).count()).toBe(0)
+  await page.keyboard.press("Escape")
+  await page.getByRole("link", { name: "New chat", exact: true }).click()
+  await page.getByRole("button", { name: "Claude Code", exact: true }).click()
+  expect(await page.getByRole("dialog").getByRole("button", { name: "Devin Local" }).count()).toBe(0)
+  expect(await page.getByRole("dialog").getByRole("button", { name: "OMP", exact: true }).count()).toBe(0)
+  await page.keyboard.press("Escape")
+  await page.getByRole("link", { name: "Providers", exact: true }).click()
+
+  // Opting in sends exactly one setEngine — account mode, no connection.
+  for (const engine of ["devin", "omp"] as const) {
+    const card = page.locator(`[data-engine="${engine}"]`)
+    const toggle = card.locator(`button[aria-controls="engine-details-${engine}"]`)
+    if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
+    await card.getByRole("button", { name: "Enable and load models", exact: true }).click()
+    expect(await lastCommand()).toEqual({
+      type: "modelAccess.setEngine",
+      engine,
+      setup: { access: { mode: "account" }, localAcpEnabled: true },
+    })
+  }
+  // The single bounded probe then broadcasts the wire-reported catalog.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, {
+      ready: true,
+      problem: undefined,
+      accountDefaultModel: "devin-model-0",
+      accountModels: Array.from({ length: 80 }, (_, index) => ({
+        id: `devin-model-${index}`,
+        label: `Devin model ${index}`,
+      })),
+    })
+    Object.assign(snapshot.engines.omp, {
+      ready: true,
+      problem: undefined,
+      accountDefaultModel: "vendor/omp-4.5",
+      accountModels: [
+        { id: "vendor/omp-4.5", label: "OMP 4.5" },
+        { id: "vendor/omp-mini", label: "OMP mini" },
+      ],
+    })
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await devin.getByRole("button", { name: "Disable", exact: true }).waitFor()
+
+  // A live status broadcast drives the card both ways: opt-out reverts it to
+  // the muted badge, opt-in restores the catalog UI.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, { ready: false, problem: "local-acp-disabled", accountModels: [] })
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await devin.getByText("Not enabled", { exact: true }).first().waitFor()
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, {
+      ready: true,
+      problem: undefined,
+      accountDefaultModel: "devin-model-0",
+      accountModels: Array.from({ length: 80 }, (_, index) => ({
+        id: `devin-model-${index}`,
+        label: `Devin model ${index}`,
+      })),
+    })
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await devin.getByRole("button", { name: "Disable", exact: true }).waitFor()
+  await page.screenshot({ path: join(import.meta.dir, "../../../artifacts/acp-settings.png"), fullPage: true, animations: "disabled" })
+
+  // The defaults row names the account's actual default rather than an
+  // anonymous "Default model" — then lists the live catalog, searchable
+  // beyond the first page of options, saving the exact wire id.
+  await devin.locator("#devinDefaults").getByRole("button", { name: "Devin model 0", exact: true }).click()
+  await page.getByPlaceholder("Search models").fill("devin-model-70")
+  await page.getByRole("dialog").getByRole("button", { name: /^Devin model 70/ }).click()
+  expect(await lastCommand()).toMatchObject({
+    type: "settings.writeAppSettingsPatch",
+    patch: { providerDefaults: { devin: { model: "devin-model-70" } } },
+  })
+  await devin.getByRole("button", { name: "Devin model 70", exact: true }).waitFor()
+
+  // Both engines now join the default-provider selector and the composer.
+  await page.getByLabel("Default engine", { exact: true }).click()
+  expect(await page.getByRole("option", { name: "Devin Local" }).count()).toBe(1)
+  await page.keyboard.press("Escape")
+
+  // Expanded local cards must not overflow a 390px viewport.
+  await page.setViewportSize({ width: 390, height: 1000 })
+  await devin.locator('button[aria-controls="engine-details-devin"][aria-expanded="true"]').waitFor()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  for (const engine of ["devin", "omp"] as const)
+    expect(await page.locator(`[data-engine="${engine}"]`).evaluate(el => el.getBoundingClientRect().right <= innerWidth)).toBe(true)
+  await page.setViewportSize({ width: 1280, height: 1000 })
+
+  await page.getByRole("link", { name: "New chat", exact: true }).click()
+  await page.getByRole("button", { name: "Claude Code", exact: true }).click()
+  await page.getByRole("dialog").getByRole("button", { name: "Devin Local", exact: true }).click()
+  await page.locator('[data-provider-icon="devin"]').first().waitFor()
+  // The saved account default carries into the composer as its catalog label.
+  await page.getByRole("button", { name: "Devin model 70", exact: true }).waitFor()
+  await page.screenshot({ path: join(import.meta.dir, "../../../artifacts/acp-composer.png"), animations: "disabled" })
+
+  // A remembered id that falls off the live catalog blocks submission with a
+  // reason, not a silent remap to another model.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    snapshot.engines.devin.accountModels = snapshot.engines.devin.accountModels!.filter(m => m.id !== "devin-model-70")
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await page.getByText("Choose an available model.", { exact: true }).waitFor()
+  const submissionCount = await page.evaluate(() => window.modelAccessFixture.submissions().length)
+  const input = page.getByPlaceholder("Build something...")
+  await input.fill("message for Devin Local")
+  await input.press("Enter")
+  expect(await page.evaluate(() => window.modelAccessFixture.submissions().length)).toBe(submissionCount)
+  // A disabled engine says to enable it first instead.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, { ready: false, problem: "local-acp-disabled", accountModels: [] })
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await page.getByText("Enable this CLI and load its models in Settings → Providers.", { exact: true }).waitFor()
+  await input.press("Enter")
+  expect(await page.evaluate(() => window.modelAccessFixture.submissions().length)).toBe(submissionCount)
+  // Restoring the catalog re-enables the literal submission.
+  await page.evaluate(() => {
+    const snapshot = window.modelAccessFixture.snapshot()
+    Object.assign(snapshot.engines.devin, {
+      ready: true,
+      problem: undefined,
+      accountModels: Array.from({ length: 80 }, (_, index) => ({ id: `devin-model-${index}`, label: `Devin model ${index}` })),
+    })
+    window.modelAccessFixture.publish(snapshot)
+  })
+  await input.press("Enter")
+  expect(await page.evaluate(() => window.modelAccessFixture.submissions().at(-1))).toMatchObject({
+    options: { provider: "devin", model: "devin-model-70", modelOptions: {}, planMode: false },
+  })
+
+  // OMP: switch provider, the picker names the account default, pick the
+  // slash-namespaced model by search, submit its literal id.
+  await page.getByRole("button", { name: "Devin Local", exact: true }).click()
+  await page.getByRole("dialog").getByRole("button", { name: "OMP", exact: true }).click()
+  await page.locator('[data-provider-icon="omp"]').first().waitFor()
+  await page.getByRole("button", { name: "OMP 4.5", exact: true }).click()
+  await page.getByPlaceholder("Search models").fill("omp-mini")
+  await page.getByRole("dialog").getByRole("button", { name: /OMP mini/ }).click()
+  await page.getByRole("button", { name: "OMP mini", exact: true }).waitFor()
+  await input.fill("message for OMP")
+  await input.press("Enter")
+  expect(await page.evaluate(() => window.modelAccessFixture.submissions().at(-1))).toMatchObject({
+    options: { provider: "omp", model: "vendor/omp-mini", modelOptions: {}, planMode: false },
+  })
+}, 30000)

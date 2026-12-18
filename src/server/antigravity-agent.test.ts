@@ -506,7 +506,7 @@ if(m.method==='session/prompt'){
       })
       const sidebar = deriveSidebarData(store.state, coordinator.getActiveStatuses(), { drainingChatIds: coordinator.getDrainingChatIds() })
       expect(sidebar.projectGroups[0]?.chats[0]?.canFork).toBeUndefined()
-      await expect(coordinator.forkChat(chat.id)).rejects.toThrow("Antigravity chats cannot be forked")
+      await expect(coordinator.forkChat(chat.id)).rejects.toThrow("This engine does not support forking chats")
       await expect(store.forkChat(chat.id)).rejects.toThrow("Chat cannot be forked")
       expect(store.listChats()).toHaveLength(1)
       const branchMetas = readFileSync(branchMetaFile, "utf8").trim().split("\n").map(line => JSON.parse(line)) as Array<{ cwd: string; settings: { toolPermission: string }; hasHook: boolean }>

@@ -12,6 +12,7 @@ import type {
   CodexModelOptions,
   PiModelOptions,
 } from "../../../shared/types"
+import { AGENT_PROVIDERS, isLocalAcpProvider } from "../../../shared/types"
 import { ChatPreferenceControls, type ModelOptionChange } from "../../components/chat-ui/ChatPreferenceControls"
 import { SelectItem } from "../../components/ui/select"
 import { useChatPreferencesStore } from "../../stores/chatPreferencesStore"
@@ -31,6 +32,8 @@ const DEFAULTS_ROWS: Record<AgentProvider, SettingsRowDef> = {
   pi: SETTINGS_ROWS.piDefaults,
   opencode: SETTINGS_ROWS.opencodeDefaults,
   antigravity: SETTINGS_ROWS.antigravityDefaults,
+  devin: SETTINGS_ROWS.devinDefaults,
+  omp: SETTINGS_ROWS.ompDefaults,
 }
 
 /** The option a picker change sets on that provider's saved defaults, if it is one this provider has. */
@@ -105,7 +108,10 @@ export function ProvidersSection({
 
   function renderDefaults(provider: AgentProvider) {
     const defaults = preferences.providerDefaults[provider]
-    const setup = snapshot?.engines[provider]?.setup
+    const engineStatus = snapshot?.engines[provider]
+    // Nested model defaults appear only once the local account catalog is live.
+    if (isLocalAcpProvider(provider) && !engineStatus?.ready) return null
+    const setup = engineStatus?.setup
     const access = setup?.access
     const connectionMode = provider !== "antigravity" && access?.mode === "connection"
     return (
@@ -164,7 +170,7 @@ export function ProvidersSection({
               preferences.setProviderDefaultPlanMode(provider, planMode)
               void save({ providerDefaults: { [provider]: { planMode } } })
             }}
-            includePlanMode={provider !== "pi" && provider !== "opencode"}
+            includePlanMode={provider !== "pi" && provider !== "opencode" && !isLocalAcpProvider(provider)}
             className="justify-start flex-wrap"
           />
         </div>
@@ -187,17 +193,23 @@ export function ProvidersSection({
               }}
             >
               <SelectItem value="last_used">{t("settings:lastUsed")}</SelectItem>
-              {providers.map((provider) => (
-                <SelectItem key={provider.id} value={provider.id}>
-                  {provider.id === "claude" ? "Claude Code" : provider.label}
-                </SelectItem>
-              ))}
+              {providers.map((provider) => {
+                // Only an opted-in, ready local account can be the default —
+                // a stored one stays recognizable but disabled.
+                const localUnavailable = isLocalAcpProvider(provider.id) && !snapshot?.engines[provider.id]?.ready
+                if (localUnavailable && provider.id !== preferences.defaultProvider) return null
+                return (
+                  <SelectItem key={provider.id} value={provider.id} disabled={localUnavailable}>
+                    {provider.id === "claude" ? "Claude Code" : provider.label}
+                  </SelectItem>
+                )
+              })}
             </SettingsSelect>
           </SettingsRow>
         </SettingsGroup>
         <section id={SETTINGS_ROWS.modelEngines.id} data-settings-row className="scroll-mt-6 rounded-xl">
           <SettingsGroup title={t("modelAccess:engines")}>
-            {(["claude", "codex", "pi", "opencode", "antigravity"] as const).map((engine) => (
+            {AGENT_PROVIDERS.map((engine) => (
               <EngineCard
                 key={engine}
                 engine={engine}

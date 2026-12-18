@@ -25,7 +25,7 @@ import type {
   PendingToolSnapshot,
   TranscriptEntry,
 } from "../shared/types"
-import { resolveClaudeApiModelId, resolveModelReasoningEffort } from "../shared/types"
+import { isAgentProvider, isLocalAcpProvider, resolveClaudeApiModelId, resolveModelReasoningEffort } from "../shared/types"
 import { isKnownCatalogModel, resolveChatProviderRoute } from "./chat-providers"
 import { claudeSessionFileExists } from "./claude-session-files"
 import { CodexAppServerManager } from "./codex-app-server"
@@ -80,7 +80,7 @@ import type { ExpectedMemoryUse, UsePlanService } from "./memory/use-plan"
 import { ensureProjectDirectory } from "./paths"
 import { isManagedChatUpload, matchesProjectUpload } from "./uploads"
 import { OpencodeAgentManager } from "./opencode-agent"
-import { AntigravityAgentManager } from "./antigravity-agent"
+import { AcpAgentManager, AntigravityAgentManager } from "./antigravity-agent"
 import { PiAgentManager, resolvePiConnection, type PiConnection } from "./pi-agent"
 import {
   applyClaudeSdkModels,
@@ -1875,6 +1875,8 @@ interface PendingMemoryPreview {
   confirmationMode: "on_change" | "every_turn"
   proposedIds?: Set<string>
   autoProceed?: boolean
+  /** Local ACP engines: review UI only — no sidecars, planners or hidden passes. */
+  reviewOnly?: boolean
   assertCurrentView?: () => void
   proposalsId?: string
   transferId?: string
@@ -1914,6 +1916,8 @@ export class AgentCoordinator {
   private readonly codexManager: CodexAppServerManager
   private readonly opencodeManager: OpencodeAgentManager
   private readonly antigravityManager: AntigravityAgentManager
+  private readonly localAcp: { devin: AcpAgentManager; omp: AcpAgentManager }
+  private get acpManagers() { return [this.antigravityManager, this.localAcp.devin, this.localAcp.omp] as const }
   private readonly piManager: PiAgentManager
   private readonly hasCustomPiConnection: boolean
   private readonly resolvePiConnectionFn: () => Promise<PiConnection | null>
@@ -2076,6 +2080,7 @@ export class AgentCoordinator {
     this.stableToolSchemas = args.stableToolSchemas ?? (() => [])
     this.opencodeManager = args.opencodeManager ?? new OpencodeAgentManager()
     this.antigravityManager = args.antigravityManager ?? new AntigravityAgentManager()
+    this.localAcp = { devin: new AcpAgentManager("devin"), omp: new AcpAgentManager("omp") }
     this.piManager = args.piManager ?? new PiAgentManager()
     this.hasCustomPiConnection = Boolean(args.resolvePiConnection)
     this.resolvePiConnectionFn = args.resolvePiConnection ?? resolvePiConnection
@@ -2110,6 +2115,7 @@ export class AgentCoordinator {
 
   private newMemoryBranch(args: Pick<StartTurnArgs, "chatId" | "provider" | "model" | "effort" | "serviceTier" | "engineRuntime">, purpose: string, parent?: string | null, parentLaunch?: ParentLaunch, completedTurn = false, turnId?: string) {
     const chat = this.store.requireChat(args.chatId)
+    if (isLocalAcpProvider(args.provider)) throw new Error('Local ACP engines do not support memory branches')
     if (this.isEngineStartBlocked(args.chatId) || chat.memoryDisabled || !this.getMemorySettings().enabled) throw new Error('Memory branch is no longer enabled')
     const project = this.store.getProject(chat.projectId)
     if (!project) throw new Error("Memory branch project is unavailable")
@@ -2474,13 +2480,15 @@ export class AgentCoordinator {
       if (command.decision === 'go_on' && this.memory) {
         const chat = this.store.requireChat(command.chatId)
         effectiveIds = normalizeMemorySelection({ memory: this.memory, projectId: chat.projectId, chatId: command.chatId, selectedIds: effectiveIds })
-        if (auto && memoryConfirmationReasons(
-          pending.memories.filter(item => effectiveIds.includes(item.id)),
-          getMemoryConfirmation(this.memory.store, command.chatId),
-          (this.turnPayAttention.get(command.chatId) ?? []).map(item => item.id),
-          this.memory.fileDrift,
-          this.memory.store,
-        ).length) throw new Error("Working memory needs confirmation.")
+        if (auto && (pending.reviewOnly
+          ? effectiveIds.length > 0
+          : memoryConfirmationReasons(
+            pending.memories.filter(item => effectiveIds.includes(item.id)),
+            getMemoryConfirmation(this.memory.store, command.chatId),
+            (this.turnPayAttention.get(command.chatId) ?? []).map(item => item.id),
+            this.memory.fileDrift,
+            this.memory.store,
+          ).length)) throw new Error("Working memory needs confirmation.")
       }
 
       claim.submitted = true
@@ -3264,6 +3272,9 @@ export class AgentCoordinator {
   private async runPostTurnMemoryPasses(
     args: PostTurnMemoryPassArgs,
   ) {
+    // Local ACP providers are review-only: no capture, branch, trace or audit
+    // passes ever run for them, including this post-turn path.
+    if (isLocalAcpProvider(args.engine)) return
     if (args.memoryState?.memoryActive === false || !this.memory || (!args.userText.trim() && !args.assistantText.trim())) {
       return
     }
@@ -3776,12 +3787,24 @@ export class AgentCoordinator {
     const memoryKey = this.commandMemoryKey(chatId)
     const previous = this.commandPreparations.get(chatId)
     const same = previous?.key === key && previous.policyRevision === policyRevision && previous.accessRevision === accessRevision && previous.memoryKey === memoryKey
-    if (same && (previous.status === 'preparing' || (previous.status === 'ready' && this.getCommandCatalog(chatId).runtime) || (previous.status === 'error' && !retry))) return
+    if (same && (previous.status === 'preparing'
+      || (previous.status === 'ready' && (isLocalAcpProvider(previous.selection.provider) || this.getCommandCatalog(chatId).runtime))
+      || (previous.status === 'error' && !retry))) return
     // A composer edit cannot rebuild a runtime that owns an ordinary turn or a native operation.
     const commandStartup = previous && (previous.status === 'preparing' || this.engineStartAbortControllers.get(chatId) === previous.controller)
     if (this.idleCloseBlocked(chatId) && !commandStartup) return
     if (this.activeTurns.has(chatId) || this.startingChats.has(chatId) || this.commandRegistry.isRunning(chatId)) return
     if (!previous && this.commandSelections.get(chatId) && runtimeCommandSelectionKey(this.commandSelections.get(chatId)!) === key && this.getCommandCatalog(chatId).runtime) return
+    if (isLocalAcpProvider(selection.provider) && !previous) {
+      // A catalog read must never close the live local session or run prewarm
+      // RPCs — an identical local selection is already materialized.
+      const old = this.commandSelections.get(chatId)
+      if (old && runtimeCommandSelectionKey(old) === key) return
+      this.commandRegistry.unbind(chatId)
+      this.commandSelections.set(chatId, structuredClone(selection))
+      this.emitStateChange(chatId)
+      return
+    }
     previous?.controller.abort()
     this.commandRegistry.unbind(chatId)
     this.commandSelections.set(chatId, structuredClone(selection))
@@ -3795,8 +3818,15 @@ export class AgentCoordinator {
       if (record.controller.signal.aborted || this.commandPreparations.get(chatId) !== record) return
       this.engineStartAbortControllers.set(chatId, record.controller)
       try {
-        await this.retireCommandSession(chatId)
+        await this.retireCommandSession(chatId, isLocalAcpProvider(selection.provider))
         record.controller.signal.throwIfAborted()
+        // A prewarmed session token belongs to the previous draft provider; an
+        // unstarted chat must not carry it into the local engine's first turn.
+        // A persisted chat token is never cleared here.
+        if (isLocalAcpProvider(selection.provider) && previous && !isLocalAcpProvider(previous.selection.provider)) {
+          const chat = this.store.requireChat(chatId)
+          if (!chat.provider && chat.sessionToken) await this.store.setSessionToken(chatId, null)
+        }
         await this.initializeCommandSession(chatId, record)
         record.controller.signal.throwIfAborted()
         if (this.commandPreparations.get(chatId) !== record) return
@@ -3810,7 +3840,7 @@ export class AgentCoordinator {
           const code = error instanceof Error && PREPARATION_ERROR_CODES.has(error.message) ? error.message : ''
           record.message = code || 'Native session initialization failed. Check the selected model connection and retry.'
         }
-        await this.retireCommandSession(chatId).catch(() => {})
+        await this.retireCommandSession(chatId, isLocalAcpProvider(selection.provider)).catch(() => {})
       } finally {
         if (this.engineStartAbortControllers.get(chatId) === record.controller) this.engineStartAbortControllers.delete(chatId)
         this.emitStateChange(chatId)
@@ -3837,7 +3867,17 @@ export class AgentCoordinator {
     if (same) await prepared.promise
     else {
       await this.cancelCommandPreparation(args.chatId)
-      await this.retireCommandSession(args.chatId)
+      // A stale non-local preparation must not cost the local engine its live
+      // session.
+      const keepLocal = isLocalAcpProvider(args.provider)
+      await this.retireCommandSession(args.chatId, keepLocal)
+      // A draft token written by a nonlocal prewarm must not be reused by the
+      // local engine — only when the chat is new, so a persisted chat token is
+      // never cleared.
+      if (keepLocal && !isLocalAcpProvider(prepared.selection.provider)) {
+        const chat = this.store.getChat(args.chatId)
+        if (chat && !chat.provider && chat.sessionToken) await this.store.setSessionToken(args.chatId, null)
+      }
     }
     if ((!same || prepared.status === 'error') && this.commandPreparations.get(args.chatId) === prepared) this.commandPreparations.delete(args.chatId)
   }
@@ -3852,13 +3892,15 @@ export class AgentCoordinator {
     return record.promise
   }
 
-  private async retireCommandSession(chatId: string) {
+  // keepLocal spares live local ACP agents — used when a local catalog read
+  // replaces another provider's draft command runtime.
+  private async retireCommandSession(chatId: string, keepLocal = false) {
     await this.codexManager.stopSession?.(chatId)
     this.piManager.closeChat?.(chatId)
     const session = this.claudeSessions.get(chatId)
     await Promise.all([
       this.opencodeManager.closeChat?.(chatId),
-      this.antigravityManager.closeChat?.(chatId),
+      ...(keepLocal ? [this.antigravityManager] : this.acpManagers).map(m => m.closeChat(chatId)),
       session && !session.retired ? this.retireClaudeSession(session, 'session_rebuild') : undefined,
     ])
   }
@@ -3869,6 +3911,9 @@ export class AgentCoordinator {
     if (!project) throw new Error('Project not found')
     const { selection, controller } = record
     const signal = controller.signal
+    // Local ACP engines never prewarm a command session and never bind another
+    // provider's runtime — the catalog stays unsupported for them.
+    if (isLocalAcpProvider(selection.provider)) return
     const settings = this.getProviderSettings(selection.provider, selection)
     let runtime: EngineRuntime | undefined
     const runtimeKey = JSON.stringify([selection.provider, settings.model, settings.connectionId, getModelAccessService()?.revision])
@@ -4124,7 +4169,7 @@ export class AgentCoordinator {
 
   private hasIdleSession(chatId: string) {
     const claude = this.claudeSessions.get(chatId)
-    return Boolean((claude && !claude.retired) || this.codexManager.hasSession?.(chatId) || this.opencodeManager.hasSession?.(chatId) || this.antigravityManager.hasSession?.(chatId) || this.piManager.getCommandRuntime?.(chatId)?.alive())
+    return Boolean((claude && !claude.retired) || this.codexManager.hasSession?.(chatId) || this.opencodeManager.hasSession?.(chatId) || this.acpManagers.some(m => m.hasSession?.(chatId)) || this.piManager.getCommandRuntime?.(chatId)?.alive())
   }
 
   private idleCloseBlocked(chatId: string) {
@@ -4140,7 +4185,7 @@ export class AgentCoordinator {
       || Boolean(this.claudeSessions.get(chatId)?.pendingPrompts.some(prompt =>
         !this.claudeSessions.get(chatId)!.cancelledPromptSeqs.has(prompt.seq)))
       || Boolean(this.codexManager.hasPendingWork?.(chatId))
-      || Boolean(this.opencodeManager.hasPendingWork?.(chatId) || this.antigravityManager.hasPendingWork?.(chatId))
+      || Boolean(this.opencodeManager.hasPendingWork?.(chatId) || this.acpManagers.some(m => m.hasPendingWork?.(chatId)))
   }
 
   /** All work must be settled for a full 30 minutes, including detached memory passes. */
@@ -4172,7 +4217,7 @@ export class AgentCoordinator {
     const session = this.claudeSessions.get(chatId)
     await Promise.all([
       this.opencodeManager.closeChat(chatId),
-      this.antigravityManager.closeChat(chatId),
+      ...this.acpManagers.map(m => m.closeChat(chatId)),
       session && !session.retired ? this.retireClaudeSession(session, "idle_timeout") : undefined,
     ])
     await this.retireHarnessPolicyIfAbsent(chatId)
@@ -4416,7 +4461,7 @@ export class AgentCoordinator {
     await this.stopDraining(chatId)
     this.piManager.closeChat(chatId)
     await this.opencodeManager.closeChat(chatId)
-    await this.antigravityManager.closeChat(chatId)
+    await Promise.all(this.acpManagers.map(m => m.closeChat(chatId)))
     await Promise.allSettled(memoryBranchCleanups)
     this.parentLaunches.delete(chatId)
     this.sessionRuntimes.delete(chatId)
@@ -4461,7 +4506,7 @@ export class AgentCoordinator {
     this.piManager.dispose()
     await Promise.allSettled([...this.branchCleanups.values()].flatMap(cleanups => [...cleanups]))
     await this.opencodeManager.dispose()
-    await this.antigravityManager.dispose()
+    await Promise.all(this.acpManagers.map(m => m.dispose()))
     await Promise.allSettled(commandPreparations)
     this.commandPreparations.clear()
     this.commandSelections.clear()
@@ -4503,7 +4548,7 @@ export class AgentCoordinator {
     }
     await attempt(() => this.codexManager.stopAll())
     await attempt(() => this.opencodeManager.dispose())
-    await attempt(() => this.antigravityManager.dispose())
+    await Promise.all(this.acpManagers.map(m => attempt(() => m.dispose())))
     if (errors.length === 1) throw errors[0]
     if (errors.length > 1) {
       throw new AggregateError(errors, "Failed to stop remaining agent turns")
@@ -4543,7 +4588,7 @@ export class AgentCoordinator {
 
   private getProviderSettings(provider: AgentProvider, options: SendMessageOptions) {
     const catalog = getServerProviderCatalog(provider)
-    const connectionId = provider === "antigravity"
+    const connectionId = provider === "antigravity" || isLocalAcpProvider(provider)
       ? undefined
       : options.modelOptions?.connectionId ?? (provider === "opencode" ? undefined : options.modelOptions?.[provider]?.connectionId)
     const access = getModelAccessService()?.setup(provider).access
@@ -4568,6 +4613,16 @@ export class AgentCoordinator {
 
     if (provider === "opencode") {
       return { connectionId, model: options.model?.trim() || normalizeServerModel(provider), effort: undefined, serviceTier: undefined, planMode: false }
+    }
+    if (isLocalAcpProvider(provider)) {
+      // A supplied connection is never discarded onto the local account — the
+      // caller asked for a routing these engines do not have.
+      const suppliedConnectionId = options.modelOptions?.connectionId
+        ?? (options.modelOptions?.[provider] as { connectionId?: string } | undefined)?.connectionId
+      if (suppliedConnectionId?.trim()) {
+        throw new Error("Local ACP engines do not accept API connections")
+      }
+      return { connectionId: undefined, model: normalizeServerModel(provider, options.model), effort: undefined, serviceTier: undefined, planMode: false }
     }
     if (provider === "antigravity") {
       return { connectionId, model: normalizeServerModel(provider, options.model), effort: undefined, serviceTier: undefined, planMode: catalog.supportsPlanMode ? Boolean(options.planMode) : false }
@@ -4791,6 +4846,13 @@ export class AgentCoordinator {
         confirmationMode: settings.confirmationMode === "every_turn" ? "every_turn" : "on_change",
       }
     }
+    if (isLocalAcpProvider(args.provider)) {
+      // Local ACP engines are review-only: the same existing gate shows the
+      // confirmed selection, but nothing learns, branches or hides passes.
+      const enabled = args.memoryState.memoryActive && Boolean(this.memory && this.memoryPreview && args.memoryPreviewSettings.enabled && args.appendUserPrompt && !args.resume)
+      args.memoryState = { control: "review", memoryActive: enabled, learnActive: false }
+      args.memoryPreviewSettings = { ...args.memoryPreviewSettings, confirmationMode: "every_turn", autoProceedWhenEmpty: true }
+    }
     if (this.activeTurns.has(args.chatId) || this.hasPendingPreviewActivity(args.chatId) || this.startingChats.has(args.chatId)) {
       throw new Error("Chat is already running")
     }
@@ -4996,7 +5058,9 @@ export class AgentCoordinator {
       if (startupCancelled()) return
     }
 
-    if (shouldGenerateTitle) {
+    // Local ACP engines keep the optimistic title only — the sidecar pass
+    // would route their prompts through a different provider.
+    if (shouldGenerateTitle && !isLocalAcpProvider(args.provider)) {
       void this.generateTitleInBackground(args.chatId, args.content, project.localPath, optimisticTitle ?? "New Chat")
     }
 
@@ -6392,7 +6456,7 @@ export class AgentCoordinator {
     pending.assertCurrentView?.()
     const allowed = new Set(pending.memoryIds)
     const selected = [...new Set(selectedIds)].filter((id) => allowed.has(id))
-    if (this.memoryBranches) {
+    if (this.memoryBranches || pending.reviewOnly) {
       for (const id of selected) {
         const snapshot = pending.memories.find(item => item.id === id)
         const current = this.memory?.store.getById(id)
@@ -6400,6 +6464,11 @@ export class AgentCoordinator {
           throw new Error("Working memory changed during review. Reopen preparation to review the updated items.")
         }
       }
+    }
+    // Review-only previews carry no expected-use planner, sidecar or hidden call.
+    if (pending.reviewOnly) {
+      pending.assertCurrentView?.()
+      return []
     }
     const missing = selected.filter((id) => !pending.expectedUseById.has(id))
     if (missing.length) {
@@ -6501,7 +6570,8 @@ export class AgentCoordinator {
     const previewSettings = args.memoryPreviewSettings!
     const memoryIds = ctx.injected.map((memory) => memory.id)
     const attentionIds = (this.turnPayAttention.get(args.chatId) ?? []).map((e) => e.id).filter((id) => memoryIds.includes(id))
-    const willAssessRelevance = (this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0
+    const reviewOnly = isLocalAcpProvider(args.provider)
+    const willAssessRelevance = !reviewOnly && (this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0
 
     this.turnExpectedUses.delete(args.chatId)
     const finishWaiting = this.memoryWait(args.chatId, 'working-memory', args.turnId)
@@ -6516,7 +6586,8 @@ export class AgentCoordinator {
       expectedUseById: new Map(),
       confirmationMode: previewSettings.confirmationMode,
       proposedIds: new Set(willAssessRelevance ? [] : memoryIds),
-      assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" ? this.memoryViewGuard(args, true) : undefined,
+      reviewOnly,
+      assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" || reviewOnly ? this.memoryViewGuard(args, true) : undefined,
       proposalsId: input.proposalsId,
       transferId: input.transferId,
       checkupId: input.checkupId,
@@ -6536,6 +6607,7 @@ export class AgentCoordinator {
           operationId,
           auto: pending.autoProceed,
           confirmationMode: pending.confirmationMode,
+          reviewOnly: pending.reviewOnly,
           confirmedMemories: pending.memories.filter(item => selectedIds?.includes(item.id)),
           removedIds: [...(pending.proposedIds ?? [])].filter(id => !selectedIds?.includes(id)),
         })
@@ -6792,6 +6864,7 @@ export class AgentCoordinator {
         // is visible a respond can arrive, and it must find the gate. Parking
         // after the append left a microtask window where a fast respond threw
         // "No matching pending memory preview".
+        const reviewOnly = isLocalAcpProvider(args.provider)
         if (!autoProceed) {
           const finishWaiting = this.memoryWait(args.chatId, 'working-memory', args.turnId)
           const pending: PendingMemoryPreview = {
@@ -6804,8 +6877,9 @@ export class AgentCoordinator {
             memories: ctx.injected,
             expectedUseById: new Map(),
             confirmationMode: previewSettings.confirmationMode,
-            proposedIds: new Set((this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0 ? [] : memoryIds),
-            assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" ? this.memoryViewGuard(args, true) : undefined,
+            proposedIds: new Set(reviewOnly || !(this.memoryBranches || Boolean(this.memoryRelevance)) || ctx.injected.length === 0 ? memoryIds : []),
+            reviewOnly,
+            assertCurrentView: this.memoryBranches || previewSettings.confirmationMode !== "every_turn" || reviewOnly ? this.memoryViewGuard(args, true) : undefined,
             proposalsId,
             transferId,
             checkupId,
@@ -6826,6 +6900,7 @@ export class AgentCoordinator {
                 operationId,
                 auto: pending.autoProceed,
                 confirmationMode: pending.confirmationMode,
+                reviewOnly: pending.reviewOnly,
                 confirmedMemories: pending.memories.filter(item => selectedIds?.includes(item.id)),
                 removedIds: [...(pending.proposedIds ?? [])].filter(id => !selectedIds?.includes(id)),
               })
@@ -6851,7 +6926,7 @@ export class AgentCoordinator {
           this.pendingPreviews.set(args.chatId, pending)
           gated = true
         }
-        const willAssessRelevance = !autoProceed && (this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0
+        const willAssessRelevance = !autoProceed && !reviewOnly && (this.memoryBranches || Boolean(this.memoryRelevance)) && ctx.injected.length > 0
         await this.store.appendMessage(
           args.chatId,
           timestamped({
@@ -7018,6 +7093,7 @@ export class AgentCoordinator {
     expectedUses?: ExpectedMemoryUse[]
     auto?: boolean
     confirmationMode?: "on_change" | "every_turn"
+    reviewOnly?: boolean
     confirmedMemories?: MemoryItem[]
     removedIds?: string[]
   }) {
@@ -7033,7 +7109,7 @@ export class AgentCoordinator {
         this.reserveStartup(args)
       }
       const selected = new Set(ctx.selectedIds ?? ctx.memoryIds)
-      if ((this.memoryBranches || ctx.confirmationMode === "on_change") && this.memory && decision === 'go_on') args.approvedMemoryViewRevision = planMemoryInjection({
+      if ((this.memoryBranches || ctx.confirmationMode === "on_change" || ctx.reviewOnly) && this.memory && decision === 'go_on') args.approvedMemoryViewRevision = planMemoryInjection({
         memory: this.memory, projectId: ctx.chat.projectId, chatId: args.chatId, restrictToIds: [...selected],
       }).view.revision
       const expectedUses = (ctx.expectedUses ?? this.turnExpectedUses.get(args.chatId) ?? [])
@@ -7059,9 +7135,10 @@ export class AgentCoordinator {
         selectedIds: ctx.selectedIds,
       })
       // An edited go_on scopes injection to the selection for THIS turn only —
-      // consumed by every plan computation until the next turn starts.
-      if (decision === "go_on" && ctx.selectedIds) {
-        this.turnMemoryRestriction.set(args.chatId, ctx.selectedIds)
+      // consumed by every plan computation until the next turn starts. A
+      // review-only engine always restricts to the confirmed set, even empty.
+      if (decision === "go_on" && (ctx.selectedIds || ctx.reviewOnly)) {
+        this.turnMemoryRestriction.set(args.chatId, [...selected])
       }
       if (decision === "go_on" && expectedUses.length) {
         this.turnExpectedUses.set(args.chatId, expectedUses)
@@ -7151,8 +7228,13 @@ export class AgentCoordinator {
     // Snapshot BEFORE any engine boot awaits: what this turn injects (trace's
     // ground truth). Use the confirmed selection in the injection plan,
     // not the full visible pool returned by injectedFor.
+    const isLocalProvider = isLocalAcpProvider(args.provider)
+    // A local approval is stale the moment chat or global memory is switched
+    // off — the confirmed view can never reach the engine after that.
+    const localMemoryDisabled = isLocalProvider
+      && (this.store.getChat(args.chatId)?.memoryDisabled || !this.getMemorySettings().enabled || !this.memory)
     const turnMemoryPlan =
-      this.memory && !memoryDisabledForTurn
+      this.memory && !memoryDisabledForTurn && !localMemoryDisabled
         ? planMemoryInjection({
             memory: this.memory,
             projectId: chat.projectId,
@@ -7163,6 +7245,17 @@ export class AgentCoordinator {
     if (args.approvedMemoryViewRevision && args.approvedMemoryViewRevision !== turnMemoryPlan?.view.revision) {
       throw new Error('Working memory changed after approval. Reopen preparation to review the updated view.')
     }
+    // A local ACP turn never injects memory that an explicit preview decision
+    // did not confirm — no autoProceed race, preview failure or fallback path.
+    // Both a confirmed selection AND the matching approved view revision are
+    // required; either missing means nothing is sent.
+    if (isLocalProvider && (turnMemoryPlan?.injectedMemories.length ?? 0) > 0
+      && (!turnRestriction || !args.approvedMemoryViewRevision)) {
+      throw new Error("Local ACP turns inject memory only after an explicit preview confirmation")
+    }
+    if (isLocalProvider && localMemoryDisabled && (turnRestriction || args.approvedMemoryViewRevision)) {
+      throw new Error("Working memory was disabled while waiting for preview confirmation")
+    }
     const injectedIdsAtBoot = turnMemoryPlan?.injectedMemories.map((m) => m.id) ?? []
     if (this.policyChanges.has(args.chatId)) throw new Error("Execution policy change in progress")
     const selectedPolicy = this.executionPolicyFor(args.chatId, args.provider)
@@ -7172,7 +7265,17 @@ export class AgentCoordinator {
     if (!policyScope || !this.harnessPolicies.isCurrent(policyScope) || policyScope.policyRevision !== selectedPolicy.revision) throw new Error("Stale execution policy admission")
     this.harnessPolicies.observeRuntime(policyScope, this.harnessRuntimeVersion(args.provider, args.engineRuntime?.executable.version ?? lastEngineExecutable(args.provider)?.version))
     await this.store.setExecutionPolicyState?.(args.chatId, this.harnessPolicies.state(args.chatId, args.provider))
-    const isPolicyCurrent = () => !this.policyChanges.has(args.chatId) && this.harnessPolicies.isCurrent(policyScope)
+    // A cached engineRuntime can outlive the opt-in — re-check the live
+    // service at boot and on every policy acknowledgement so a disabled or
+    // re-pointed local engine can never start or grant a late approval.
+    const localAccessCurrent = () => {
+      if (!isLocalProvider) return true
+      const access = getModelAccessService()
+      const status = access?.getSnapshot().engines[args.provider]
+      return access?.setup(args.provider).localAcpEnabled === true && status?.ready === true && status.executable.path === args.engineRuntime?.executable.path
+    }
+    if (!localAccessCurrent()) throw new Error('local-acp-disabled')
+    const isPolicyCurrent = () => localAccessCurrent() && !this.policyChanges.has(args.chatId) && this.harnessPolicies.isCurrent(policyScope)
     const onExecutionPolicyApplied = async (nativeSessionId?: string) => {
       if (!isPolicyCurrent()) throw new Error("Stale execution policy acknowledgement")
       const choice = this.harnessPolicies.registry.snapshot(args.provider, this.harnessRuntimeVersion(args.provider, args.engineRuntime?.executable.version ?? lastEngineExecutable(args.provider)?.version))
@@ -7273,7 +7376,7 @@ export class AgentCoordinator {
         provider: args.provider,
         model: args.model,
       })
-    } else if (args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity") {
+    } else if (args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity" || isLocalAcpProvider(args.provider)) {
       logSendToStartingProfile(args.profile, "start_turn.provider_boot.begin", {
         chatId: args.chatId,
         provider: args.provider,
@@ -7312,21 +7415,28 @@ export class AgentCoordinator {
       const piSelected = new Set(piPlan?.injectedMemories.map(item => item.id) ?? [])
       const piExpectedUses = (this.turnExpectedUses.get(args.chatId) ?? []).filter(use => piSelected.has(use.id))
       const piEnforced = (this.turnPayAttention.get(args.chatId) ?? []).filter(item => piSelected.has(item.id))
-      const basePlanBlock = args.provider === "antigravity"
-        ? (piPlan
-          ? [
-              buildMemoryBlock({ memories: piPlan.injectedMemories, tools: false, conflicts: piPlan.conflicts, viewRevision: piPlan.view.revision }),
-              ...piPlan.injectedMemories.filter(item => item.detail).map(item => `Memory detail [${item.id}]:\n${item.detail}`),
-            ].filter(Boolean).join("\n\n")
-          : "")
-        : (piPlan?.block ?? "")
-      const piMemoryBlock = [
-        basePlanBlock,
-        piExpectedUses.length ? `How the selected memories are expected to guide this turn:\n${piExpectedUses.map(use => `[${use.id}] ${use.expectedUse}`).join("\n")}` : "",
-        ...piEnforced.map(item => `ENFORCED THIS RUN: [${item.id}] MUST be followed.${item.quote ? ` Previous violation: ${item.quote}` : ""}`),
-        args.resume ? `RESUMING AN INTERRUPTED TURN: continue the existing conversation and completed work. Correction: ${args.resume.correction}` : "",
-        args.resume?.enforce ? `ENFORCED THIS RUN: [${args.resume.memoryId}] MUST be followed. ${args.resume.correction}` : "",
-      ].filter(Boolean).join("\n\n")
+      const basePlanBlock = isLocalProvider
+        ? buildMemoryBlock({
+            memories: (piPlan?.injectedMemories ?? []).map(item => ({ ...item, detail: undefined })),
+            tools: false,
+          })
+        : args.provider === "antigravity"
+          ? (piPlan
+            ? [
+                buildMemoryBlock({ memories: piPlan.injectedMemories, tools: false, conflicts: piPlan.conflicts, viewRevision: piPlan.view.revision }),
+                ...piPlan.injectedMemories.filter(item => item.detail).map(item => `Memory detail [${item.id}]:\n${item.detail}`),
+              ].filter(Boolean).join("\n\n")
+            : "")
+          : (piPlan?.block ?? "")
+      const piMemoryBlock = isLocalProvider
+        ? basePlanBlock
+        : [
+            basePlanBlock,
+            piExpectedUses.length ? `How the selected memories are expected to guide this turn:\n${piExpectedUses.map(use => `[${use.id}] ${use.expectedUse}`).join("\n")}` : "",
+            ...piEnforced.map(item => `ENFORCED THIS RUN: [${item.id}] MUST be followed.${item.quote ? ` Previous violation: ${item.quote}` : ""}`),
+            args.resume ? `RESUMING AN INTERRUPTED TURN: continue the existing conversation and completed work. Correction: ${args.resume.correction}` : "",
+            args.resume?.enforce ? `ENFORCED THIS RUN: [${args.resume.memoryId}] MUST be followed. ${args.resume.correction}` : "",
+          ].filter(Boolean).join("\n\n")
       if (args.resume?.enforce && !piSelected.has(args.resume.memoryId)) throw new Error("The enforced memory is no longer in Working Memory")
       if (this.memory && piPlan && piMemoryBlock) {
         this.memory.logger.event({
@@ -7374,25 +7484,26 @@ export class AgentCoordinator {
           onLaunch: launch => this.parentLaunches.set(args.chatId, launch),
         }
         turn = await this.opencodeManager.startTurn(opencodeLaunch)
-      } else if (args.provider === "antigravity") {
+      } else if (args.provider === "antigravity" || isLocalAcpProvider(args.provider)) {
+        const acpManager = isLocalAcpProvider(args.provider) ? this.localAcp[args.provider] : this.antigravityManager
         if (chat.pendingForkSessionToken) {
           await this.store.setPendingForkSessionToken(args.chatId, null)
-          throw new Error("Antigravity chats cannot be forked")
+          throw new Error("This engine does not support forking chats")
         }
-        turn = await this.antigravityManager.startTurn({
+        turn = await acpManager.startTurn({
           signal: startController.signal, chatId: args.chatId, cwd: project.localPath,
           content: buildPromptText(args.content, providerAttachments),
           model: args.engineRuntime?.model ?? args.model, runtime: args.engineRuntime,
           memoryContext: piMemoryBlock || undefined,
           nativeCommand: args.nativeCommand,
-          sessionToken: args.codexPlanThread === "clear" ? null : chat.sessionToken,
+          sessionToken: args.provider === "antigravity" && args.codexPlanThread === "clear" ? null : chat.sessionToken,
           forkSession: false,
-          allowResumeFallback: args.codexPlanThread === "continue" ? false : undefined,
-          planMode: args.planMode,
-          executionPolicy: !legacyExecution && executionPolicy.engine === "antigravity" ? executionPolicy : undefined,
+          allowResumeFallback: args.provider === "antigravity" && args.codexPlanThread === "continue" ? false : undefined,
+          planMode: args.provider === "antigravity" ? args.planMode : false,
+          executionPolicy: !legacyExecution && executionPolicy.engine === args.provider ? executionPolicy : undefined,
           isPolicyCurrent, onExecutionPolicyApplied, onToolRequest,
           onPermissionRequest: (request, tool) => requestNativeApproval(tool?.name ?? "permission", tool?.input ?? request, typeof request === "object" && request && "id" in request ? String(request.id) : undefined),
-          onLaunch: launch => this.parentLaunches.set(args.chatId, launch),
+          onLaunch: args.provider === "antigravity" ? launch => this.parentLaunches.set(args.chatId, launch) : undefined,
         })
       } else {
       const connection = args.engineRuntime?.piConnection ?? await this.resolvePiConnectionFn()
@@ -7641,7 +7752,7 @@ export class AgentCoordinator {
       memoryRestriction: turnRestriction ? [...turnRestriction] : undefined,
       // Pi accepts its memory block inside the user prompt (there is no
       // developer_instructions channel) — delivery counts like Codex's.
-      memoryDeliveryAccepted: args.provider === "codex" || args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity",
+      memoryDeliveryAccepted: args.provider === "codex" || args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity" || isLocalAcpProvider(args.provider),
       injectedIds: injectedIdsAtBoot,
     }
     this.activeTurns.set(args.chatId, active)
@@ -7655,7 +7766,7 @@ export class AgentCoordinator {
         const state = this.harnessPolicies.failed(scope, error instanceof Error ? error.message : String(error))
         if (state) await this.store.setExecutionPolicyState?.(args.chatId, state)
       }
-      if ((args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity") && (startController.signal.aborted || this.isEngineStartBlocked(args.chatId))) return
+      if ((args.provider === "pi" || args.provider === "opencode" || args.provider === "antigravity" || isLocalAcpProvider(args.provider)) && (startController.signal.aborted || this.isEngineStartBlocked(args.chatId))) return
       throw error
     } finally {
       admitTurn()
@@ -8115,7 +8226,7 @@ export class AgentCoordinator {
   getHarnessSnapshot(chatId: string, engine?: AgentProvider) {
     const chat = this.store.getChat(chatId)
     if (!chat || chat.deletedAt) return undefined
-    if (engine && !["claude", "codex", "pi", "opencode", "antigravity"].includes(engine)) throw new Error("Invalid harness engine")
+    if (engine && !isAgentProvider(engine)) throw new Error("Invalid harness engine")
     if (engine && chat.provider && chat.provider !== engine) throw new Error("Execution policy engine does not match the chat")
     // Before the first turn, the pushed snapshot follows the engine the composer is preparing.
     const prepared = this.commandPreparations.get(chatId)?.selection.provider ?? this.commandSelections.get(chatId)?.provider
@@ -8129,13 +8240,15 @@ export class AgentCoordinator {
       : engine === "codex" ? this.codexManager.getCommandRuntime?.(chatId)
       : engine === "opencode" ? this.opencodeManager.getCommandRuntime?.(chatId)
       : engine === "antigravity" ? this.antigravityManager.getCommandRuntime?.(chatId)
+      : isLocalAcpProvider(engine) ? this.localAcp[engine].getCommandRuntime?.(chatId)
       : this.piManager.getCommandRuntime?.(chatId)
     // A retiring Claude pump remains a native handle until it has drained.
     const present = engine === "claude" ? Boolean(claude?.pump || native?.alive())
       : native ? native.alive()
       : engine === "codex" && !this.codexManager.getCommandRuntime ? Boolean(this.codexManager.hasSession?.(chatId))
       : engine === "opencode" && !this.opencodeManager.getCommandRuntime ? Boolean(this.opencodeManager.hasSession?.(chatId))
-      : engine === "antigravity" ? Boolean(this.antigravityManager.hasSession?.(chatId)) : false
+      : engine === "antigravity" ? Boolean(this.antigravityManager.hasSession?.(chatId))
+      : isLocalAcpProvider(engine) ? Boolean(this.localAcp[engine].hasSession?.(chatId)) : false
     if (present) return "present"
     return this.engineStartAbortControllers.has(chatId) ? "starting" : "absent"
   }
@@ -8154,7 +8267,7 @@ export class AgentCoordinator {
   }
 
   getEngineCapabilities(engine: AgentProvider) {
-    if (!["claude", "codex", "pi", "opencode", "antigravity"].includes(engine)) throw new Error("Invalid harness engine")
+    if (!isAgentProvider(engine)) throw new Error("Invalid harness engine")
     return this.harnessPolicies.registry.snapshot(engine, this.harnessRuntimeVersion(engine, lastEngineExecutable(engine)?.version))
   }
 
@@ -8184,7 +8297,7 @@ export class AgentCoordinator {
       await this.codexManager.stopSession(command.chatId)
       this.piManager.closeChat(command.chatId)
       await this.opencodeManager.closeChat(command.chatId)
-      await this.antigravityManager.closeChat(command.chatId)
+      await Promise.all(this.acpManagers.map(m => m.closeChat(command.chatId)))
       this.parentLaunches.delete(command.chatId)
       // Some adapters stop asynchronously. A remaining live handle is still pending retirement.
       state = this.harnessNativeRuntime(command.chatId, command.policy.engine) === "present"
@@ -9101,8 +9214,8 @@ export class AgentCoordinator {
     if (!chat.provider) {
       throw new Error("Chat must have a provider before forking")
     }
-    if (chat.provider === "antigravity") {
-      throw new Error("Antigravity chats cannot be forked")
+    if (chat.provider === "antigravity" || isLocalAcpProvider(chat.provider)) {
+      throw new Error("This engine does not support forking chats")
     }
     if (!chat.sessionToken && !chat.pendingForkSessionToken) {
       throw new Error("Chat has no session to fork")
@@ -9573,7 +9686,7 @@ export class AgentCoordinator {
 
   private assertMemoSyncControl(chatId: string): void {
     const chat = this.store.requireChat(chatId)
-    if (!["claude", "codex", "pi", "opencode", "antigravity"].includes(chat.provider ?? "")) {
+    if (!isAgentProvider(chat.provider ?? "")) {
       throw new Error("Per-memory interrupt is only available on a supported MemoSync engine")
     }
   }
@@ -9595,6 +9708,8 @@ export class AgentCoordinator {
       throw new Error("A MemoSync turn must be running before a memory can interrupt it")
     }
     if (!active.memoryState.memoryActive) throw new Error("Memory is disabled for this turn")
+    // A per-memory interrupt would resume past the review gate locals require.
+    if (isLocalAcpProvider(active.provider)) throw new Error("This engine does not support memory interrupts")
     // Snapshot BEFORE cancel(): it tears down the active turn and drops the
     // streaming text this attribution is built from.
     const turnNumber = active.turnNumber
@@ -9711,6 +9826,7 @@ export class AgentCoordinator {
     }
 
     const provider = entry.turnSettings?.provider ?? (chat.provider ?? "claude") as AgentProvider
+    if (isLocalAcpProvider(provider)) throw new Error("This engine does not support memory interrupt recovery")
     const lastModel = messages.filter(message => message.kind === "system_init").at(-1)?.model
     const settings = entry.turnSettings ?? {
       ...this.getProviderSettings(provider, { model: lastModel }),

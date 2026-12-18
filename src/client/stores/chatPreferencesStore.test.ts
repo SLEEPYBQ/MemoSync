@@ -134,6 +134,8 @@ describe("migrateChatPreferencesState", () => {
         },
         opencode: { model: "", modelOptions: {}, planMode: false },
         antigravity: { model: "", modelOptions: {}, planMode: false },
+        devin: { model: "", modelOptions: {}, planMode: false },
+        omp: { model: "", modelOptions: {}, planMode: false },
       },
       chatStates: {},
       legacyComposerState: {
@@ -280,6 +282,32 @@ describe("migrateChatPreferencesState", () => {
       modelOptions: {},
       planMode: true,
     })
+  })
+
+  test("keeps literal local ACP model ids and drops stale options through migration and updates", () => {
+    const migrated = migrateChatPreferencesState({
+      defaultProvider: "devin",
+      providerDefaults: {
+        devin: { model: "swe-2-high", planMode: true } as never,
+        omp: { model: " vendor/omp-4.5 ", modelOptions: { reasoningEffort: "high" } as never },
+      },
+      chatStates: {
+        chatA: { provider: "omp", model: "vendor/omp-mini", planMode: true, modelOptions: { fastMode: true } } as never,
+      },
+    })
+
+    // Literal ids survive — plan mode and borrowed options never do.
+    expect(migrated.defaultProvider).toBe("devin")
+    expect(migrated.providerDefaults.devin).toEqual({ model: "swe-2-high", modelOptions: {}, planMode: false })
+    expect(migrated.providerDefaults.omp).toEqual({ model: "vendor/omp-4.5", modelOptions: {}, planMode: false })
+    expect(migrated.chatStates.chatA).toEqual({ provider: "omp", model: "vendor/omp-mini", modelOptions: {}, planMode: false })
+
+    const store = useChatPreferencesStore.getState()
+    store.setComposerState("chat-local", { provider: "omp", model: "vendor/omp-mini", modelOptions: {}, planMode: false })
+    store.setChatComposerModel("chat-local", "vendor/omp-4.5")
+    expect(store.getComposerState("chat-local")).toEqual({ provider: "omp", model: "vendor/omp-4.5", modelOptions: {}, planMode: false })
+    store.setChatComposerPlanMode("chat-local", true)
+    expect(store.getComposerState("chat-local").planMode).toBe(false)
   })
 })
 

@@ -61,6 +61,9 @@
   "desc_antigravity_ask": "按 Antigravity 权限规则在需要确认时询问",
   "desc_antigravity_allow": "自动批准 Antigravity 权限请求，不询问",
   "desc_antigravity_deny": "不可用：Antigravity ACP 无法覆盖已有放行规则",
+  "localAcpAsk": "按 CLI 原生请求询问",
+  "desc_devin_ask": "Devin 请求授权时询问（Code 模式可以直接编辑文件）",
+  "desc_omp_ask": "OMP 请求写入文件时询问——一次仅授权一次写入",
   "planOn": "计划模式已开启",
   "planOff": "关闭计划模式",
   "planSlash": "切换计划模式：先制定计划，再动手修改"

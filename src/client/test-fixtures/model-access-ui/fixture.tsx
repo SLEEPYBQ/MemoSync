@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { MemoryRouter, Link, Route, Routes } from "react-router-dom"
-import { PROVIDERS } from "../../../shared/types"
+import { AGENT_PROVIDERS, PROVIDERS, isLocalAcpProvider } from "../../../shared/types"
 import type {
   ModelAccessSnapshot,
   ConnectionTestResult,
@@ -47,17 +47,19 @@ export const fixtureSnapshot: ModelAccessSnapshot = {
     noKey: i === 2,
   })),
   engines: Object.fromEntries(
-    (["claude", "codex", "pi", "opencode", "antigravity"] as const).map((engine) => [
+    AGENT_PROVIDERS.map((engine) => [
       engine,
       {
         engine,
-        ready: true,
+        ready: !isLocalAcpProvider(engine),
         setup: {
           access:
             engine === "pi"
               ? { mode: "connection", connectionId: "connection-2", defaultModel: "shared-model" }
               : { mode: "account" },
         },
+        problem: isLocalAcpProvider(engine) ? ("local-acp-disabled" as const) : undefined,
+        accountModels: [],
         executable:
           engine === "pi"
             ? { state: "not-needed" }
@@ -170,7 +172,7 @@ const api = {
       status.executable.state = id === "pi" && state === "ready" ? "not-needed" : state
       status.problem = problem ?? (state === "ready" ? undefined : (`executable-${state}` as EngineStatus["problem"]))
       status.setup.access =
-        (mode === "account" && id !== "pi") || id === "antigravity"
+        (mode === "account" && id !== "pi") || id === "antigravity" || isLocalAcpProvider(id)
           ? { mode: "account" }
           : {
               mode: "connection",

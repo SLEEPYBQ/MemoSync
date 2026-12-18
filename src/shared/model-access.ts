@@ -12,9 +12,9 @@
 //
 // Native protocols take precedence; Chat translation is a fallback for Claude and Codex.
 
-import type { ProviderCatalogEntry } from "./types"
+import type { AgentProvider, ProviderCatalogEntry } from "./types"
 
-export type EngineId = "claude" | "codex" | "pi" | "opencode" | "antigravity"
+export type EngineId = AgentProvider
 
 /** Wire protocol an endpoint speaks. */
 export type ApiProtocol = "anthropic-messages" | "openai-responses" | "openai-chat"
@@ -26,11 +26,13 @@ export const ENGINE_PROTOCOLS: Readonly<Record<EngineId, readonly ApiProtocol[]>
   pi: ["openai-chat", "openai-responses"],
   opencode: ["openai-chat", "openai-responses", "anthropic-messages"],
   antigravity: [],
+  devin: [],
+  omp: [],
 }
 
 /** Fallback protocols translated by the loopback gateway. Pi uses native endpoints. */
 export const ENGINE_TRANSLATED_PROTOCOLS: Readonly<Record<EngineId, readonly ApiProtocol[]>> = {
-  claude: ["openai-chat"], codex: ["openai-chat"], pi: [], opencode: [], antigravity: [],
+  claude: ["openai-chat"], codex: ["openai-chat"], pi: [], opencode: [], antigravity: [], devin: [], omp: [],
 }
 
 export function connectionSupport(engine: EngineId, connection: Pick<ApiConnection, "endpoints">): "native" | "translated" | "unsupported" {
@@ -43,8 +45,8 @@ export function compatibleEndpointForEngine(engine: EngineId, connection: Pick<A
   return endpointForEngine(engine, connection) ?? connection.endpoints.find(e => ENGINE_TRANSLATED_PROTOCOLS[engine].includes(e.protocol)) ?? null
 }
 
-/** Engines that can use the agent's own sign-in. Pi has none. */
-export const ENGINES_WITH_ACCOUNT_MODE: readonly EngineId[] = ["claude", "codex", "opencode", "antigravity"]
+/** Engines that can use the agent's own sign-in. Pi has none; local ACP CLIs are account-only. */
+export const ENGINES_WITH_ACCOUNT_MODE: readonly EngineId[] = ["claude", "codex", "opencode", "antigravity", "devin", "omp"]
 
 export interface ConnectionEndpoint {
   protocol: ApiProtocol
@@ -115,6 +117,8 @@ export interface EngineSetup {
   access: EngineAccess
   /** Explicit executable path; null/undefined = discover automatically. */
   executablePath?: string | null
+  /** Local ACP engines (devin, omp) run only after an explicit opt-in; never persisted implicitly. */
+  localAcpEnabled?: boolean
 }
 
 export type ExecutableState = "ready" | "missing" | "broken" | "incompatible" | "not-needed"
@@ -162,6 +166,7 @@ export interface EngineStatus {
     | "connection-protocol-unsupported"
     | "account-signed-out"
     | "account-config-invalid"
+    | "local-acp-disabled"
 }
 
 /** Snapshot published on the "model-access" WebSocket topic. */

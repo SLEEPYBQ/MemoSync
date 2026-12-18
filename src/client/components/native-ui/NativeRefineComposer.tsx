@@ -1,6 +1,6 @@
 import { useRef } from "react"
 import { ArrowUp, FlaskConical } from "lucide-react"
-import { DEFAULT_CLAUDE_MODEL_OPTIONS, DEFAULT_CODEX_MODEL_OPTIONS, DEFAULT_PI_MODEL_OPTIONS, type ProviderCatalogEntry } from "../../../shared/types"
+import { DEFAULT_CLAUDE_MODEL_OPTIONS, DEFAULT_CODEX_MODEL_OPTIONS, DEFAULT_PI_MODEL_OPTIONS, isLocalAcpProvider, type ProviderCatalogEntry } from "../../../shared/types"
 import type { NativeModelSelection } from "../../../shared/native-memory"
 import { getLocale, t } from "../../i18n"
 import { formatTokens } from "../../lib/nativeMemoryPlan"
@@ -36,9 +36,9 @@ function modelOptions(model: NativeModelSelection) {
 /** Same shape as the chat composer: say what you want, set the model, send. */
 export function NativeRefineComposer({ providers, mode, onModeChange, model, onModelChange, instruction, onInstructionChange, count, tokens, busy, onStart }: Props) {
   const area = useRef<HTMLTextAreaElement>(null)
-  const refineProviders = providers.filter(provider => provider.id !== "antigravity")
+  const refineProviders = providers.filter(provider => provider.id !== "antigravity" && !isLocalAcpProvider(provider.id))
   const refine = mode === "refine"
-  const validModel = model && model.provider !== "antigravity" ? model : null
+  const validModel = model && model.provider !== "antigravity" && !isLocalAcpProvider(model.provider) ? model : null
   const ready = count > 0 && !busy && (!refine || Boolean(validModel))
   const label = refine ? t("nativeMemory:startRefine", { count }) : t("nativeMemory:startVerbatim", { count })
   return <div className="rounded-2xl bg-card shadow-composer transition-shadow focus-within:shadow-[0_0_0_1px_hsl(var(--foreground)/0.22),0_1px_2px_hsl(var(--foreground)/0.04),0_14px_30px_-14px_hsl(var(--foreground)/0.18)]">
@@ -56,8 +56,8 @@ export function NativeRefineComposer({ providers, mode, onModeChange, model, onM
       </div>
       <NativeUiInfo label={t("nativeMemory:mode")} className="-ml-0.5">{t("nativeMemory:modeInfo")}</NativeUiInfo>
       {refine && validModel ? <ChatPreferenceControls availableProviders={refineProviders} selectedProvider={validModel.provider} model={validModel.model} connectionId={validModel.connectionId} modelOptions={modelOptions(validModel)} includePlanMode={false} showSpeedControl={false}
-        onProviderChange={provider => { const entry = refineProviders.find(item => item.id === provider); if (entry) onModelChange({ provider, model: entry.defaultModel }) }}
-        onModelChange={(provider, next, connectionId) => onModelChange({ provider, model: next, ...(connectionId ? { connectionId } : {}) })}
+        onProviderChange={provider => { if (provider === "antigravity" || isLocalAcpProvider(provider)) return; const entry = refineProviders.find(item => item.id === provider); if (entry) onModelChange({ provider, model: entry.defaultModel }) }}
+        onModelChange={(provider, next, connectionId) => { if (provider === "antigravity" || isLocalAcpProvider(provider)) return; onModelChange({ provider, model: next, ...(connectionId ? { connectionId } : {}) }) }}
         onModelOptionChange={change => { if ("effort" in change) onModelChange({ ...validModel, effort: change.effort }) }}
         className="min-w-0" /> : null}
       <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">

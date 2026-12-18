@@ -39,6 +39,8 @@ function expectedSettingsSnapshot(filePath: string, overrides: Partial<AppSettin
     providerDefaults: {
       opencode: { model: "", modelOptions: {}, planMode: false },
     antigravity: { model: "", modelOptions: {}, planMode: false },
+      devin: { model: "", modelOptions: {}, planMode: false },
+      omp: { model: "", modelOptions: {}, planMode: false },
       claude: {
         model: "deepseek-v4-flash",
         modelOptions: {

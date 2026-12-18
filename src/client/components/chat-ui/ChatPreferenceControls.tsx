@@ -3,7 +3,8 @@ import { effortLabel } from "../../i18n/labels"
 import { Switch } from "../ui/switch"
 import { t, useI18n } from "../../i18n"
 import { useEffect, useState, type ComponentType, type SVGProps } from "react"
-import { Box, Brain, Gauge, ListTodo, LockOpen, SquareMenu, SquareMinus } from "lucide-react"
+import { Box, Brain, Gauge, Layers, ListTodo, LockOpen, SquareMenu, SquareMinus, SquareTerminal } from "lucide-react"
+import { isLocalAcpProvider } from "../../../shared/types"
 import {
   CLAUDE_CONTEXT_WINDOW_OPTIONS,
   CLAUDE_REASONING_OPTIONS,
@@ -157,12 +158,26 @@ function ClaudeIcon({ className, ...props }: SVGProps<SVGSVGElement>) {
   )
 }
 
+// Brand-neutral Lucide marks for the local ACP CLIs — MemoSync ships no
+// official vendor logo for either.
+function DevinIcon({ className, ...props }: SVGProps<SVGSVGElement>) {
+  useI18n()
+  return <SquareTerminal data-provider-icon="devin" aria-hidden="true" className={cn("shrink-0", className)} {...props} />
+}
+
+function OmpIcon({ className, ...props }: SVGProps<SVGSVGElement>) {
+  useI18n()
+  return <Layers data-provider-icon="omp" aria-hidden="true" className={cn("shrink-0", className)} {...props} />
+}
+
 export const PROVIDER_ICONS: Record<AgentProvider, IconComponent> = {
   claude: ClaudeIcon,
   codex: OpenAIIcon,
   pi: PiIcon,
   opencode: OpencodeIcon,
   antigravity: AntigravityIcon,
+  devin: DevinIcon,
+  omp: OmpIcon,
 }
 
 // The Claude-engine catalog spans vendors; the composer chip follows the
@@ -357,7 +372,7 @@ export function ChatPreferenceControls({
   useI18n()
   const snapshot = useModelAccessStore(s => s.snapshot)
   const accessSnapshot = useModelAccess ? snapshot : null
-  const access = accessSnapshot?.engines[selectedProvider].setup.access
+  const access = accessSnapshot?.engines[selectedProvider]?.setup.access
   const activeConnectionId = connectionId ?? (access?.mode === "connection" ? access.connectionId : undefined)
   const groups = connectionGroups(selectedProvider, accessSnapshot?.connections ?? []).filter(group => !selectedConnectionOnly || group.connection.id === activeConnectionId)
   const connectionModel = groups.find(g => g.connection.id === activeConnectionId)?.models.find(m => m.id === model)
@@ -370,7 +385,9 @@ export function ChatPreferenceControls({
   // engine's default instead, so that is what the control has to say.
   const accountModels = providerConfig.models.filter(candidate => !candidate.connectionId)
   const accountMatch = accountModels.find(candidate => candidate.id === model || candidate.aliases?.includes(model))
-  const shownModel = showAccountModels && selectedProvider !== "pi" && !connectionId && accountModels.length
+  // A stale local selection keeps its literal id — never silently remapped to
+  // another account's default model.
+  const shownModel = showAccountModels && selectedProvider !== "pi" && !connectionId && !isLocalAcpProvider(selectedProvider) && accountModels.length
     ? accountMatch?.id ?? providerConfig.defaultModel
     : model
   const selectedModelEntry = (selectedProvider === "pi" ? modelCard : undefined) ?? providerConfig.models.find(candidate => candidate.id === shownModel && (activeConnectionId ? candidate.connectionId === activeConnectionId : !candidate.connectionId))
@@ -414,10 +431,23 @@ export function ChatPreferenceControls({
   const selectedContextWindow = claudeModelOptions?.contextWindow ?? CLAUDE_CONTEXT_WINDOW_OPTIONS[0].id
   const ContextWindowIcon = selectedContextWindow === "1m" ? SquareMenu : SquareMinus
 
-  const allModels = selectedProvider === "pi" && registry.models.length ? registry.models : baseModelList
+  // The live account catalog, not a stale provider snapshot, lists what the
+  // enabled local CLI actually offers right now.
+  const localAccountModels = isLocalAcpProvider(selectedProvider)
+    ? (snapshot?.engines[selectedProvider]?.accountModels ?? [])
+    : null
+  // An empty local selection means the CLI's own default — say its actual
+  // name, not an anonymous "Default model". A stale explicit id stays literal.
+  const localModelLabel = isLocalAcpProvider(selectedProvider)
+    ? (() => {
+        const resolvedId = model || snapshot?.engines[selectedProvider]?.accountDefaultModel || ""
+        return (localAccountModels?.find(candidate => candidate.id === resolvedId)?.label ?? resolvedId) || undefined
+      })()
+    : undefined
+  const allModels = localAccountModels ?? (selectedProvider === "pi" && registry.models.length ? registry.models : baseModelList)
   const query = modelSearch.trim().toLowerCase()
   // An OpenCode sign-in can expose hundreds of models across its providers.
-  const searchableAccountModels = (selectedProvider === "opencode" || selectedProvider === "antigravity") && showAccountModels
+  const searchableAccountModels = (selectedProvider === "opencode" || selectedProvider === "antigravity" || isLocalAcpProvider(selectedProvider)) && showAccountModels
   const modelList = selectedProvider === "pi" || searchableAccountModels
     ? allModels.filter(candidate => !query || `${candidate.id} ${candidate.label}`.toLowerCase().includes(query)).slice(0, 60)
     : allModels
@@ -466,6 +496,9 @@ export function ChatPreferenceControls({
           )}
         >
           {(close) => availableProviders.map((provider) => {
+            // A local engine that is not enabled never becomes a target — a
+            // chat already locked to it keeps its identity.
+            if (isLocalAcpProvider(provider.id) && provider.id !== selectedProvider && !snapshot?.engines[provider.id]?.ready) return null
             const Icon = PROVIDER_ICONS[provider.id]
             return (
               <PopoverMenuItem
@@ -488,7 +521,7 @@ export function ChatPreferenceControls({
         trigger={(
           <>
             <ModelIcon id={shownModel} className="h-3.5 w-3.5" />
-            <span className="max-w-[200px] truncate">{connectionModel?.label ?? selectedModelEntry?.label ?? (shownModel || t("chat:engineDefaultModel"))}</span>
+            <span className="max-w-[200px] truncate">{connectionModel?.label ?? selectedModelEntry?.label ?? localModelLabel ?? (shownModel || t("chat:engineDefaultModel"))}</span>
           </>
         )}
       >
@@ -533,7 +566,7 @@ export function ChatPreferenceControls({
                       )
                       : candidate.label
                   }
-                  description={candidate.resolvedModel ?? candidate.id}
+                  description={"resolvedModel" in candidate && candidate.resolvedModel ? candidate.resolvedModel : candidate.id}
                 />
               )
             })}

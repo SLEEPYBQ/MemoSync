@@ -1,6 +1,7 @@
 import { applyLanguage } from "../i18n"
 import { create } from "zustand"
 import type { AppSettingsPatch, AppSettingsSnapshot } from "../../shared/types"
+import { normalizeLocalAcpPreference } from "./chatPreferencesStore"
 
 type AppSettingsHydrationStatus = "idle" | "loading" | "ready" | "error"
 
@@ -59,6 +60,10 @@ export function mergeAppSettingsPatch(
         modelOptions: {},
         planMode: Boolean(patch.providerDefaults?.antigravity?.planMode ?? settings.providerDefaults.antigravity?.planMode),
       },
+      // Older snapshots may predate the local ACP keys — normalization keeps a
+      // literal empty modelOptions/planMode either way.
+      devin: normalizeLocalAcpPreference({ ...settings.providerDefaults.devin, ...patch.providerDefaults?.devin }),
+      omp: normalizeLocalAcpPreference({ ...settings.providerDefaults.omp, ...patch.providerDefaults?.omp }),
     },
     memory: {
       ...settings.memory,
