@@ -26,9 +26,11 @@ export function reviewFor(entry: MemoryPreviewEntry, gates: MemoryGateState) {
     reviewOnly || error
       ? []
       : (hints?.expectedUses?.filter((use) => ids.has(use.id) && use.expectedUse.trim()) ?? [])
+  const revisionKey = JSON.stringify([entry._id, entry.previewId, update?._id, update?.revision])
   const key = JSON.stringify([entry._id, entry.previewId, update?._id, update?.revision, hints?._id])
   return {
     key,
+    revisionKey,
     previewId: entry.previewId,
     pool,
     reviewOnly,

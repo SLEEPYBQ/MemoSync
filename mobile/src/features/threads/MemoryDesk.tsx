@@ -15,17 +15,20 @@ import { Ionicons } from "@expo/vector-icons"
 import { useTheme } from "../../theme"
 import { MOBILE_TYPOGRAPHY as type } from "../../lib/typography"
 import { useHostStore } from "../../lib/hostStore"
+import { hostBaseUrl } from "../../lib/pairing"
 import {
   changeRequest,
   destination,
+  isPastExpiry,
   memoryRequest,
+  restoreMemoryPatch,
   stamp,
   type Item,
   type ItemEvent,
   type Change,
   type Scope,
 } from "../../lib/memoryRequests"
-import { findEvidence, memoryRecord, reopenTargets, type Reopen } from "../../lib/memoryRecord"
+import { findEvidence, memoryRecord, reopenTargets, transferReceiptKey, type Reopen } from "../../lib/memoryRecord"
 import type { MemoryGateState } from "../../lib/chatState"
 import type { TranscriptEntry, AuditItem } from "../../types"
 import {
@@ -42,6 +45,9 @@ import {
   mono,
   useInk,
 } from "./MemorySurface"
+
+const MAX_TRANSFER_RECEIPTS = 200
+const settledTransferReceipts = new Map<string, string>()
 
 export type Page =
   | { view: "board" | "record" | "new" }
@@ -72,7 +78,27 @@ export function useDesk(
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [receiptVersion, setReceiptVersion] = useState(0)
   const read = useRef<AbortController | null>(null)
+  const hostKey = host ? hostBaseUrl(host.host, host.port, host.secure) : ""
+  const settledTransfer = useCallback(
+    (transferId: string, suggestionKey: string) =>
+      settledTransferReceipts.get(transferReceiptKey(hostKey, chatId, transferId, suggestionKey)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hostKey, chatId, receiptVersion],
+  )
+  const markTransferSettled = useCallback(
+    (transferId: string, suggestionKey: string, label: string) => {
+      const key = transferReceiptKey(hostKey, chatId, transferId, suggestionKey)
+      if (settledTransferReceipts.size >= MAX_TRANSFER_RECEIPTS && !settledTransferReceipts.has(key)) {
+        const oldest = settledTransferReceipts.keys().next().value
+        if (oldest !== undefined) settledTransferReceipts.delete(oldest)
+      }
+      settledTransferReceipts.set(key, label)
+      setReceiptVersion((v) => v + 1)
+    },
+    [hostKey, chatId],
+  )
   const write = useRef<AbortController | null>(null)
   const reload = useCallback(async () => {
     if (!host || !ready || !projectId || host !== useHostStore.getState().credentials) return
@@ -162,7 +188,10 @@ export function useDesk(
     targets,
     reopen,
     canReopen,
+    record,
     transcript,
+    settledTransfer,
+    markTransferSettled,
     chatId,
     projectId: projectId ?? "",
     disabled: !ready || busy || !!error,
@@ -509,6 +538,9 @@ function Details({ item, page }: { item?: Item; page: Extract<Page, { view: "ite
             <Copy quiet small>
               {item.usageCount} {item.usageCount === 1 ? "citation" : "citations"} · Updated{" "}
               {new Date(item.updatedAt).toLocaleDateString()}
+              {item.expiresAt
+                ? ` · ${isPastExpiry(item.expiresAt) ? "Expired" : "Expires"} ${new Date(item.expiresAt).toLocaleDateString()}`
+                : ""}
             </Copy>
           </>
         )
@@ -552,19 +584,62 @@ function Details({ item, page }: { item?: Item; page: Extract<Page, { view: "ite
               />
             ) : null}
             <Action label="History" icon="time-outline" tone="outline" press={() => setMode("history")} />
-            {item.status !== "candidate" ? (
+            {item.status === "active" ? (
               <Action
-                label={item.status === "active" ? "Archive" : "Restore"}
+                label="Archive"
                 icon="archive-outline"
                 disabled={d.disabled}
                 press={() =>
                   void d.change({
                     action: "edit",
                     item,
-                    data: { status: item.status === "active" ? "archived" : "active" },
+                    data: { status: "archived" },
                   })
                 }
               />
+            ) : item.status === "archived" ? (
+              isPastExpiry(item.expiresAt) ? (
+                <>
+                  <Action
+                    label="Restore 7d"
+                    icon="time-outline"
+                    tone="outline"
+                    disabled={d.disabled}
+                    press={() =>
+                      void d.change({
+                        action: "edit",
+                        item,
+                        data: restoreMemoryPatch(item, "extend"),
+                      })
+                    }
+                  />
+                  <Action
+                    label="Restore forever"
+                    icon="refresh-outline"
+                    disabled={d.disabled}
+                    press={() =>
+                      void d.change({
+                        action: "edit",
+                        item,
+                        data: restoreMemoryPatch(item, "forever"),
+                      })
+                    }
+                  />
+                </>
+              ) : (
+                <Action
+                  label="Restore"
+                  icon="archive-outline"
+                  disabled={d.disabled}
+                  press={() =>
+                    void d.change({
+                      action: "edit",
+                      item,
+                      data: restoreMemoryPatch(item),
+                    })
+                  }
+                />
+              )
             ) : null}
           </Rail>
         </>
@@ -692,7 +767,7 @@ function RecordList() {
 function Evidence({ page }: { page: Extract<Page, { view: "evidence" }> }) {
   const d = useLibrary()
   const { colors: c } = useTheme()
-  const evidence = findEvidence(d.transcript, page.traceId, page.item)
+  const evidence = findEvidence(d.transcript, page.traceId, page.item, d.record)
   const quote = page.item.quote
   const value = evidence?.text ?? ""
   const offset = quote ? value.indexOf(quote) : -1

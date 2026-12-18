@@ -9,13 +9,20 @@ import { checkedChoices, reviewDecision, type Choices, type Review } from "../..
 import type { ExpectedMemoryUse, MemoryPreviewDecision } from "../../types"
 import { Action, Chip, Copy, Field, Inset, Panel, Rail, Rule } from "./MemorySurface"
 
-type Draft = Choices & { key: string; reply?: string; recovered?: boolean }
+type Draft = Choices & { revisionKey: string; syncKey: string; reply?: string; recovered?: boolean }
+
+function choicesSignature(choices: Choices) {
+  const selected = new Set(choices.selectedIds)
+  return JSON.stringify([
+    choices.selectedIds,
+    choices.expectedUses.filter((use) => selected.has(use.id)),
+  ])
+}
 
 /**
  * Edit state for one parked working-memory review. Keyed to the review's
- * revision key so a host reopen or a newer relevance pass discards any local
- * edit instead of resurrecting stale guidance. Every refresh round-trips the
- * paired host; an unmounted or superseded result is never applied.
+ * revision key so a host reopen aborts in-flight work and clears edits, while
+ * a same-revision relevance update from our own revision preserves the reply.
  */
 export function useWorkingReview(chatId: string, review: Review | null, enabled: boolean) {
   const host = useHostStore((s) => s.credentials)
@@ -25,29 +32,37 @@ export function useWorkingReview(chatId: string, review: Review | null, enabled:
   const [request, setRequest] = useState<"plan" | "adjust" | "retry" | null>(null)
   const busy = request !== null
   const active = useRef<AbortController | null>(null)
+  const revisionKey = review?.revisionKey
   const key = review?.key
+  const reviewSyncKey = review ? choicesSignature(review) : ""
   useLayoutEffect(() => {
     setText("")
     setError("")
     setRequest(null)
     setDraft(null)
-  }, [chatId, host, key])
+  }, [chatId, host, revisionKey])
+  useLayoutEffect(() => {
+    if (active.current) return
+    setDraft((prev) => (prev && prev.revisionKey === revisionKey && prev.syncKey === reviewSyncKey ? prev : null))
+  }, [key, revisionKey, reviewSyncKey])
   useLayoutEffect(() => {
     if (!enabled) setRequest(null)
     return () => {
       active.current?.abort()
       active.current = null
     }
-  }, [chatId, host, enabled, key])
-  const current = draft?.key === key ? draft : null
+  }, [chatId, host, enabled, revisionKey])
+  const current = draft?.revisionKey === revisionKey ? draft : null
   const choices = current ?? review
   function toggle(id: string) {
     if (!review || !choices || !enabled || active.current || review.waiting) return
     const ids = choices.selectedIds
+    const nextIds = ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]
     setDraft({
       ...current,
-      key: review.key,
-      selectedIds: ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id],
+      revisionKey: review.revisionKey,
+      syncKey: choicesSignature({ selectedIds: nextIds, expectedUses: choices.expectedUses }),
+      selectedIds: nextIds,
       expectedUses: choices.expectedUses,
     })
     setError("")
@@ -95,9 +110,11 @@ export function useWorkingReview(chatId: string, review: Review | null, enabled:
         ))
       if (active.current !== controller || useHostStore.getState().credentials !== host) return
       if (controller.signal.aborted) throw Error("Request timed out. Review again.")
+      const next = checkedChoices(review, selected, uses)
       setDraft({
-        key: review.key,
-        ...checkedChoices(review, selected, uses),
+        revisionKey: review.revisionKey,
+        syncKey: choicesSignature(next),
+        ...next,
         reply: revised?.reply,
         recovered: true,
       })
@@ -127,7 +144,7 @@ type ReviewProps = {
 }
 function reviewState(props: Omit<ReviewProps, "onRespond">) {
   const { review, editor, supersededReason } = props
-  const choices = editor.current?.key === review.key ? editor.current : review
+  const choices = editor.current?.revisionKey === review.revisionKey ? editor.current : review
   const ids = choices.selectedIds
   const busy = props.disabled || Boolean(supersededReason) || props.respondingKey !== null || editor.busy
   const missing =

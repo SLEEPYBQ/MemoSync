@@ -11,6 +11,8 @@ import {
   StyleSheet,
   Text,
   View,
+  type StyleProp,
+  type TextStyle,
 } from "react-native"
 import { Ionicons } from "@expo/vector-icons"
 import { Chip, CitationContext } from "../features/threads/MemorySurface"
@@ -247,12 +249,22 @@ function parseBlocks(text: string): Block[] {
   return groupConsecutiveListItems(blocks)
 }
 
-function InlineText({ line, colors, muted }: { line: string; colors: ColorTokens; muted?: boolean }) {
+function InlineText({
+  line,
+  colors,
+  muted,
+  style,
+}: {
+  line: string
+  colors: ColorTokens
+  muted?: boolean
+  style?: StyleProp<TextStyle>
+}) {
   const cite = React.useContext(LiveCitation)
   const library = React.useContext(CitationContext)
   const segments = useMemo(() => parseInline(line), [line])
   return (
-    <Text style={[styles.inlineBase, { color: muted ? colors.mutedForeground : colors.foreground }]}>
+    <Text style={[styles.inlineBase, { color: muted ? colors.mutedForeground : colors.foreground }, style]}>
       {segments.map((segment, index) => (
         <Text
           key={index}
@@ -371,15 +383,12 @@ function TableBlock({ rows, colors }: { rows: string[][]; colors: ColorTokens })
                   columnIndex > 0 ? { borderLeftColor: colors.border, borderLeftWidth: StyleSheet.hairlineWidth } : null,
                 ]}
               >
-                <Text
-                  style={[
-                    styles.tableText,
-                    { color: rowIndex === 0 ? colors.foreground : colors.mutedForeground },
-                    rowIndex === 0 ? styles.tableHeaderText : null,
-                  ]}
-                >
-                  {row[columnIndex] ?? ""}
-                </Text>
+                <InlineText
+                  line={row[columnIndex] ?? ""}
+                  colors={colors}
+                  muted={rowIndex !== 0}
+                  style={[styles.tableText, rowIndex === 0 ? styles.tableHeaderText : null]}
+                />
               </View>
             ))}
           </View>
@@ -411,9 +420,12 @@ export function MarkdownLight({ text, colors }: MarkdownLightProps) {
         if (block.type === "heading") {
           const role = block.level === 1 ? MOBILE_TYPOGRAPHY.title : block.level === 2 ? MOBILE_TYPOGRAPHY.headline : MOBILE_TYPOGRAPHY.body
           return (
-            <Text key={index} style={[styles.heading, role, { color: colors.foreground }]}>
-              {block.content}
-            </Text>
+            <InlineText
+              key={index}
+              line={block.content}
+              colors={colors}
+              style={[styles.heading, role, { color: colors.foreground }]}
+            />
           )
         }
         if (block.type === "listGroup") {

@@ -7,6 +7,7 @@ import type {
   MemoryTransferDecisionEntry,
   MemoryCheckupDecisionEntry,
   MemoryTraceEntry,
+  ToolCallEntry,
   ToolResultEntry,
   AuditItem,
   MemoryInterruptEntry,
@@ -183,25 +184,124 @@ export function reopenTargets(entries: TranscriptEntry[], gates: MemoryGateState
   }
   return targets
 }
+export function transferReceiptKey(
+  hostKey: string,
+  chatId: string,
+  transferId: string,
+  suggestionKey: string,
+) {
+  return JSON.stringify([hostKey, chatId, transferId, suggestionKey])
+}
 function printable(value: unknown) {
   if (typeof value === "string") return value
   return JSON.stringify(value, null, 2) ?? ""
 }
-export function findEvidence(entries: TranscriptEntry[], traceId: string, item: AuditItem) {
+function normalizeQuote(value: string) {
+  return value.replace(/[*_`~#>[\]()]/g, "").replace(/\s+/g, " ").trim().toLowerCase()
+}
+function turnSliceForTrace(
+  entries: TranscriptEntry[],
+  traceId: string,
+  recordEntries?: TranscriptEntry[],
+) {
+  const source = recordEntries ?? entries
+  const trace =
+    source.find((e): e is MemoryTraceEntry => e._id === traceId && e.kind === "memory_trace") ??
+    entries.find((e): e is MemoryTraceEntry => e._id === traceId && e.kind === "memory_trace")
+  if (trace && typeof trace.turn === "number" && trace.turn >= 1) {
+    const prompts = source.filter((e) => e.kind === "user_prompt")
+    const targetPrompt = prompts[trace.turn - 1]
+    if (!targetPrompt) return null
+    const start = entries.findIndex((e) => e._id === targetPrompt._id)
+    if (start < 0) return null
+    const nextPrompt = entries.findIndex((e, index) => index > start && e.kind === "user_prompt")
+    return entries.slice(start + 1, nextPrompt < 0 ? entries.length : nextPrompt)
+  }
   const end = entries.findIndex((e) => e._id === traceId)
-  if (end < 0) return
+  if (end < 0) return null
+  let start = -1
   for (let i = end - 1; i >= 0; i--) {
-    const e = entries[i]!
-    if (e.kind === "user_prompt" && !(e as { steered?: boolean }).steered) break
-    if (e.hidden) continue
-    if (item.toolId) {
-      if (e.kind !== "tool_result" || (e as ToolResultEntry).toolId !== item.toolId) continue
-      const result = e as ToolResultEntry
-      const text = printable(result.content)
-      if (text) return { id: e._id, text, source: result.isError ? "Tool error" : "Tool result" }
-    } else if (e.kind === "assistant_text" && item.quote) {
-      const text = (e as { text: string }).text
-      if (text.includes(item.quote)) return { id: e._id, text, source: "Assistant reply" }
+    const entry = entries[i]!
+    if (entry.kind === "user_prompt" && !("steered" in entry && entry.steered)) {
+      start = i
+      break
     }
+  }
+  return entries.slice(start + 1, end)
+}
+export function findEvidence(
+  entries: TranscriptEntry[],
+  traceId: string,
+  item: AuditItem,
+  recordEntries?: TranscriptEntry[],
+) {
+  const slice = turnSliceForTrace(entries, traceId, recordEntries)
+  if (!slice) return
+  const quote = item.quote
+  const normalizedQuote = quote ? normalizeQuote(quote) : ""
+  if (item.toolId) {
+    const candidates: Array<{ id: string; text: string; source: string; kind: "call" | "result" }> = []
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const e = slice[i]!
+      if (e.hidden) continue
+      if (e.kind === "tool_result") {
+        const result = e as ToolResultEntry
+        if (result.toolId !== item.toolId) continue
+        const text = printable(result.content)
+        if (text) {
+          candidates.push({
+            id: e._id,
+            text,
+            source: result.isError ? "Tool error" : "Tool result",
+            kind: "result",
+          })
+        }
+      } else if (e.kind === "tool_call") {
+        const call = e as ToolCallEntry
+        if ((call.tool.toolId ?? call._id) !== item.toolId) continue
+        const primary = printable(call.tool.input ?? call.tool.rawInput ?? call.tool)
+        const full = printable(call.tool)
+        const text =
+          quote &&
+          !primary.includes(quote) &&
+          !(normalizedQuote && normalizeQuote(primary).includes(normalizedQuote)) &&
+          (full.includes(quote) || (normalizedQuote && normalizeQuote(full).includes(normalizedQuote)))
+            ? full
+            : primary
+        if (text) {
+          candidates.push({
+            id: e._id,
+            text,
+            source: call.tool.toolName ? `Tool request · ${call.tool.toolName}` : "Tool request",
+            kind: "call",
+          })
+        }
+      }
+    }
+    if (!candidates.length) return
+    if (quote) {
+      const exact = candidates.find((candidate) => candidate.text.includes(quote))
+      if (exact) return { id: exact.id, text: exact.text, source: exact.source }
+      if (normalizedQuote) {
+        const normalized = candidates.find((candidate) => normalizeQuote(candidate.text).includes(normalizedQuote))
+        if (normalized) return { id: normalized.id, text: normalized.text, source: normalized.source }
+      }
+      return
+    }
+    const chosen = candidates.find((candidate) => candidate.kind === "result") ?? candidates[0]!
+    return { id: chosen.id, text: chosen.text, source: chosen.source }
+  }
+  if (quote) {
+    let normalizedMatch: { id: string; text: string; source: string } | undefined
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const e = slice[i]!
+      if (e.hidden || e.kind !== "assistant_text") continue
+      const text = (e as AssistantTextEntry).text
+      if (text.includes(quote)) return { id: e._id, text, source: "Assistant reply" }
+      if (!normalizedMatch && normalizedQuote && normalizeQuote(text).includes(normalizedQuote)) {
+        normalizedMatch = { id: e._id, text, source: "Assistant reply" }
+      }
+    }
+    return normalizedMatch
   }
 }

@@ -35,11 +35,11 @@ function TransferRow({ s, decide, disabled }: { s: Transfer; decide: Decide; dis
           targetSessionId: scope === "session" ? d.chatId : undefined,
           chatId: d.chatId,
           sourceVersion: s.sourceVersion,
-          content: text.trim(),
+          content: reinforce ? s.content : text.trim(),
           detail: s.detail,
           abstractionLevel: s.abstractionLevel ?? "contextual",
           verdict: "rewrite",
-          edited: text.trim() !== s.content,
+          edited: !reinforce && text.trim() !== s.content,
           landingRoute: landing?.route ?? "new",
           landingTargetId: landing?.targetId,
           landingTargetVersion: landing?.targetVersion,
@@ -72,9 +72,9 @@ function TransferRow({ s, decide, disabled }: { s: Transfer; decide: Decide; dis
         For this workspace
       </Copy>
       <Field
-        value={text}
+        value={reinforce ? s.content : text}
         onChangeText={setText}
-        editable={!disabled}
+        editable={!disabled && !reinforce}
         accessibilityLabel="Transferred memory"
       />
       <ScopeBar value={scope} onChange={setScope} />
@@ -115,7 +115,7 @@ function TransferRow({ s, decide, disabled }: { s: Transfer; decide: Decide; dis
             label={reinforce ? "Reinforce" : "Bring in"}
             icon="download-outline"
             tone="solid"
-            disabled={disabled || !text.trim()}
+            disabled={disabled || (!reinforce && !text.trim())}
             press={accept}
           />
         </Rail>
@@ -263,9 +263,11 @@ export function Evolution({
       : stage.kind === "transfer"
         ? stage.suggestions.map((x) => `${x.sourceId}:${x.sourceVersion}:${x.content}`)
         : stage.suggestions.map((x) => `${x.kind}:${x.memoryId}:${x.otherMemoryId}`)
+  const settledLabel = (k: string) =>
+    stage.kind === "transfer" ? (d.settledTransfer(stage.transferId, k) ?? done[k]) : done[k]
   const pending = keys.filter(
     (k) =>
-      !done[k] &&
+      !settledLabel(k) &&
       !(stage.kind === "proposals" && d.items.some((x) => x.id === k && x.status !== "candidate")),
   ).length
   const title =
@@ -302,20 +304,24 @@ export function Evolution({
         <>
           <DeskError />
           {keys.map((k, i) => {
-            const receipt = (label: string) => setDone((prev) => ({ ...prev, [k]: label }))
+            const receipt = (label: string) => {
+              if (stage.kind === "transfer") d.markTransferSettled(stage.transferId, k, label)
+              setDone((prev) => ({ ...prev, [k]: label }))
+            }
             const decide: Decide = (change, label) => {
               if (!blocked)
                 void d.change(change, "chat_gate").then((saved) => {
                   if (saved) receipt(label)
                 })
             }
+            const label = settledLabel(k)
             const item = d.items.find((x) => x.id === k)
             return (
               <View key={k} style={{ gap: 9 }}>
                 {i ? <Rule /> : null}
-                {done[k] ? (
+                {label ? (
                   <Copy small quiet>
-                    {done[k]}
+                    {label}
                   </Copy>
                 ) : stage.kind === "proposals" ? (
                   item?.status === "candidate" ? (

@@ -29,6 +29,21 @@ export interface ItemEvent {
   snapshot?: Pick<Item, "scope" | "content" | "detail" | "status">
 }
 export const stamp = (item: Item) => `${item.version}:${item.status}`
+export function isPastExpiry(expiresAt?: string | null, now = Date.now()) {
+  if (!expiresAt) return false
+  const parsed = Date.parse(expiresAt)
+  return Number.isFinite(parsed) && parsed <= now
+}
+export function restoreMemoryPatch(
+  item: Pick<Item, "expiresAt">,
+  mode: "extend" | "forever" = "extend",
+  now = Date.now(),
+): { status: "active"; expiresAt?: string | null } {
+  if (!isPastExpiry(item.expiresAt, now)) return { status: "active" }
+  return mode === "forever"
+    ? { status: "active", expiresAt: null }
+    : { status: "active", expiresAt: new Date(now + 7 * 86_400_000).toISOString() }
+}
 export function destination(scope: Scope, projectId: string, chatId: string) {
   return {
     scope,
