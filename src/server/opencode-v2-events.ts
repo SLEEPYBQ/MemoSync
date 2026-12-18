@@ -76,8 +76,19 @@ export class OpencodeV2Events {
       case 'session.step.started':
       case 'session.step.ended': {
         const ended = type.endsWith('.ended')
+        const rawTokens = d.tokens && typeof d.tokens === 'object' ? obj(d.tokens) : undefined
+        const rawCache = rawTokens?.cache && typeof rawTokens.cache === 'object' ? obj(rawTokens.cache) : undefined
+        const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0
+        const tokens = rawTokens
+          ? {
+              input: num(rawTokens.input),
+              output: num(rawTokens.output),
+              reasoning: num(rawTokens.reasoning),
+              cache: { read: num(rawCache?.read), write: num(rawCache?.write) },
+            }
+          : undefined
         const info = { role: 'assistant', sessionID: sid, id: messageID, parentID: this.promptID,
-          time: { created: e.created, ...(ended ? { completed: e.created } : {}) }, tokens: d.tokens, cost: d.cost }
+          time: { created: e.created, ...(ended ? { completed: e.created } : {}) }, tokens, cost: num(d.cost) }
         yield emit('message.updated', { info })
         break
       }
@@ -132,7 +143,11 @@ export class OpencodeV2Events {
         const fields: V2FormField[] = arr(form.fields).map(raw => {
           const field = obj(raw)
           return { key: str(field.key), type: str(field.type), description: str(field.description), title: str(field.title),
-            options: arr(field.options).map(option => ({ label: str(obj(option).label), value: str(obj(option).value), description: str(obj(option).description) })) }
+            options: arr(field.options).map(option => {
+              const item = obj(option)
+              const value = typeof item.value === 'string' && item.value.length > 0 ? item.value : undefined
+              return { label: str(item.label), ...(value !== undefined ? { value } : {}), description: str(item.description) }
+            }) }
         })
         const supported = meta.kind === 'question' && fields.every(field => field.type === 'string' || field.type === 'multiselect')
         const formID = str(form.id)

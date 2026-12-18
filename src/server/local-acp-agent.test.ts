@@ -1245,4 +1245,51 @@ else if (!promptText.includes('Missing receipt')) { update({ sessionUpdate: 'age
       server.stop(true)
     }
   }, 60000)
+
+  it("isolated analysis supports openai-responses over SSE and rejects tool-call outputs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "memosync-devin-responses-")); roots.push(root)
+    const cli = writeLocalCli(root, "devin", localCliScript({}))
+    let mode: "ok" | "tool" = "ok"
+    const paths: string[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      paths.push(new URL(request.url).pathname)
+      await request.json()
+      const events = mode === "ok"
+        ? [
+            { type: "response.output_text.delta", delta: '{"ok":true}' },
+            { type: "response.completed", response: { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"ok":true}' }] }] } },
+          ]
+        : [
+            { type: "response.output_item.added", item: { type: "function_call", name: "bash" } },
+            { type: "response.completed", response: { status: "completed", output: [{ type: "function_call", name: "bash" }] } },
+          ]
+      return new Response(
+        events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      )
+    } })
+    try {
+      const baseUrl = `http://127.0.0.1:${server.port}/v1`
+      const service = await new ModelAccessService({
+        keyring: testKeyring, dataDir: join(root, "data"),
+        env: { HOME: root, PATH: FIXTURE_PATH },
+        readLegacyPi: async () => null,
+        resolveExecutable: readyLocalResolver("devin", cli),
+      }).initialize()
+      const connection = await service.saveConnection({
+        name: "Responses endpoint",
+        endpoints: [{ protocol: "openai-responses", baseUrl }],
+        models: [{ id: "analysis-responses" }],
+        apiKey: "fixture-key",
+      })
+      const target: MemoryAnalysisTarget = { connectionId: connection.id, model: "analysis-responses", protocol: "openai-responses", baseUrl }
+      await service.setEngine("devin", { access: { mode: "account" }, localAcpEnabled: true, executablePath: cli, memoryAnalysis: target })
+      setModelAccessService(service)
+      const grant = isolatedAnalysisFor("devin")!
+      expect(await grant.complete([{ role: "user", content: "hi" }], AbortSignal.timeout(5000))).toBe('{"ok":true}')
+      expect(paths).toEqual(["/v1/responses"])
+      mode = "tool"
+      await expect(grant.complete([{ role: "user", content: "hi" }], AbortSignal.timeout(5000))).rejects.toThrow("memory-analysis-failed")
+    } finally { server.stop(true) }
+  }, 30000)
 })

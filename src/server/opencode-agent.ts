@@ -506,10 +506,16 @@ export class OpencodeAgentManager {
             if (info.error) lastError = errorMessage(info.error)
             if (!usages.has(info.id)) {
               usages.add(info.id); cost += info.cost || 0
-              const tokens = info.tokens, inputTokens = tokens.input + tokens.cache.read + tokens.cache.write
-              const outputTokens = tokens.output + tokens.reasoning
-              const usedTokens = inputTokens + outputTokens
-              if (usedTokens > 0) transcript({ kind: 'context_window_updated', usage: { usedTokens, inputTokens, outputTokens, cachedInputTokens: tokens.cache.read, reasoningOutputTokens: tokens.reasoning, lastUsedTokens: usedTokens, lastInputTokens: inputTokens, lastOutputTokens: outputTokens, compactsAutomatically: true } })
+              const tokens = info.tokens
+              if (tokens) {
+                const cacheRead = tokens.cache?.read ?? 0
+                const cacheWrite = tokens.cache?.write ?? 0
+                const reasoning = tokens.reasoning ?? 0
+                const inputTokens = (tokens.input ?? 0) + cacheRead + cacheWrite
+                const outputTokens = (tokens.output ?? 0) + reasoning
+                const usedTokens = inputTokens + outputTokens
+                if (usedTokens > 0) transcript({ kind: 'context_window_updated', usage: { usedTokens, inputTokens, outputTokens, cachedInputTokens: cacheRead, reasoningOutputTokens: reasoning, lastUsedTokens: usedTokens, lastInputTokens: inputTokens, lastOutputTokens: outputTokens, compactsAutomatically: true } })
+              }
             }
             for (const part of parts.values()) if (part.messageID === info.id) completeText(part)
           }

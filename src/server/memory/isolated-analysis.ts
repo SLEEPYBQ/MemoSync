@@ -9,18 +9,72 @@
 // branches or unselected memories — this transport only ever talks to the
 // chosen endpoint.
 
-import { completeSimple } from "@earendil-works/pi-ai/compat"
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai"
+import OpenAI from "openai"
 import { memoryAnalysisTarget, type MemoryAnalysisTarget } from "../../shared/model-access"
 import type { LocalAcpProvider } from "../../shared/types"
-import { buildRegistryModel } from "../pi-agent"
 import { connectionNeedsKey, getModelAccessService } from "../model-access/service"
+
+export interface IsolatedAnalysisMessage {
+  role: "user" | "assistant"
+  content: string
+}
 
 export interface IsolatedAnalysis {
   readonly target: MemoryAnalysisTarget
   /** Throws a sanitized error when the grant no longer matches live settings. */
   assertCurrent(): void
-  complete(messages: Message[], signal: AbortSignal): Promise<AssistantMessage>
+  complete(messages: IsolatedAnalysisMessage[], signal: AbortSignal): Promise<string>
+}
+
+async function completeOpenAiChat(client: OpenAI, model: string, messages: IsolatedAnalysisMessage[], signal: AbortSignal): Promise<string> {
+  const stream = await client.chat.completions.create(
+    { model, messages: messages.map(({ role, content }) => ({ role, content })), stream: true },
+    { signal },
+  )
+  let text = ""
+  let finishReason: string | null = null
+  let sawToolCall = false
+  for await (const chunk of stream) {
+    const choice = chunk.choices?.[0]
+    if (!choice) continue
+    const delta = choice.delta
+    if (delta?.tool_calls?.length || delta?.function_call) sawToolCall = true
+    if (typeof delta?.content === "string") text += delta.content
+    if (choice.finish_reason) finishReason = choice.finish_reason
+  }
+  if (sawToolCall || finishReason !== "stop" || !text.trim()) throw new Error(FAILED)
+  return text
+}
+
+async function completeOpenAiResponses(client: OpenAI, model: string, messages: IsolatedAnalysisMessage[], signal: AbortSignal): Promise<string> {
+  const stream = await client.responses.create(
+    { model, input: messages.map(({ role, content }) => ({ role, content })), stream: true },
+    { signal },
+  )
+  let text = ""
+  let completed = false
+  let sawToolCall = false
+  for await (const event of stream) {
+    if (event.type === "response.output_text.delta") {
+      text += event.delta
+    } else if (event.type === "response.output_item.added" || event.type === "response.output_item.done") {
+      if (typeof event.item?.type === "string" && (event.item.type === "function_call" || event.item.type.endsWith("_call"))) sawToolCall = true
+    } else if (event.type === "response.completed") {
+      completed = event.response.status === "completed"
+      for (const item of event.response.output ?? []) {
+        if (typeof item.type === "string" && (item.type === "function_call" || item.type.endsWith("_call"))) sawToolCall = true
+        if (!text && item.type === "message") {
+          for (const part of item.content ?? []) {
+            if (part.type === "output_text" && typeof part.text === "string") text += part.text
+          }
+        }
+      }
+    } else if (event.type === "response.failed" || event.type === "response.incomplete") {
+      completed = false
+    }
+  }
+  if (sawToolCall || !completed || !text.trim()) throw new Error(FAILED)
+  return text
 }
 
 const REVOKED = "memory-analysis-revoked"
@@ -75,14 +129,17 @@ export function isolatedAnalysisFor(engine: LocalAcpProvider): IsolatedAnalysis 
       }
       if ((connection.keySource === "stored" || connectionNeedsKey(connection)) && !key) throw new Error(REVOKED)
       this.assertCurrent()
-      const card = connection.models.find(item => item.id === target.model)
-      const model = buildRegistryModel(
-        { provider: "custom", protocol: target.protocol, baseUrl: target.baseUrl, apiKey: key || "no-key", contextWindow: card?.contextWindow, maxOutputTokens: card?.maxOutputTokens },
-        target.model,
-      )
-      let reply: AssistantMessage
+      const client = new OpenAI({
+        apiKey: key || "no-key",
+        baseURL: target.baseUrl.replace(/\/+$/, ""),
+        maxRetries: 0,
+        fetch: (url, init) => globalThis.fetch(url, { ...init, redirect: "error" }),
+      })
+      let reply: string
       try {
-        reply = await completeSimple(model, { messages }, { apiKey: key || "no-key", signal, maxRetries: 0 })
+        reply = target.protocol === "openai-responses"
+          ? await completeOpenAiResponses(client, target.model, messages, signal)
+          : await completeOpenAiChat(client, target.model, messages, signal)
       } catch (error) {
         signal.throwIfAborted()
         if (error instanceof Error && (error.message === REVOKED || error.message === FAILED)) throw error
@@ -90,9 +147,6 @@ export function isolatedAnalysisFor(engine: LocalAcpProvider): IsolatedAnalysis 
       }
       signal.throwIfAborted()
       this.assertCurrent()
-      if (reply.stopReason !== "stop") throw new Error(FAILED)
-      if (reply.content.some(block => block.type === "toolCall")) throw new Error(FAILED)
-      if (!reply.content.some(block => block.type === "text" && block.text.trim())) throw new Error(FAILED)
       return reply
     },
   }

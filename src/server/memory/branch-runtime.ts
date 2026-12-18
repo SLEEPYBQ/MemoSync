@@ -14,8 +14,7 @@ import { OpencodeAgentManager } from "../opencode-agent"
 import { CodexAppServerManager } from "../codex-app-server"
 import type { HarnessTurn } from "../harness-types"
 import { MISSING_PI_CONNECTION_MESSAGE, PiAgentManager, resolvePiConnection, type PiConnection } from "../pi-agent"
-import type { Message } from "@earendil-works/pi-ai"
-import type { IsolatedAnalysis } from "./isolated-analysis"
+import type { IsolatedAnalysis, IsolatedAnalysisMessage } from "./isolated-analysis"
 
 export interface MemoryBranchInput {
   parentLaunch?: ParentLaunch
@@ -238,7 +237,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
   }
 
   // Isolated analysis keeps its own in-memory exchange — never a provider session.
-  const isolatedHistory: Message[] = []
+  const isolatedHistory: IsolatedAnalysisMessage[] = []
 
   const dispose = () => {
     if (disposed) return asyncCleanup
@@ -590,12 +589,12 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
   }
 
   async function askIsolated(text: string, controller: AbortController) {
-    const inputMessage: Message = { role: "user", content: text, timestamp: Date.now() }
+    const inputMessage: IsolatedAnalysisMessage = { role: "user", content: text }
     requestStartedAt = performance.now()
     const reply = await input.isolatedAnalysis!.complete([...isolatedHistory, inputMessage], controller.signal)
     controller.signal.throwIfAborted()
-    isolatedHistory.push(inputMessage, { ...reply, content: reply.content.filter(x => x.type === "text") })
-    return parseMemoryBranchJson(reply.content.filter(x => x.type === "text").map(x => x.text).join(""))
+    isolatedHistory.push(inputMessage, { role: "assistant", content: reply })
+    return parseMemoryBranchJson(reply)
   }
 
   async function run(prompt: string, options: MemoryBranchAskOptions) {

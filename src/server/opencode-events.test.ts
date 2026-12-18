@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readOpencodeEvents } from './opencode-events'
 import { OpencodeV2Events } from './opencode-v2-events'
-import { requestV2 } from './opencode-v2'
+import { OpencodeV2Client, requestV2 } from './opencode-v2'
 
 test('native SSE preserves split UTF-8/CRLF and cancellation settles without a discarded rejection', async () => {
   const controller = new AbortController()
@@ -43,4 +43,59 @@ test('OpenCode 2 interrupt uses its own result schema, not a data envelope', asy
     expect((await requestV2(api, '/session/s/interrupt', AbortSignal.timeout(3000), undefined, 'POST')).data).toEqual({ interrupted: false })
     await expect(requestV2(api, '/session/s/prompt', AbortSignal.timeout(3000), {})).rejects.toThrow('Invalid OpenCode API response')
   } finally { server.stop(true) }
+})
+
+test('OpenCode 2 step events normalize missing tokens/cache and form replies fall back to option label', async () => {
+  const bodies: unknown[] = []
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      bodies.push(await request.json())
+      return new Response(null, { status: 204 })
+    },
+  })
+  try {
+    const client = new OpencodeV2Client(
+      { url: `http://127.0.0.1:${server.port}`, authorization: 'synthetic' } as never,
+      '/tmp',
+      AbortSignal.timeout(5000),
+    )
+    client.events.begin('s', 'p1')
+    ;[...client.events.translate({ type: 'session.inbox.delivered', data: { sessionID: 's', inboxID: 'p1' } })]
+
+    const noTokens = [...client.events.translate({
+      type: 'session.step.ended',
+      created: 100,
+      data: { sessionID: 's', assistantMessageID: 'm1' },
+    })]
+    expect(noTokens[0]).toMatchObject({ type: 'message.updated', properties: { info: { id: 'm1', tokens: undefined, cost: 0 } } })
+
+    const partialTokens = [...client.events.translate({
+      type: 'session.step.ended',
+      created: 101,
+      data: { sessionID: 's', assistantMessageID: 'm2', tokens: { input: 12, output: 5 } },
+    })]
+    expect(partialTokens[0]).toMatchObject({
+      type: 'message.updated',
+      properties: { info: { id: 'm2', tokens: { input: 12, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } } },
+    })
+
+    const asked = [...client.events.translate({
+      type: 'form.created',
+      data: {
+        sessionID: 's',
+        form: {
+          id: 'f1',
+          metadata: { kind: 'question' },
+          fields: [{ key: 'confirm', type: 'string', title: 'Confirm', description: 'Proceed?', options: [{ label: 'Approve' }] }],
+        },
+      },
+    })]
+    expect(asked).toHaveLength(1)
+    await client.question.reply({ requestID: 'f1', answers: [['Approve']] })
+    expect(bodies).toEqual([{ answer: { confirm: 'Approve' } }])
+  } finally {
+    server.stop(true)
+  }
 })

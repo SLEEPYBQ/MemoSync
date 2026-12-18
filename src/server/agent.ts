@@ -18,6 +18,7 @@ import type {
   ChatActivityStatus,
   ChatAttachment,
   ContextWindowUsageSnapshot,
+  MemoryConfirmationReason,
   MemoryPreviewDecision,
   MemoryPreviewSettings,
   ModelOptions,
@@ -355,6 +356,8 @@ interface StartTurnArgs {
   codexPlanThread?: "continue" | "clear"
   /** Exact turn-only memory allowlist preserved across plan-approval continuations. */
   restrictMemoryIds?: string[]
+  /** Exact confirmed expected-use guidance preserved across plan-approval continuations. */
+  continuationExpectedUses?: ExpectedMemoryUse[]
   /** The confirmed view for a plan continuation or interrupt recovery. */
   continuationView?: MemoryInjectionPlan["view"]
   /** Preserve per-turn "proceed without memory" across plan-approval continuations. */
@@ -1895,6 +1898,7 @@ interface PendingMemoryPreview {
   memories: MemoryItem[]
   /** Expected-use text is generated server-side and scoped to this revision. */
   expectedUseById: Map<string, string>
+  confirmationReasons?: MemoryConfirmationReason[]
   confirmationMode: "on_change" | "every_turn"
   proposedIds?: Set<string>
   autoProceed?: boolean
@@ -2626,6 +2630,16 @@ export class AgentCoordinator {
     const expectedUses = result.expectedUses.map(({ id, expectedUse }) => ({ id, expectedUse: expectedUse.slice(0, 220).trimEnd() }))
     for (const use of expectedUses) pending.expectedUseById.set(use.id, use.expectedUse)
     for (const item of result.relevant) (pending.proposedIds ??= new Set()).add(item.id)
+    const persistedExpectedUses = [...pending.expectedUseById.entries()].map(([id, expectedUse]) => ({ id, expectedUse }))
+    await this.store.appendMessage(input.chatId, timestamped({
+      kind: "memory_preview_relevance",
+      previewId: pending.previewId,
+      revision: pending.revision,
+      relevant: result.relevant.map(({ id, why }) => ({ id, why })),
+      expectedUses: persistedExpectedUses,
+      ...(pending.confirmationReasons ? { confirmationReasons: pending.confirmationReasons } : {}),
+    }))
+    this.emitStateChange(input.chatId)
     return { selectedIds: result.relevant.map(item => item.id), reply: typeof raw.reply === "string" ? raw.reply : "Updated working memory for this task.", expectedUses }
   }
 
@@ -4994,8 +5008,13 @@ export class AgentCoordinator {
     } else {
       this.turnMemoryRestriction.delete(args.chatId)
     }
-    // A resume carries its own frozen guidance, never another turn's planner cache.
-    this.turnExpectedUses.delete(args.chatId)
+    // A resume carries its own frozen guidance; a plan-approval continuation
+    // preserves the guidance confirmed for this logical turn.
+    if (args.continuationExpectedUses?.length) {
+      this.turnExpectedUses.set(args.chatId, args.continuationExpectedUses.map(use => ({ ...use })))
+    } else {
+      this.turnExpectedUses.delete(args.chatId)
+    }
     let reservationHandedOff = false
     let admissionFailed = false
     let newlyAppendedPrompt = false
@@ -6678,6 +6697,7 @@ export class AgentCoordinator {
     for (const id of selectedIds) (pending.proposedIds ??= new Set()).add(id)
     for (const use of expectedUses) pending.expectedUseById.set(use.id, use.expectedUse)
     const reasons = memoryConfirmationReasons(pending.memories, getMemoryConfirmation(this.memory.store, args.chatId), attentionIds, this.memory.fileDrift, this.memory.store)
+    pending.confirmationReasons = reasons
     if (relevant.length) this.memory.logger.event({ type: "memory.relevance", sessionId: args.chatId, turn: turnNumber, ids: relevant.map(item => item.id) })
     this.turnExpectedUses.set(args.chatId, expectedUses)
     await this.store.appendMessage(args.chatId, timestamped({
@@ -9843,6 +9863,7 @@ export class AgentCoordinator {
             appendUserPrompt: false,
             turnId: active.turnId,
             restrictMemoryIds: active.injectedIds,
+            continuationExpectedUses: active.expectedUses,
             continuationView: active.memoryPlan?.view,
             memoryDisabledForTurn: active.memoryDisabled,
           })
