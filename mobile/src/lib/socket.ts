@@ -25,7 +25,7 @@ const HEARTBEAT_INTERVAL_MS = 15_000
 const PING_TIMEOUT_MS = 4_000
 
 function ackTimeoutForCommand(command: ClientCommand): number {
-  return command.type === "chat.send" || command.type === "message.enqueue"
+  return command.type === "chat.send" || command.type === "message.enqueue" || command.type === "chat.resumeInterrupted"
     ? SEND_COMMAND_ACK_TIMEOUT_MS
     : COMMAND_ACK_TIMEOUT_MS
 }

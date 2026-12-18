@@ -32,12 +32,16 @@ import {
   resolveParkedDraft,
   resolveSendClientRequestId,
   serializePersistedDraftState,
+  mobileEngines,
+  readyEngines,
   shouldConfirmStaleCommandRestore,
   splitStringByUtf8Bytes,
   utf8ByteLength,
   wasSendCommittedInSnapshot,
 } from "./chatState"
 import { formatPairingCode, isValidHost, normalizeHostInput, parsePairingUri } from "./pairing"
+import { reopenTargets } from "./memoryRecord"
+import { checkedChoices, reviewDecision, reviewFor } from "./workingMemory"
 import type { ChatActivityStatus, ChatSnapshot, ClientCommand, QueuedChatMessage, TranscriptEntry } from "../types"
 import type { ChatCommandSocket, CommittedChatView, PendingSendReconciliation, PerformSendArgs, SnapshotCoordinatorRefs } from "./chatScreenActions"
 import type { DraftStorageBackend } from "./draftStore"
@@ -2808,6 +2812,14 @@ describe("project list filters", () => {
 })
 
 describe("transcript position tracking", () => {
+  test("a short transcript can detach and does not reattach on layout alone", () => {
+    const drag = nextTranscriptPosition(FOLLOWING_TRANSCRIPT, "begin", 0)
+    const reading = nextTranscriptPosition(drag, "end", 48)
+    expect(reading.atEnd).toBe(false)
+    expect(nextTranscriptPosition(reading, "scroll", 0).atEnd).toBe(false)
+    expect(nextTranscriptPosition(nextTranscriptPosition(reading, "begin", 48), "end", 0).atEnd).toBe(true)
+  })
+
   test("layout scroll while pinned never unpins", () => {
     let position: { atEnd: boolean; interacting: boolean } = FOLLOWING_TRANSCRIPT
     // Initial batch mounting produces large layout scrolls while not interacting.
@@ -2856,4 +2868,112 @@ describe("transcript position tracking", () => {
     position = nextTranscriptPosition(position, "scroll", 400)
     expect(position).toEqual({ atEnd: false, interacting: false })
   })
+})
+
+describe("companion working memory", () => {
+  const pool = ["M-01", "M-02", "M-03"].map((id) => ({ id, scope: "project", content: "Synthetic " + id }))
+  const entry = {
+    kind: "memory_preview" as const,
+    previewId: "p",
+    _id: "start",
+    createdAt: 1,
+    memories: pool,
+    attentionIds: ["M-02"],
+    relevancePending: true,
+  }
+  const hint = {
+    kind: "memory_preview_relevance" as const,
+    previewId: "p",
+    _id: "hint",
+    createdAt: 2,
+    relevant: [{ id: "M-01", why: "format" }],
+    expectedUses: [
+      { id: "M-01", expectedUse: "Use integer cents." },
+      { id: "M-02", expectedUse: "Use the unit." },
+    ],
+  }
+  const fold = (...rows: TranscriptEntry[]) =>
+    reviewFor(entry, deriveMemoryGateState([entry, ...rows], "idle", "p"))
+  test("waits for suggestions, then echoes only selected text, including retained attention", () => {
+    expect(() => reviewDecision(fold(), fold(), "go_on")).toThrow()
+    const review = fold(hint)
+    expect(review.selectedIds).toEqual(["M-02", "M-01"])
+    expect(reviewDecision(review, { ...review, selectedIds: ["M-01"] }, "go_on")).toEqual({
+      decision: "go_on",
+      memoryIds: ["M-01"],
+      expectedUses: [hint.expectedUses[0]],
+    })
+    expect(reviewDecision(review, { ...review, selectedIds: [] }, "go_on")).toEqual({
+      decision: "without_memory",
+    })
+    expect(reviewDecision(review, review, "dismiss")).toEqual({ decision: "dismiss" })
+  })
+  test("reopen rejects stale content and relevance, failure does not pick the pool", () => {
+    const update = {
+      ...entry,
+      _id: "u",
+      kind: "memory_preview_update" as const,
+      revision: 2,
+      memories: [pool[2]!],
+    }
+    const review = fold(
+      hint,
+      update,
+      { ...update, _id: "old", revision: 1, memories: pool },
+      { ...hint, revision: 1 },
+    )
+    expect(review.pool).toEqual([pool[2]!])
+    expect(review.waiting).toBe(true)
+    const failed = fold(update, { ...hint, revision: 2, error: "Selection failed" })
+    expect(failed.selectedIds).toEqual([])
+    expect(failed.error).toBeTruthy()
+    expect(() => checkedChoices(failed, ["M-03"], hint.expectedUses)).toThrow()
+    expect(() => checkedChoices(failed, ["M-01"], [hint.expectedUses[0]!])).toThrow()
+  })
+  test("manual review needs no planner, same-id revision replaces the guidance", () => {
+    const manual = fold({
+      ...entry,
+      _id: "manual",
+      kind: "memory_preview_update",
+      revision: 3,
+      reviewOnly: true,
+      relevancePending: false,
+    })
+    expect(reviewDecision(manual, { selectedIds: ["M-02"], expectedUses: [] }, "go_on")).toEqual({
+      decision: "go_on",
+      memoryIds: ["M-02"],
+      expectedUses: [],
+    })
+    const revised = checkedChoices(fold(hint), ["M-01"], [{ id: "M-01", expectedUse: "State cents first." }])
+    expect(reviewDecision(fold(hint), revised, "go_on").expectedUses).toEqual(revised.expectedUses)
+  })
+  test("only known ready engines are selectable", () => {
+    const engines = Object.fromEntries(
+      [...Object.keys(mobileEngines), "unknown"].map((id) => [id, { ready: id !== "omp" }]),
+    )
+    expect(readyEngines({ connections: [], engines })).toEqual([
+      "claude",
+      "codex",
+      "pi",
+      "opencode",
+      "antigravity",
+      "devin",
+    ])
+  })
+})
+
+test("only the latest decision for a still parked preparation can reopen", () => {
+  const base = { createdAt: 0 }
+  const rows: TranscriptEntry[] = [
+    { ...base, _id: "old", kind: "memory_transfer_decision", transferId: "old", decision: "handled" },
+    { ...base, _id: "u", kind: "user_prompt", content: "synthetic" },
+    { ...base, _id: "a", kind: "memory_proposals_decision", proposalsId: "p", decision: "skipped" },
+    { ...base, _id: "b", kind: "memory_proposals_decision", proposalsId: "p", decision: "reviewed" },
+    { ...base, _id: "c", kind: "memory_checkup_decision", checkupId: "c", decision: "empty" },
+    { ...base, _id: "preview", kind: "memory_preview", previewId: "current", memories: [] },
+  ]
+  expect([...reopenTargets(rows, deriveMemoryGateState(rows, "previewing_memory", "current"))]).toEqual([
+    ["b", { from: "proposals", stageId: "p" }],
+  ])
+  expect(reopenTargets(rows, deriveMemoryGateState(rows, "idle", null)).size).toBe(0)
 })

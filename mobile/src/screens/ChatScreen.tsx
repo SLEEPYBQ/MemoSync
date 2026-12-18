@@ -5,6 +5,7 @@ import {
   AppState,
   FlatList,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -48,10 +49,10 @@ import {
   resolveParkedDraft,
   shouldConfirmStaleCommandRestore,
   type MemoryGateState,
-  type OpenCheckupGate,
-  type OpenProposalsGate,
-  type OpenTransferGate,
   type PersistedDraftState,
+  mobileEngines,
+  readyEngines,
+  type MobileEngine,
   type SendRetryAction,
 } from "../lib/chatState"
 import {
@@ -75,7 +76,6 @@ import {
   updatePersistedDraftState,
 } from "../lib/draftStore"
 import type {
-  AskUserQuestionItem,
   AssistantTextEntry,
   ChatActivityStatus,
   ChatAttachment,
@@ -83,20 +83,23 @@ import type {
   ChatSnapshot,
   InterruptedEntry,
   MemoryCheckupEntry,
-  MemoryPreviewDecision,
   MemoryPreviewEntry,
   MemoryProposalsEntry,
   MemoryTransferEntry,
   ModelAccessSnapshot,
   QueuedChatMessage,
   ResultEntry,
+  MemoryInterruptEntry,
+  MemoryTraceEntry,
   SidebarData,
   ToolCallEntry,
+  ToolResultEntry,
+  AskUserQuestionItem,
   TranscriptEntry,
   UserPromptEntry,
 } from "../types"
 import type { RootStackParamList } from "../navigation"
-import { MarkdownLight } from "../components/MarkdownLight"
+import { LiveCitation, MarkdownLight } from "../components/MarkdownLight"
 import { StatusPill } from "../components/StatusPill"
 import { CircleActionButton, ToolbarLabelButton, type ButtonIconName } from "../components/ui/Button"
 import { RowPressable } from "../components/ui/RowPressable"
@@ -108,6 +111,27 @@ import {
   resolveComposerSendPresentation,
   type FollowUpBehavior,
 } from "../features/threads/composerSendPresentation"
+import {
+  WorkingMemoryActions,
+  WorkingMemoryCard,
+  useWorkingReview,
+  type ReviewAnswer,
+  type WorkingReviewState,
+} from "../features/threads/WorkingMemoryCard"
+import { DeskContext, MemoryDesk, useDesk } from "../features/threads/MemoryDesk"
+import { Action, CitationContext } from "../features/threads/MemorySurface"
+import { Evolution, type FinishStage } from "../features/threads/Evolution"
+import { QuestionCard, Request } from "../features/threads/QuestionCard"
+import { reviewFor } from "../lib/workingMemory"
+import type { Reopen } from "../lib/memoryRecord"
+import { citationQuote, feedbackFor, toolOutcomes, type Feedback } from "../lib/memoryFeedback"
+import {
+  AuditCard,
+  RecoveryActions,
+  RecoveryCard,
+  useRecoveryDraft,
+  type SendFeedback,
+} from "../features/threads/MemoryFeedback"
 
 type Props = NativeStackScreenProps<RootStackParamList, "Chat">
 
@@ -115,7 +139,7 @@ function generateTraceId(): string {
   return createClientRequestId()
 }
 
-function isEntryRenderable(entry: TranscriptEntry, gateState: MemoryGateState): boolean {
+function isEntryRenderable(entry: TranscriptEntry, gateState: MemoryGateState, feedback: Feedback): boolean {
   if (entry.hidden) return false
   switch (entry.kind) {
     case "user_prompt":
@@ -123,7 +147,12 @@ function isEntryRenderable(entry: TranscriptEntry, gateState: MemoryGateState): 
     case "tool_call":
     case "interrupted":
     case "result":
+    case "memory_interrupt":
       return true
+    case "memory_trace": {
+      const trace = entry as MemoryTraceEntry
+      return trace.status !== "pending" || trace.turn === undefined || !feedback.settled.has(trace.turn)
+    }
     case "memory_preview": {
       const previewId = (entry as MemoryPreviewEntry).previewId
       return previewId === gateState.pendingPreviewId || previewId === gateState.supersededPreviewId
@@ -246,20 +275,6 @@ function activeStatusLabel(status: ChatActivityStatus | undefined): string {
   }
 }
 
-function questionKey(question: AskUserQuestionItem): string {
-  return question.id || question.question
-}
-
-function isExecutionApprovalQuestion(question: AskUserQuestionItem): boolean {
-  return question.header?.trim() === "Execution approval"
-}
-
-function splitExecutionApprovalQuestion(question: string): { prompt: string; args: string } {
-  const newline = question.indexOf("\n")
-  if (newline === -1) return { prompt: question, args: "" }
-  return { prompt: question.slice(0, newline), args: question.slice(newline + 1) }
-}
-
 /** Plan approval changes the next composer mode, but the host only persists
  * that transition when the next turn starts. Keep the mobile override per chat
  * across screen navigation until the authoritative transcript proves a later
@@ -374,13 +389,30 @@ function InterruptedRow() {
   )
 }
 
-function ToolCallRow({ entry }: { entry: ToolCallEntry }) {
+function ToolCallRow({
+  entry,
+  receipt,
+  outcome,
+}: {
+  entry: ToolCallEntry
+  receipt?: string
+  outcome?: ToolResultEntry
+}) {
   const { colors } = useTheme()
   const [expanded, setExpanded] = useState(false)
-  const name = toolDisplayName(entry)
-  const summary = toolInputSummary(entry.tool.input)
+  const name = receipt ? "Approval" : toolDisplayName(entry)
+  const question = receipt
+    ? (entry.tool.input as { questions?: AskUserQuestionItem[] })?.questions?.[0]
+    : undefined
+  const summary = receipt ?? toolInputSummary(entry.tool.input)
+  const output =
+    expanded && outcome
+      ? typeof outcome.content === "string"
+        ? outcome.content
+        : JSON.stringify(outcome.content, null, 2)
+      : undefined
   const detail = useMemo(() => toolInputDetail(entry.tool.input), [entry.tool.input])
-  const icon = toolIcon(entry)
+  const icon = receipt ? "shield-checkmark-outline" : toolIcon(entry)
 
   return (
     <View style={styles.workLogRowWrap}>
@@ -410,13 +442,36 @@ function ToolCallRow({ entry }: { entry: ToolCallEntry }) {
           </Text>
         </View>
       </RowPressable>
-      {expanded && detail ? (
-        <View style={[styles.toolDetailFrame, { backgroundColor: colors.sidebar, borderColor: colors.border }]}>
+      {expanded && question ? (
+        <Request question={question.question} toolId={entry.tool.toolId ?? entry._id} />
+      ) : expanded && detail ? (
+        <View
+          style={[styles.toolDetailFrame, { backgroundColor: colors.sidebar, borderColor: colors.border }]}
+        >
           <ScrollView style={styles.toolDetailScroll} nestedScrollEnabled keyboardShouldPersistTaps="handled">
             <Text style={[styles.toolDetail, { color: colors.mutedForeground }]} selectable>
               {detail}
             </Text>
           </ScrollView>
+        </View>
+      ) : null}
+      {outcome ? (
+        <View style={{ gap: 6, paddingLeft: 22 }}>
+          <Text
+            style={[
+              MOBILE_TYPOGRAPHY.label,
+              { color: outcome.isError ? colors.destructive : colors.mutedForeground },
+            ]}
+          >
+            {outcome.isError ? "Tool error" : "Tool result"}
+          </Text>
+          {expanded && output ? (
+            <ScrollView style={styles.toolDetailScroll} nestedScrollEnabled>
+              <Text selectable style={[styles.toolDetail, { color: colors.foreground }]}>
+                {output}
+              </Text>
+            </ScrollView>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -436,189 +491,6 @@ function ResultRow({ entry }: { entry: ResultEntry }) {
   )
 }
 
-function MemoryReviewCard(props: {
-  entry: MemoryPreviewEntry
-  memories: Array<{ id: string; content: string; scope: string }>
-  superseded?: boolean
-  supersededReason?: "reopened" | "inactive" | null
-  disabled: boolean
-  respondingKey: string | null
-  onRespond: (previewId: string, option: PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] }) => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const { entry, memories, superseded = false, supersededReason = null } = props
-  const count = memories.length
-  const memoryIds = useMemo(() => memories.map((item) => item.id), [memories])
-  const unavailableReason = superseded
-    ? supersededReason === "reopened"
-      ? "Superseded — review reopened on the host."
-      : "Superseded — this review is no longer active on the host."
-    : undefined
-
-  return (
-    <PendingApprovalCard
-      eyebrow={superseded ? "Working memory · Superseded" : "Working memory"}
-      title="Review memory for this message"
-      detail={
-        count === 0
-          ? "MemoSync paused before starting so you can confirm working memory."
-          : `MemoSync prepared ${count === 1 ? "1 memory item" : `${count} memory items`} for this turn.`
-      }
-      body={
-        memories.length > 0 ? (
-          <View style={styles.memoryItemList}>
-            {memories.map((item) => (
-              <View
-                key={item.id}
-                style={[styles.memoryItemRow, { backgroundColor: colors.sidebar, borderColor: colors.border }]}
-              >
-                <Text style={[styles.memoryScopeBadge, { color: colors.mutedForeground }]}>
-                  {item.scope.toUpperCase()}
-                </Text>
-                <Text style={[styles.memoryItemContent, { color: colors.foreground }]} selectable>
-                  {item.content}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : undefined
-      }
-      disabled={props.disabled || superseded}
-      unavailableReason={unavailableReason}
-      respondingKey={props.respondingKey}
-      onRespond={(option) =>
-        props.onRespond(entry.previewId, option as PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] })
-      }
-      options={[
-        {
-          key: `preview-go-on:${entry.previewId}`,
-          label: count > 0 ? "Continue with memory" : "Continue",
-          tone: "primary",
-          result: "go_on",
-          decision: "go_on",
-          memoryIds,
-        } as PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] },
-        ...(count > 0
-          ? [
-              {
-                key: `preview-without:${entry.previewId}`,
-                label: "Continue without memory",
-                tone: "secondary" as const,
-                result: "without_memory",
-                decision: "without_memory" as const,
-              },
-            ]
-          : []),
-        {
-          key: `preview-dismiss:${entry.previewId}`,
-          label: "Cancel message",
-          tone: "danger",
-          result: "dismiss",
-          decision: "dismiss",
-        } as PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] },
-      ]}
-    />
-  )
-}
-
-function MemoryPreparationCard(props: {
-  stage:
-    | ({ kind: "proposals" } & OpenProposalsGate)
-    | ({ kind: "transfer" } & OpenTransferGate)
-    | ({ kind: "checkup" } & OpenCheckupGate)
-  disabled: boolean
-  respondingKey: string | null
-  onSkip: (kind: "proposals" | "transfer" | "checkup", stageId: string, key: string) => Promise<void>
-}) {
-  const { colors } = useTheme()
-  const { stage } = props
-  const waitingOrScanning = stage.scanning || (stage.kind === "checkup" && stage.waiting)
-
-  if (waitingOrScanning) {
-    const statusCopy =
-      stage.kind === "proposals"
-        ? "Scanning proposed memory changes…"
-        : stage.kind === "transfer"
-          ? "Checking cross-project memory…"
-          : stage.waiting
-            ? "Waiting for earlier memory review…"
-            : "Checking memory library…"
-    return (
-      <View style={[styles.memoryScanningCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-        <ActivityIndicator size="small" color={colors.mutedIcon} />
-        <Text style={[styles.memoryScanningText, { color: colors.mutedForeground }]}>{statusCopy}</Text>
-      </View>
-    )
-  }
-
-  const stageId =
-    stage.kind === "proposals"
-      ? stage.proposalsId
-      : stage.kind === "transfer"
-        ? stage.transferId
-        : stage.checkupId
-  const optionKey = `skip-${stage.kind}:${stageId}`
-
-  const title =
-    stage.kind === "proposals"
-      ? "Memory candidates waiting"
-      : stage.kind === "transfer"
-        ? "Memory transfer review"
-        : "Memory checkup waiting"
-
-  const detail =
-    stage.kind === "proposals"
-      ? `MemoSync found ${stage.count === 1 ? "1 proposed memory change" : `${stage.count} proposed memory changes`}. Review details on the host, or skip for this message.`
-      : stage.kind === "transfer"
-        ? `MemoSync found ${stage.count === 1 ? "1 cross-project memory" : `${stage.count} cross-project memories`} that may help here. Review on the host, or skip for this message.`
-        : `MemoSync found ${stage.count === 1 ? "1 memory library checkup item" : `${stage.count} memory library checkup items`}. Review on the host, or skip for this message.`
-
-  const previewLines =
-    stage.kind === "transfer"
-      ? stage.suggestions
-          .map((item) => item.content?.trim() || item.sourceContent?.trim())
-          .filter((line): line is string => Boolean(line))
-      : stage.kind === "checkup"
-        ? stage.suggestions.map((item) => `${item.kind}: ${item.reason}`).filter(Boolean)
-        : []
-
-  return (
-    <PendingApprovalCard
-      eyebrow={stage.superseded ? "Memory preparation · Superseded" : "Memory preparation"}
-      title={title}
-      detail={detail}
-      body={
-        previewLines.length > 0 ? (
-          <View style={styles.memoryItemList}>
-            {previewLines.map((line, index) => (
-              <View
-                key={`${stageId}:${index}`}
-                style={[styles.memoryItemRow, { backgroundColor: colors.sidebar, borderColor: colors.border }]}
-              >
-                <Text style={[styles.memoryItemContent, { color: colors.foreground }]} selectable>
-                  {line}
-                </Text>
-              </View>
-            ))}
-          </View>
-        ) : undefined
-      }
-      disabled={props.disabled || stage.superseded}
-      unavailableReason={stage.superseded ? "Superseded — this review is no longer active on the host." : undefined}
-      respondingKey={props.respondingKey}
-      onRespond={() => props.onSkip(stage.kind, stageId, optionKey)}
-      options={[
-        {
-          key: optionKey,
-          label: "Skip for this message",
-          tone: "primary",
-          result: "skipped",
-        },
-      ]}
-    />
-  )
-}
-
 function InteractiveToolCard(props: {
   entry: ToolCallEntry
   disabled: boolean
@@ -628,7 +500,6 @@ function InteractiveToolCard(props: {
 }) {
   const { entry } = props
   const { colors } = useTheme()
-  const [freeformAnswer, setFreeformAnswer] = useState("")
   const [planFeedback, setPlanFeedback] = useState("")
   const kind = normalizedToolKind(entry)
   const toolUseId = entry.tool.toolId ?? entry._id
@@ -680,130 +551,7 @@ function InteractiveToolCard(props: {
   }
 
   if (kind === "ask_user_question") {
-    const input = (entry.tool.input ?? {}) as { questions?: AskUserQuestionItem[] }
-    const questions = Array.isArray(input.questions) ? input.questions : []
-    const question = questions.length === 1 ? questions[0] : undefined
-    const simpleOptions = question?.options?.filter((option) => option.label?.trim()) ?? []
-
-    if (question && !question.multiSelect && simpleOptions.length > 0) {
-      const key = questionKey(question)
-      const customAnswer = freeformAnswer.trim()
-      const executionApproval = isExecutionApprovalQuestion(question)
-      const allowCustom = question.allowCustomAnswer !== false && !executionApproval
-      const executionParts = executionApproval ? splitExecutionApprovalQuestion(question.question) : null
-      return (
-        <PendingApprovalCard
-          eyebrow={executionApproval ? "Permission" : "Question"}
-          title={question.header?.trim() || "The agent needs an answer"}
-          body={
-            <View style={styles.answerBody}>
-              {executionParts ? (
-                <>
-                  <Text style={[styles.executionApprovalPrompt, { color: colors.foreground }]} selectable>
-                    {executionParts.prompt}
-                  </Text>
-                  {executionParts.args ? (
-                    <ScrollView
-                      style={[styles.executionArgsScroll, { backgroundColor: colors.sidebar, borderColor: colors.border }]}
-                      nestedScrollEnabled
-                      keyboardShouldPersistTaps="handled"
-                    >
-                      <Text style={[styles.executionArgsText, { color: colors.mutedForeground }]} selectable>
-                        {executionParts.args}
-                      </Text>
-                    </ScrollView>
-                  ) : null}
-                </>
-              ) : (
-                <MarkdownLight text={question.question} colors={colors} />
-              )}
-              {allowCustom ? (
-                <TextInput
-                  value={freeformAnswer}
-                  onChangeText={setFreeformAnswer}
-                  onFocus={() => props.onInlineInputFocusChange(true)}
-                  onBlur={() => props.onInlineInputFocusChange(false)}
-                  placeholder="Or type another answer"
-                  placeholderTextColor={colors.mutedIcon}
-                  multiline
-                  selectionColor={colors.focus}
-                  style={[styles.answerInput, { borderColor: colors.input, color: colors.foreground, backgroundColor: colors.background }]}
-                />
-              ) : null}
-            </View>
-          }
-          disabled={props.disabled}
-          respondingKey={props.respondingKey}
-          onRespond={(option) => props.onRespond(toolUseId, option)}
-          options={[
-            ...simpleOptions.map((option, index) => ({
-              key: `answer-${index}`,
-              label: option.label,
-              ...(option.description ? { description: option.description } : {}),
-              tone: (index === 0 && !executionApproval ? "primary" : "secondary") as "primary" | "secondary",
-              result: { questions, answers: { [key]: [option.label] } },
-            })),
-            ...(allowCustom ? [{
-              key: "custom-answer",
-              label: "Send custom answer",
-              tone: "secondary" as const,
-              disabled: !customAnswer,
-              result: { questions, answers: { [key]: [customAnswer] } },
-            }] : []),
-          ]}
-        />
-      )
-    }
-
-    if (question && !question.multiSelect && simpleOptions.length === 0 && question.allowCustomAnswer !== false) {
-      const key = questionKey(question)
-      const answer = freeformAnswer.trim()
-      return (
-        <PendingApprovalCard
-          eyebrow="Question"
-          title={question.header?.trim() || "The agent needs an answer"}
-          body={
-            <View style={styles.answerBody}>
-              <MarkdownLight text={question.question} colors={colors} />
-              <TextInput
-                value={freeformAnswer}
-                onChangeText={setFreeformAnswer}
-                onFocus={() => props.onInlineInputFocusChange(true)}
-                onBlur={() => props.onInlineInputFocusChange(false)}
-                placeholder="Type your answer"
-                placeholderTextColor={colors.mutedIcon}
-                multiline
-                selectionColor={colors.focus}
-                style={[styles.answerInput, { borderColor: colors.input, color: colors.foreground, backgroundColor: colors.background }]}
-              />
-            </View>
-          }
-          disabled={props.disabled || !answer}
-          respondingKey={props.respondingKey}
-          onRespond={(option) => props.onRespond(toolUseId, option)}
-          options={[
-            {
-              key: "answer",
-              label: "Send answer",
-              tone: "primary",
-              result: { questions, answers: { [key]: [answer] } },
-            },
-          ]}
-        />
-      )
-    }
-
-    return (
-      <PendingApprovalCard
-        eyebrow="Question"
-        title="The agent needs input"
-        detail="This question has multiple parts or selections. Answer it in MemoSync on the host to continue."
-        disabled
-        unavailableReason="The compact mobile question UI cannot represent this prompt yet."
-        onRespond={(option) => props.onRespond(toolUseId, option)}
-        options={[]}
-      />
-    )
+    return <QuestionCard key={entry._id} {...props} toolUseId={toolUseId} />
   }
 
   return <ToolCallRow entry={entry} />
@@ -815,15 +563,53 @@ function TranscriptRow(props: {
   memoryGateState: MemoryGateState
   interactionDisabled: boolean
   respondingKey: string | null
+  feedback: Feedback
+  historical: boolean
+  chatId: string
+  active: boolean
+  runtime: ChatSnapshot["runtime"] | undefined
+  sendFeedback: SendFeedback
+  receipt?: string
+  outcome?: ToolResultEntry
   onInlineInputFocusChange: (focused: boolean) => void
   onRespondTool: (toolUseId: string, option: PendingApprovalOption) => Promise<void>
-  onRespondMemoryPreview: (
-    previewId: string,
-    option: PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] },
-  ) => Promise<void>
-  onSkipMemoryStage: (kind: "proposals" | "transfer" | "checkup", stageId: string, key: string) => Promise<void>
+  finishStage: FinishStage
+  onRecoveryFocus: (interruptId: string, focused: boolean) => void
+  recoveryDraft?: ReturnType<typeof useRecoveryDraft>
+  editor: WorkingReviewState
 }) {
   const { entry, memoryGateState } = props
+  if (entry.kind === "memory_interrupt") {
+    const stop = entry as MemoryInterruptEntry
+    const changed = !!stop.turnSettings?.provider && stop.turnSettings.provider !== props.runtime?.provider
+    return (
+      <RecoveryCard
+        entry={stop}
+        resolution={props.feedback.resolutions.get(stop.interruptId)}
+        chatId={props.chatId}
+        disabled={
+          props.interactionDisabled ||
+          props.active ||
+          !props.runtime?.sessionToken ||
+          props.runtime.memoryDisabled ||
+          changed
+        }
+        send={props.sendFeedback}
+        onFocusChange={props.onRecoveryFocus}
+        dockedDraft={props.recoveryDraft}
+      />
+    )
+  }
+  if (entry.kind === "memory_trace")
+    return (
+      <AuditCard
+        trace={entry as MemoryTraceEntry}
+        feedback={props.feedback}
+        chatId={props.chatId}
+        disabled={props.interactionDisabled}
+        historical={props.historical}
+      />
+    )
   if (entry.kind === "user_prompt") return <UserBubble entry={entry as UserPromptEntry} />
   if (entry.kind === "assistant_text") return <AssistantBlock text={(entry as AssistantTextEntry).text} />
   if (isInterruptedEntry(entry)) {
@@ -838,16 +624,13 @@ function TranscriptRow(props: {
     const isPending = entry.previewId === memoryGateState.pendingPreviewId
     const isSuperseded = entry.previewId === memoryGateState.supersededPreviewId
     if (!isPending && !isSuperseded) return null
-    const memories = memoryGateState.previewMemoriesById.get(entry.previewId) ?? entry.memories ?? []
     return (
-      <MemoryReviewCard
-        entry={entry}
-        memories={memories}
-        superseded={isSuperseded}
+      <WorkingMemoryCard
+        review={reviewFor(entry, memoryGateState)}
+        editor={props.editor}
         supersededReason={isSuperseded ? memoryGateState.supersededPreviewReason : null}
         disabled={props.interactionDisabled}
         respondingKey={props.respondingKey}
-        onRespond={props.onRespondMemoryPreview}
       />
     )
   }
@@ -855,11 +638,10 @@ function TranscriptRow(props: {
     const stage = memoryGateState.openProposalsById.get((entry as MemoryProposalsEntry).proposalsId)
     if (!stage) return null
     return (
-      <MemoryPreparationCard
+      <Evolution
         stage={{ kind: "proposals", ...stage }}
-        disabled={props.interactionDisabled}
-        respondingKey={props.respondingKey}
-        onSkip={props.onSkipMemoryStage}
+        disabled={props.interactionDisabled || props.respondingKey !== null}
+        finish={props.finishStage}
       />
     )
   }
@@ -867,11 +649,10 @@ function TranscriptRow(props: {
     const stage = memoryGateState.openTransfersById.get((entry as MemoryTransferEntry).transferId)
     if (!stage) return null
     return (
-      <MemoryPreparationCard
+      <Evolution
         stage={{ kind: "transfer", ...stage }}
-        disabled={props.interactionDisabled}
-        respondingKey={props.respondingKey}
-        onSkip={props.onSkipMemoryStage}
+        disabled={props.interactionDisabled || props.respondingKey !== null}
+        finish={props.finishStage}
       />
     )
   }
@@ -879,18 +660,19 @@ function TranscriptRow(props: {
     const stage = memoryGateState.openCheckupsById.get((entry as MemoryCheckupEntry).checkupId)
     if (!stage) return null
     return (
-      <MemoryPreparationCard
+      <Evolution
         stage={{ kind: "checkup", ...stage }}
-        disabled={props.interactionDisabled}
-        respondingKey={props.respondingKey}
-        onSkip={props.onSkipMemoryStage}
+        disabled={props.interactionDisabled || props.respondingKey !== null}
+        finish={props.finishStage}
       />
     )
   }
   if (entry.kind === "tool_call") {
     const toolEntry = entry as ToolCallEntry
     const toolId = toolEntry.tool.toolId ?? toolEntry._id
-    const interactive = normalizedToolKind(toolEntry) === "ask_user_question" || normalizedToolKind(toolEntry) === "exit_plan_mode"
+    const interactive =
+      normalizedToolKind(toolEntry) === "ask_user_question" ||
+      normalizedToolKind(toolEntry) === "exit_plan_mode"
     if (interactive && props.pendingToolId === toolId) {
       return (
         <InteractiveToolCard
@@ -902,7 +684,7 @@ function TranscriptRow(props: {
         />
       )
     }
-    return <ToolCallRow entry={toolEntry} />
+    return <ToolCallRow entry={toolEntry} receipt={props.receipt} outcome={props.outcome} />
   }
   if (entry.kind === "result") return <ResultRow entry={entry as ResultEntry} />
   return null // status lines and everything else stay quiet on mobile
@@ -978,6 +760,19 @@ export function ChatScreen({ route, navigation }: Props) {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [atEnd, setAtEnd] = useState(true)
   const [inlineInputFocused, setInlineInputFocused] = useState(false)
+  const [followUpOpen, setFollowUpOpen] = useState(false)
+  useEffect(() => {
+    setFollowUpOpen(false)
+  }, [
+    chatId,
+    snapshot?.runtime.pendingToolId,
+    snapshot?.runtime.pendingMemoryPreviewId,
+    snapshot?.runtime.status,
+  ])
+  const [recoveryFocus, setRecoveryFocus] = useState<string | null>(null)
+  const handleRecoveryFocus = useCallback((id: string, focused: boolean) => {
+    setRecoveryFocus((old) => (focused ? id : old === id ? null : old))
+  }, [])
   const mountedRef = useRef(true)
   const [planModeOverride, setPlanModeOverrideState] = useState<boolean | null>(() => (planModeOverridesByChat.has(chatId) ? false : null))
   const setPlanModeOverride = useCallback((value: boolean | null, approval?: { toolUseId: string; respondedAt: number; queuedIds: string[] }) => {
@@ -996,6 +791,32 @@ export function ChatScreen({ route, navigation }: Props) {
   const pendingSendReconciliationRef = useRef<PendingSendReconciliation | null>(null)
   const listRef = useRef<FlatList<TranscriptEntry>>(null)
   const positionRef = useRef<{ atEnd: boolean; interacting: boolean }>(FOLLOWING_TRANSCRIPT)
+
+  // Fabric can report the new card and dock sizes before the native scroll
+  // range changes. Coalesce both measurements and recheck intent at paint.
+  const transcriptSize = useRef({ content: 0, viewport: 0 })
+  const scrollFrame = useRef<number | null>(null)
+  const cancelScroll = useCallback(() => {
+    if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current)
+    scrollFrame.current = null
+  }, [])
+  useEffect(() => cancelScroll, [cancelScroll, chatId])
+  const scrollToEndIfPinned = useCallback((animated = false) => {
+    if (!positionRef.current.atEnd || positionRef.current.interacting) return
+    cancelScroll()
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = null
+      const { atEnd, interacting } = positionRef.current
+      const { content, viewport } = transcriptSize.current
+      if (!atEnd || interacting || !viewport) return
+      listRef.current?.scrollToOffset({ offset: Math.max(0, content - viewport), animated })
+    })
+  }, [cancelScroll])
+  const followLatest = useCallback((animated: boolean) => {
+    positionRef.current = FOLLOWING_TRANSCRIPT
+    setAtEnd(true)
+    scrollToEndIfPinned(animated)
+  }, [scrollToEndIfPinned])
 
   const commitDraftState = useCallback(
     (
@@ -1076,10 +897,102 @@ export function ChatScreen({ route, navigation }: Props) {
     () => deriveMemoryGateState(transcriptEntries, wireStatus, pendingMemoryPreviewId),
     [transcriptEntries, wireStatus, pendingMemoryPreviewId],
   )
-  const entries = useMemo(
-    () => coalesceAssistantFragments(transcriptEntries.filter((entry) => isEntryRenderable(entry, memoryGateState))),
-    [transcriptEntries, memoryGateState],
+  const parked = transcriptEntries.find(
+    (entry): entry is MemoryPreviewEntry =>
+      isMemoryPreviewEntry(entry) && entry.previewId === memoryGateState.pendingPreviewId,
   )
+  const editor = useWorkingReview(
+    chatId,
+    parked ? reviewFor(parked, memoryGateState) : null,
+    chatReady && respondingKey === null,
+  )
+  const claimingPreview = useRef(false)
+  const feedback = useMemo(
+    () => feedbackFor(snapshot?.memoryRecordMessages ?? transcriptEntries),
+    [snapshot?.memoryRecordMessages, transcriptEntries],
+  )
+  const { receipts, results } = useMemo(() => toolOutcomes(transcriptEntries), [transcriptEntries])
+
+  const entries = useMemo(
+    () =>
+      coalesceAssistantFragments(
+        transcriptEntries.filter((entry) => isEntryRenderable(entry, memoryGateState, feedback)),
+      ),
+    [transcriptEntries, memoryGateState, feedback],
+  )
+  const tail = entries[entries.length - 1]
+  const recovery =
+    tail?.kind === "memory_interrupt" && !feedback.resolutions.has((tail as MemoryInterruptEntry).interruptId)
+      ? (tail as MemoryInterruptEntry)
+      : null
+  const recoveryId = recovery?._id ?? null
+  const recoveryDraft = useRecoveryDraft(recoveryId)
+  useEffect(() => {
+    if (!recoveryId) return
+    setFollowUpOpen(false)
+    scrollToEndIfPinned()
+  }, [recoveryId, scrollToEndIfPinned])
+  const previousAudits = useMemo(() => {
+    const previous = new Set<string>()
+    let laterTask = false
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]!
+      if (entry.kind === "user_prompt" && !(entry as UserPromptEntry).steered) laterTask = true
+      else if (laterTask && entry.kind === "memory_trace") previous.add(entry._id)
+    }
+    return previous
+  }, [entries])
+  const record = snapshot?.memoryRecordMessages ?? transcriptEntries
+  const gatesVersion = useMemo(
+    () =>
+      record
+        .filter((e) =>
+          [
+            "memory_proposals",
+            "memory_proposals_result",
+            "memory_transfer_result",
+            "memory_checkup_result",
+            "memory_preparation_reset",
+          ].includes(e.kind),
+        )
+        .at(-1)?._id ?? "",
+    [record],
+  )
+  const reopen = async (target: Reopen) => {
+    const socket = getSocket()
+    if (
+      !socket ||
+      !canUseChatSnapshot() ||
+      claimingPreview.current ||
+      respondingKey !== null ||
+      editor.active.current
+    )
+      return
+    claimingPreview.current = true
+    setRespondingKey(`reopen:${target.stageId}`)
+    setSendError(null)
+    followLatest(false)
+    try {
+      await socket.command({ type: "chat.reopenMemoryPreparation", chatId, ...target })
+    } catch (error) {
+      if (mountedRef.current) setSendError(describeSendError(error))
+    } finally {
+      claimingPreview.current = false
+      if (mountedRef.current) setRespondingKey(null)
+    }
+  }
+  const desk = useDesk(
+    chatId,
+    snapshot?.runtime.projectId,
+    chatReady,
+    gatesVersion,
+    record,
+    transcriptEntries,
+    memoryGateState,
+    reopen,
+    !editor.busy && respondingKey === null,
+  )
+  const openDesk = desk.open
   const status = deriveEffectiveChatStatus(wireStatus, memoryGateState)
   const streamingText = snapshot?.runtime.streamingText ?? null
   const active = isActiveStatus(status)
@@ -1089,11 +1002,50 @@ export function ChatScreen({ route, navigation }: Props) {
       // Generated and renamed titles live in the snapshot; the route param is
       // only the list-row label that opened the screen.
       title: snapshot?.runtime.title || title || "Chat",
-      headerRight: active
-        ? () => <StatusPill label={activeStatusLabel(status)} tone={status === "waiting_for_user" ? "info" : "success"} size="compact" />
-        : undefined,
+      headerRight: () => (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {active ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: status === "waiting_for_user" ? colors.logo : colors.success,
+                }}
+              />
+              <Text style={[MOBILE_TYPOGRAPHY.caption, { color: colors.mutedForeground }]}>
+                {memoryGateState.hasParkedGate ? "Review" : activeStatusLabel(status)}
+              </Text>
+            </View>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Memory Record"
+            onPress={() => openDesk({ view: "record" })}
+            style={({ pressed }) => ({
+              width: 44,
+              height: 44,
+              justifyContent: "center",
+              alignItems: "center",
+              opacity: pressed ? 0.55 : 1,
+            })}
+          >
+            <Ionicons name="library-outline" size={21} color={colors.foreground} />
+          </Pressable>
+        </View>
+      ),
     })
-  }, [navigation, snapshot?.runtime.title, title, active, status])
+  }, [
+    navigation,
+    snapshot?.runtime.title,
+    title,
+    active,
+    status,
+    colors,
+    openDesk,
+    memoryGateState.hasParkedGate,
+  ])
 
   useEffect(() => {
     const socket = getSocket()
@@ -1264,20 +1216,18 @@ export function ChatScreen({ route, navigation }: Props) {
   )
 
   useEffect(() => {
-    if (!pendingToolId) {
+    if (!pendingToolId && !memoryGateState.pendingPreviewId) {
       setInlineInputFocused(false)
     }
-  }, [pendingToolId])
+  }, [pendingToolId, memoryGateState.pendingPreviewId])
 
-  const handleInlineInputFocusChange = useCallback((focused: boolean) => {
-    setInlineInputFocused(focused)
-    if (focused) {
-      positionRef.current = FOLLOWING_TRANSCRIPT
-      setAtEnd(true)
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80)
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 280)
-    }
-  }, [])
+  const handleInlineInputFocusChange = useCallback(
+    (focused: boolean) => {
+      setInlineInputFocused(focused)
+      if (focused) followLatest(false)
+    },
+    [followLatest],
+  )
 
   const preApprovedQueuedIds = planModeOverridesByChat.get(chatId)?.queuedIds
   const transcriptPlanApproved = useMemo(
@@ -1341,15 +1291,39 @@ export function ChatScreen({ route, navigation }: Props) {
   }, [canUseChatSnapshot, chatId, chatReady, commitDraftState, draftState, hasOlderHistory,
       historyError, historyLoading, loadOlderHistory, snapshot, transcriptEntries])
 
+  const [chosen, setChosen] = useState<MobileEngine | null | undefined>(undefined)
+  const [choosing, setChoosing] = useState(false)
+  const engines = readyEngines(modelAccess)
+  const unlocked =
+    snapshot?.runtime.provider === null &&
+    !snapshot.runtime.sessionToken &&
+    !active &&
+    !transcriptEntries.some((row) => row.kind === "user_prompt") &&
+    !snapshot.queuedMessages.length
+  const canChoose = unlocked && chatReady && !sending && !reconcilingSend && !draftState.inFlightSend
+  const explicitEngine = unlocked ? chosen : null
+  const retryNeedsChoice = unlocked && !!draftState.pendingRetry && chosen === undefined
+  const engineUnavailable = !!explicitEngine && !engines.includes(explicitEngine)
+  const engineBlocked = engineUnavailable || retryNeedsChoice || (choosing && canChoose)
+  useEffect(() => {
+    setChosen(undefined)
+    setChoosing(false)
+  }, [chatId, credentials])
+  useEffect(() => {
+    if (!canChoose) setChoosing(false)
+  }, [canChoose])
+
   const composerModelSelection = useMemo(() => {
+    if (explicitEngine) return { provider: explicitEngine }
     // Prefer the host-published command selection: unlike transcript
     // system_init, it carries connection and reasoning options. The transcript
     // fallback keeps a restarted host closer to the chat's last proven model
     // instead of silently reverting to the provider default.
-    const selection = commandCatalogModelSelection(snapshot)
-      ?? latestSystemInitModelSelection(transcriptEntries, snapshot?.runtime.provider ?? null)
+    const selection =
+      commandCatalogModelSelection(snapshot) ??
+      latestSystemInitModelSelection(transcriptEntries, snapshot?.runtime.provider ?? null)
     return recoverConnectionModelSelection(selection, modelAccess)
-  }, [snapshot, transcriptEntries, modelAccess])
+  }, [snapshot, transcriptEntries, modelAccess, explicitEngine])
 
   const sendPresentation = resolveComposerSendPresentation({
     editingQueuedMessage: false,
@@ -1365,6 +1339,7 @@ export function ChatScreen({ route, navigation }: Props) {
     if (
       !content ||
       !socket ||
+      engineBlocked ||
       sending ||
       reconcilingSend ||
       !canUseChatSnapshot() ||
@@ -1379,6 +1354,10 @@ export function ChatScreen({ route, navigation }: Props) {
       : "send"
     const baselineQueue = snapshot?.queuedMessages ?? []
     const connectionGeneration = historyGenerationRef.current
+    if (action === "send") {
+      Keyboard.dismiss()
+      followLatest(false)
+    }
     await performChatSendAction({
       chatId,
       content,
@@ -1386,14 +1365,21 @@ export function ChatScreen({ route, navigation }: Props) {
       action,
       pendingRetry: draftStateRef.current.pendingRetry,
       socket,
-      effectivePlanMode,
+      effectivePlanMode:
+        explicitEngine && !["claude", "codex", "antigravity"].includes(explicitEngine)
+          ? false
+          : effectivePlanMode,
       composerModelSelection,
       combinedEntries: transcriptEntries,
       baselineQueue,
       getLatestSnapshot: () => snapshotRef.current,
       getKnownEntries: () => knownEntriesRef.current,
       isMounted: () => mountedRef.current,
-      canDispatch: () => historyGenerationRef.current === connectionGeneration,
+      canDispatch: () =>
+        historyGenerationRef.current === connectionGeneration &&
+        (!explicitEngine ||
+          snapshotRef.current?.runtime.provider === null ||
+          snapshotRef.current?.runtime.provider === explicitEngine),
       clearPendingSendReconciliation,
       setPendingSendReconciliation: (next) => {
         pendingSendReconciliationRef.current = next
@@ -1407,6 +1393,8 @@ export function ChatScreen({ route, navigation }: Props) {
     active,
     canUseChatSnapshot,
     chatId,
+    engineBlocked,
+    explicitEngine,
     sending,
     reconcilingSend,
     sendPresentation.action,
@@ -1415,6 +1403,7 @@ export function ChatScreen({ route, navigation }: Props) {
     transcriptEntries,
     snapshot?.queuedMessages,
     clearPendingSendReconciliation,
+    followLatest,
   ])
 
   const interrupt = useCallback(() => {
@@ -1425,6 +1414,67 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setSendError(describeSendError(error))
       })
   }, [canUseChatSnapshot, chatId])
+
+  const handlingFeedback = useRef(false)
+  const sendFeedback: SendFeedback = async (command) => {
+    const socket = getSocket()
+    if (
+      !socket ||
+      !canUseChatSnapshot() ||
+      handlingFeedback.current ||
+      command.chatId !== snapshotRef.current?.runtime.chatId
+    )
+      throw Error("The chat changed. Review again.")
+    handlingFeedback.current = true
+    followLatest(false)
+    try {
+      await socket.command(command)
+    } finally {
+      handlingFeedback.current = false
+    }
+  }
+  const interruptAt = (memoryId: string, line: string, offset: number) => {
+    const quote = citationQuote(line, memoryId, offset)
+    if (!quote || !canUseChatSnapshot()) return
+    const prompt = [...transcriptEntries].reverse().find((e) => e.kind === "user_prompt")?._id
+    const session = snapshot?.runtime.sessionToken
+    const generation = historyGenerationRef.current
+    openDesk({
+      view: "item",
+      id: memoryId,
+      quote,
+      stop: () => {
+        const live = snapshotRef.current?.runtime
+        if (!mountedRef.current || !navigation.isFocused()) return
+        if (
+          !chatReadyRef.current ||
+          !live ||
+          live.chatId !== chatId ||
+          live.sessionToken !== session ||
+          live.status !== "running" ||
+          !live.streamingText?.includes(quote) ||
+          historyGenerationRef.current !== generation ||
+          [...knownEntriesRef.current].reverse().find((e) => e.kind === "user_prompt")?._id !== prompt
+        ) {
+          setSendError("This reply changed. Select its citation again.")
+          return
+        }
+        // The stream may have grown since opening the sheet; check the live turn above instead of comparing snapshot object identity.
+        const socket = getSocket()
+        if (!socket || handlingFeedback.current) return
+        handlingFeedback.current = true
+        followLatest(false)
+        void socket
+          .command({ type: "chat.interruptMemory", chatId, memoryId, quote })
+          .catch((e) => {
+            if (mountedRef.current) setSendError(describeSendError(e))
+          })
+          .finally(() => {
+            handlingFeedback.current = false
+          })
+      },
+    })
+  }
 
   const performDequeue = useCallback(
     (message: QueuedChatMessage, mode: "remove" | "restore_empty" | "replace") => {
@@ -1493,6 +1543,15 @@ export function ChatScreen({ route, navigation }: Props) {
       setRespondingKey(option.key)
       setSendError(null)
       try {
+        if (
+          findPendingInteractiveToolId(
+            transcriptEntries,
+            snapshot?.runtime.status,
+            snapshot?.runtime.pendingToolId,
+          ) !== toolUseId
+        )
+          return
+        followLatest(false)
         await socket.command({ type: "chat.respondTool", chatId, toolUseId, result: option.result })
         const toolEntry = transcriptEntries.find((entry): entry is ToolCallEntry => {
           if (entry.kind !== "tool_call") return false
@@ -1515,63 +1574,66 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [canUseChatSnapshot, chatId, transcriptEntries, snapshot?.queuedMessages, setPlanModeOverride],
+    [canUseChatSnapshot, chatId, transcriptEntries, snapshot?.queuedMessages, snapshot?.runtime.status, snapshot?.runtime.pendingToolId, setPlanModeOverride, followLatest],
   )
 
   const respondMemoryPreview = useCallback(
-    async (
-      previewId: string,
-      option: PendingApprovalOption & { decision: MemoryPreviewDecision; memoryIds?: string[] },
-    ) => {
+    async (previewId: string, option: ReviewAnswer) => {
       const socket = getSocket()
-      if (!socket || !canUseChatSnapshot()) return
+      if (!socket || !canUseChatSnapshot() || previewId !== memoryGateState.pendingPreviewId || claimingPreview.current) return
+      claimingPreview.current = true
       setRespondingKey(option.key)
       setSendError(null)
       try {
+        followLatest(false)
         await socket.command({
           type: "chat.respondMemoryPreview",
           chatId,
           previewId,
           decision: option.decision,
-          ...(option.decision === "go_on" && option.memoryIds ? { memoryIds: option.memoryIds } : {}),
+          ...(option.decision === "go_on"
+            ? { memoryIds: option.memoryIds, expectedUses: option.expectedUses }
+            : {}),
           operationId: `control:working-memory-${option.decision}:${previewId}:${generateTraceId()}`,
         })
       } catch (error) {
         if (mountedRef.current) setSendError(describeSendError(error))
       } finally {
+        claimingPreview.current = false
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [canUseChatSnapshot, chatId],
+    [canUseChatSnapshot, chatId, memoryGateState.pendingPreviewId, followLatest],
   )
 
-  const skipMemoryStage = useCallback(
-    async (kind: "proposals" | "transfer" | "checkup", stageId: string, key: string) => {
+  const finishStage: FinishStage = useCallback(
+    async (kind,stageId,key,complete) => {
       const socket = getSocket()
       if (!socket || !canUseChatSnapshot()) return
       setRespondingKey(key)
       setSendError(null)
       try {
+        followLatest(false)
         if (kind === "proposals") {
           await socket.command({
             type: "chat.respondMemoryProposals",
             chatId,
             proposalsId: stageId,
-            decision: "skipped",
+            decision: complete ? "reviewed" : "skipped",
           })
         } else if (kind === "transfer") {
           await socket.command({
             type: "chat.respondMemoryTransfer",
             chatId,
             transferId: stageId,
-            decision: "skipped",
+            decision: complete ? "handled" : "skipped",
           })
         } else {
           await socket.command({
             type: "chat.respondMemoryCheckup",
             chatId,
             checkupId: stageId,
-            decision: "skipped",
+            decision: complete ? "handled" : "skipped",
           })
         }
       } catch (error) {
@@ -1580,12 +1642,13 @@ export function ChatScreen({ route, navigation }: Props) {
         if (mountedRef.current) setRespondingKey(null)
       }
     },
-    [canUseChatSnapshot, chatId],
+    [canUseChatSnapshot, chatId, followLatest],
   )
 
   const beginScroll = useCallback(() => {
+    cancelScroll()
     positionRef.current = nextTranscriptPosition(positionRef.current, "begin", 0)
-  }, [])
+  }, [cancelScroll])
 
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>, phase: "scroll" | "end" = "scroll") => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent
@@ -1596,17 +1659,6 @@ export function ChatScreen({ route, navigation }: Props) {
   }, [])
 
   const endScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => handleScroll(event, "end"), [handleScroll])
-
-  const scrollToEndIfPinned = useCallback(() => {
-    const { atEnd, interacting } = positionRef.current
-    if (atEnd && !interacting) listRef.current?.scrollToEnd({ animated: false })
-  }, [])
-
-  const jumpToBottom = useCallback(() => {
-    positionRef.current = FOLLOWING_TRANSCRIPT
-    setAtEnd(true)
-    listRef.current?.scrollToEnd({ animated: true })
-  }, [])
 
   const queuedMessages = snapshot?.queuedMessages ?? []
   const restorePending = hasPendingQueuedRestore(draftState)
@@ -1625,7 +1677,7 @@ export function ChatScreen({ route, navigation }: Props) {
     : snapshot?.runtime.memoryDisabled
       ? "Memory off"
       : snapshot?.runtime.provider
-        ? String(snapshot.runtime.provider)
+        ? (mobileEngines[snapshot.runtime.provider as MobileEngine] ?? snapshot.runtime.provider)
         : "MemoSync"
 
   if (missing) {
@@ -1637,10 +1689,32 @@ export function ChatScreen({ route, navigation }: Props) {
     )
   }
 
-  return (
+  const reviewing = memoryGateState.hasOpenGate || pendingToolId !== null || !!recoveryId
+  const followUp = (
+    <Action
+      icon={followUpOpen ? "chevron-down" : "chatbubble-outline"}
+      label={
+        followUpOpen
+          ? recoveryId
+            ? "Hide message"
+            : "Hide follow-up"
+          : queuedMessages.length
+            ? `Queue (${queuedMessages.length})`
+            : recoveryId
+              ? "New message"
+              : "Follow up"
+      }
+      press={() => {
+        Keyboard.dismiss()
+        setFollowUpOpen((v) => !v)
+      }}
+    />
+  )
+
+  const chat = (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: colors.background }]}
-      behavior="padding"
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
       keyboardVerticalOffset={headerHeight}
     >
       {socketStatus !== "connected" ? (
@@ -1653,7 +1727,13 @@ export function ChatScreen({ route, navigation }: Props) {
         </View>
       ) : null}
 
-      <View style={styles.transcriptViewport}>
+      <View
+        style={styles.transcriptViewport}
+        onLayout={(event) => {
+          transcriptSize.current.viewport = event.nativeEvent.layout.height
+          scrollToEndIfPinned()
+        }}
+      >
         <FlatList
           ref={listRef}
           style={styles.transcriptList}
@@ -1666,10 +1746,20 @@ export function ChatScreen({ route, navigation }: Props) {
               memoryGateState={memoryGateState}
               interactionDisabled={!chatReady}
               respondingKey={respondingKey}
+              feedback={feedback}
+              historical={previousAudits.has(item._id)}
+              chatId={chatId}
+              active={active}
+              runtime={snapshot?.runtime}
+              sendFeedback={sendFeedback}
+              receipt={receipts.get(item._id)}
+              outcome={results.get(item._id)}
               onInlineInputFocusChange={handleInlineInputFocusChange}
               onRespondTool={respondTool}
-              onRespondMemoryPreview={respondMemoryPreview}
-              onSkipMemoryStage={skipMemoryStage}
+              finishStage={finishStage}
+              onRecoveryFocus={handleRecoveryFocus}
+              recoveryDraft={item._id === recoveryId ? recoveryDraft : undefined}
+              editor={editor}
             />
           )}
           contentContainerStyle={styles.transcriptContent}
@@ -1688,20 +1778,31 @@ export function ChatScreen({ route, navigation }: Props) {
                     onPress={() => void loadOlderHistory()}
                     style={({ pressed }) => [
                       styles.historyButton,
-                      { backgroundColor: colors.secondary, borderColor: colors.border, opacity: historyLoading || !chatReady ? 0.55 : pressed ? 0.82 : 1 },
+                      {
+                        backgroundColor: colors.secondary,
+                        borderColor: colors.border,
+                        opacity: historyLoading || !chatReady ? 0.55 : pressed ? 0.82 : 1,
+                      },
                     ]}
                   >
-                    {historyLoading ? <ActivityIndicator size="small" color={colors.mutedForeground} /> : null}
+                    {historyLoading ? (
+                      <ActivityIndicator size="small" color={colors.mutedForeground} />
+                    ) : null}
                     <Text style={[styles.historyButtonText, { color: colors.foreground }]}>
                       {historyLoading ? "Loading older messages" : "Load older messages"}
                     </Text>
                   </Pressable>
                 ) : null}
-                {historyError ? <Text style={[styles.historyError, { color: colors.destructive }]}>{historyError}</Text> : null}
+                {historyError ? (
+                  <Text style={[styles.historyError, { color: colors.destructive }]}>{historyError}</Text>
+                ) : null}
               </View>
             ) : null
           }
-          onContentSizeChange={scrollToEndIfPinned}
+          onContentSizeChange={(_, height) => {
+            transcriptSize.current.content = height
+            scrollToEndIfPinned()
+          }}
           onScrollBeginDrag={beginScroll}
           onScrollEndDrag={endScroll}
           onMomentumScrollBegin={beginScroll}
@@ -1710,12 +1811,26 @@ export function ChatScreen({ route, navigation }: Props) {
           scrollEventThrottle={16}
           ListFooterComponent={
             streamingText != null && streamingText.length > 0 ? (
-              <AssistantBlock text={streamingText} streaming />
+              <LiveCitation.Provider
+                value={
+                  chatReady && wireStatus === "running" && !snapshot?.runtime.memoryDisabled
+                    ? interruptAt
+                    : null
+                }
+              >
+                <AssistantBlock text={streamingText} streaming />
+              </LiveCitation.Provider>
             ) : active && !memoryGateState.hasOpenGate && pendingToolId === null ? (
               <View style={styles.thinkingRow}>
                 <ActivityIndicator size="small" color={colors.mutedIcon} />
                 <Text style={[styles.thinkingText, { color: colors.mutedForeground }]}>
-                  {status === "starting" ? "Starting…" : status === "previewing_memory" ? "Preparing…" : status === "waiting_for_user" ? "Waiting for input…" : "Working…"}
+                  {status === "starting"
+                    ? "Starting…"
+                    : status === "previewing_memory"
+                      ? "Preparing…"
+                      : status === "waiting_for_user"
+                        ? "Waiting for input…"
+                        : "Working…"}
                 </Text>
               </View>
             ) : null
@@ -1725,9 +1840,13 @@ export function ChatScreen({ route, navigation }: Props) {
               <View style={[styles.emptyIconWell, { backgroundColor: colors.secondary }]}>
                 <Ionicons name="chatbubble-ellipses-outline" size={22} color={colors.mutedIcon} />
               </View>
-              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>{snapshot ? "No messages yet" : "Loading transcript"}</Text>
+              <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
+                {snapshot ? "No messages yet" : "Loading transcript"}
+              </Text>
               <Text style={[styles.emptyBody, { color: colors.mutedForeground }]}>
-                {snapshot ? "Ask a question or give the agent its first task." : "Reading the conversation from your MemoSync host."}
+                {snapshot
+                  ? "Ask a question or give the agent its first task."
+                  : "Reading the conversation from your MemoSync host."}
               </Text>
             </View>
           }
@@ -1738,7 +1857,7 @@ export function ChatScreen({ route, navigation }: Props) {
             accessibilityRole="button"
             accessibilityLabel={sidebarUnread ? "Jump to new reply" : "Jump to bottom"}
             hitSlop={8}
-            onPress={jumpToBottom}
+            onPress={() => followLatest(true)}
             style={({ pressed }) => [
               styles.jumpToBottomButton,
               cardShadow(dark),
@@ -1757,14 +1876,74 @@ export function ChatScreen({ route, navigation }: Props) {
         ) : null}
       </View>
 
-      {!inlineInputFocused ? (
+      {reviewing && (!recoveryFocus || recoveryFocus === recovery?.interruptId) && !inlineInputFocused ? (
+        <View
+          style={{
+            paddingHorizontal: 16,
+            borderTopColor: colors.border,
+            borderTopWidth: StyleSheet.hairlineWidth,
+            backgroundColor: colors.card,
+            paddingBottom: followUpOpen ? 0 : Math.max(insets.bottom, 6),
+          }}
+        >
+          {sendError && !followUpOpen ? (
+            <Text style={[MOBILE_TYPOGRAPHY.label, { color: colors.destructive, paddingVertical: 6 }]}>
+              {sendError}
+            </Text>
+          ) : null}
+          {recovery && !followUpOpen ? (
+            <>
+              <RecoveryActions
+                key={recovery.interruptId}
+                entry={recovery}
+                chatId={chatId}
+                draft={recoveryDraft}
+                disabled={
+                  !chatReady ||
+                  active ||
+                  !snapshot?.runtime.sessionToken ||
+                  !!snapshot.runtime.memoryDisabled ||
+                  (!!recovery.turnSettings?.provider &&
+                    recovery.turnSettings.provider !== snapshot.runtime.provider)
+                }
+                send={sendFeedback}
+                onFocusChange={handleRecoveryFocus}
+              />
+              {!recoveryFocus && !recoveryDraft.busy ? (
+                <View style={{ flexDirection: "row" }}>{followUp}</View>
+              ) : null}
+            </>
+          ) : parked && !followUpOpen ? (
+            <WorkingMemoryActions
+              key={parked.previewId}
+              review={reviewFor(parked, memoryGateState)}
+              editor={editor}
+              supersededReason={null}
+              disabled={!chatReady}
+              respondingKey={respondingKey}
+              onRespond={respondMemoryPreview}
+              followUp={followUp}
+            />
+          ) : (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              {followUp}
+              {!followUpOpen && active ? (
+                <Action
+                  icon="stop"
+                  label="Stop"
+                  hint="Stop the running turn"
+                  disabled={!chatReady}
+                  press={interrupt}
+                />
+              ) : null}
+            </View>
+          )}
+        </View>
+      ) : null}
+      {(!reviewing || followUpOpen) && !inlineInputFocused && !recoveryFocus ? (
         <View style={[styles.composerRegion, { paddingBottom: Math.max(insets.bottom, spacing.sm) }]}>
           {queuedMessages.length > 0 ? (
-            <ScrollView
-              style={styles.queueScroll}
-              nestedScrollEnabled
-              keyboardShouldPersistTaps="handled"
-            >
+            <ScrollView style={styles.queueScroll} nestedScrollEnabled keyboardShouldPersistTaps="handled">
               <View style={styles.queueList}>
                 {queuedMessages.map((message) => {
                   const rejected = message.rejection === "stale_native_command"
@@ -1791,10 +1970,15 @@ export function ChatScreen({ route, navigation }: Props) {
                         color={rejected ? colors.destructive : colors.mutedIcon}
                       />
                       <Text
-                        style={[styles.queueText, { color: rejected ? colors.destructive : colors.mutedForeground }]}
+                        style={[
+                          styles.queueText,
+                          { color: rejected ? colors.destructive : colors.mutedForeground },
+                        ]}
                         numberOfLines={1}
                       >
-                        {rejected ? `Command expired: ${formatQueuedMessageSummary(message)}` : formatQueuedMessageSummary(message)}
+                        {rejected
+                          ? `Command expired: ${formatQueuedMessageSummary(message)}`
+                          : formatQueuedMessageSummary(message)}
                       </Text>
                       <View style={styles.queueActions}>
                         <Pressable
@@ -1804,7 +1988,12 @@ export function ChatScreen({ route, navigation }: Props) {
                           onPress={() => dequeue(message)}
                           hitSlop={10}
                         >
-                          <Text style={[styles.queueRemove, { color: colors.focus, opacity: primaryActionDisabled ? 0.45 : 1 }]}>
+                          <Text
+                            style={[
+                              styles.queueRemove,
+                              { color: colors.focus, opacity: primaryActionDisabled ? 0.45 : 1 },
+                            ]}
+                          >
                             {rejected ? "Restore" : "Remove"}
                           </Text>
                         </Pressable>
@@ -1816,7 +2005,12 @@ export function ChatScreen({ route, navigation }: Props) {
                             onPress={() => performDequeue(message, "remove")}
                             hitSlop={10}
                           >
-                            <Text style={[styles.queueRemove, { color: colors.mutedForeground, opacity: rowActionDisabled ? 0.45 : 1 }]}>
+                            <Text
+                              style={[
+                                styles.queueRemove,
+                                { color: colors.mutedForeground, opacity: rowActionDisabled ? 0.45 : 1 },
+                              ]}
+                            >
                               Dismiss
                             </Text>
                           </Pressable>
@@ -1830,7 +2024,12 @@ export function ChatScreen({ route, navigation }: Props) {
           ) : null}
 
           {parkedDraft ? (
-            <View style={[styles.restoredCommandBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <View
+              style={[
+                styles.restoredCommandBox,
+                { backgroundColor: colors.card, borderColor: colors.border },
+              ]}
+            >
               <Text style={[styles.restoredCommandTitle, { color: colors.foreground }]} numberOfLines={2}>
                 Restored {parkedKind}: {summarizeCommandForAlert(parkedDraft.content)}
               </Text>
@@ -1839,7 +2038,9 @@ export function ChatScreen({ route, navigation }: Props) {
                   accessibilityRole="button"
                   accessibilityLabel={`Replace draft with restored ${parkedKind}`}
                   onPress={() => {
-                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "replace"), { immediate: true })
+                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "replace"), {
+                      immediate: true,
+                    })
                   }}
                   hitSlop={8}
                 >
@@ -1851,7 +2052,9 @@ export function ChatScreen({ route, navigation }: Props) {
                   accessibilityRole="button"
                   accessibilityLabel="Keep my draft"
                   onPress={() => {
-                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "discard"), { immediate: true })
+                    commitDraftState((current) => resolveParkedDraft(current, parkedDraft, "discard"), {
+                      immediate: true,
+                    })
                   }}
                   hitSlop={8}
                 >
@@ -1862,7 +2065,9 @@ export function ChatScreen({ route, navigation }: Props) {
           ) : null}
 
           {reconcilingSend || (draftState.inFlightSend && !sending) ? (
-            <View style={[styles.reconcileBox, { backgroundColor: colors.sidebar, borderColor: colors.border }]}>
+            <View
+              style={[styles.reconcileBox, { backgroundColor: colors.sidebar, borderColor: colors.border }]}
+            >
               <ActivityIndicator size="small" color={colors.mutedIcon} />
               <Text style={[styles.reconcileText, { color: colors.mutedForeground }]}>
                 Checking whether your previous message was delivered…
@@ -1871,9 +2076,82 @@ export function ChatScreen({ route, navigation }: Props) {
           ) : null}
 
           {sendError ? (
-            <View style={[styles.sendErrorBox, { backgroundColor: colorWithAlpha(colors.destructive, 0.07), borderColor: colorWithAlpha(colors.destructive, 0.2) }]}>
+            <View
+              style={[
+                styles.sendErrorBox,
+                {
+                  backgroundColor: colorWithAlpha(colors.destructive, 0.07),
+                  borderColor: colorWithAlpha(colors.destructive, 0.2),
+                },
+              ]}
+            >
               <Ionicons name="warning-outline" size={15} color={colors.destructive} />
               <Text style={[styles.sendErrorText, { color: colors.destructive }]}>{sendError}</Text>
+            </View>
+          ) : null}
+
+          {retryNeedsChoice ? (
+            <Text style={[MOBILE_TYPOGRAPHY.label, { color: colors.mutedForeground }]}>
+              Confirm the engine or host settings before retrying.
+            </Text>
+          ) : null}
+          {engineUnavailable ? (
+            <Text style={{ color: colors.destructive }}>
+              This engine is no longer ready. Select another or use host settings.
+            </Text>
+          ) : null}
+          {choosing && canChoose ? (
+            <View
+              style={{
+                borderWidth: 1,
+                borderColor: colors.border,
+                borderRadius: 14,
+                backgroundColor: colors.card,
+                padding: 6,
+              }}
+            >
+              <ScrollView style={{ maxHeight: 212, flexGrow: 0 }} keyboardShouldPersistTaps="handled">
+                {([null, ...engines] as (MobileEngine | null)[]).map((engine) => {
+                  const selected = engine === (chosen ?? null)
+                  const label = engine ? mobileEngines[engine] : "Use host settings"
+                  return (
+                    <Pressable
+                      key={engine ?? "host"}
+                      accessibilityRole="radio"
+                      accessibilityLabel={label}
+                      accessibilityState={{ checked: selected }}
+                      onPress={() => {
+                        setChosen(engine)
+                        setChoosing(false)
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        minHeight: 46,
+                        gap: 10,
+                        borderRadius: 9,
+                        paddingHorizontal: 12,
+                        backgroundColor: pressed || selected ? colors.muted : "transparent",
+                      })}
+                    >
+                      <Ionicons
+                        name={engine ? "terminal-outline" : "desktop-outline"}
+                        size={17}
+                        color={colors.sectionTitle}
+                      />
+                      <Text
+                        style={[
+                          MOBILE_TYPOGRAPHY.footnote,
+                          { flex: 1, color: colors.foreground, fontWeight: selected ? "600" : "400" },
+                        ]}
+                      >
+                        {label}
+                      </Text>
+                      {selected ? <Ionicons name="checkmark" size={18} color={colors.foreground} /> : null}
+                    </Pressable>
+                  )
+                })}
+              </ScrollView>
             </View>
           ) : null}
 
@@ -1893,13 +2171,31 @@ export function ChatScreen({ route, navigation }: Props) {
             />
             <View style={styles.composerToolbar}>
               <ToolbarLabelButton
-                label={composerModeLabel}
-                icon={active ? composerIcon : snapshot?.runtime.memoryDisabled ? "sparkles-outline" : "chatbubble-outline"}
+                label={
+                  unlocked
+                    ? (explicitEngine ? mobileEngines[explicitEngine] : "Choose engine") +
+                      (snapshot?.runtime.memoryDisabled ? " · Memory off" : "")
+                    : composerModeLabel
+                }
+                icon={
+                  canChoose
+                    ? "terminal-outline"
+                    : active
+                      ? composerIcon
+                      : snapshot?.runtime.memoryDisabled
+                        ? "sparkles-outline"
+                        : "chatbubble-outline"
+                }
                 selected={active && sendPresentation.action === "steer"}
                 onPress={
                   active && sendPresentation.offersFollowUpChoice
                     ? () => setFollowUpBehavior((mode) => (mode === "queue" ? "steer" : "queue"))
-                    : undefined
+                    : canChoose
+                      ? () => {
+                          Keyboard.dismiss()
+                          setChoosing((value) => !value)
+                        }
+                      : undefined
                 }
               />
               <View style={styles.composerSpacer} />
@@ -1918,7 +2214,13 @@ export function ChatScreen({ route, navigation }: Props) {
                 accessibilityLabel={sendPresentation.label}
                 icon={composerIcon}
                 onPress={send}
-                disabled={!draft.trim() || !chatReady || Boolean(draftState.inFlightSend) || reconcilingSend}
+                disabled={
+                  engineBlocked ||
+                  !draft.trim() ||
+                  !chatReady ||
+                  Boolean(draftState.inFlightSend) ||
+                  reconcilingSend
+                }
                 loading={sending || Boolean(draftState.inFlightSend) || reconcilingSend}
                 size={38}
               />
@@ -1927,6 +2229,15 @@ export function ChatScreen({ route, navigation }: Props) {
         </View>
       ) : null}
     </KeyboardAvoidingView>
+  )
+
+  return (
+    <DeskContext.Provider value={desk}>
+      <CitationContext.Provider value={desk.citations}>
+        {chat}
+        <MemoryDesk />
+      </CitationContext.Provider>
+    </DeskContext.Provider>
   )
 }
 
@@ -2193,53 +2504,8 @@ const styles = StyleSheet.create({
     ...MOBILE_TYPOGRAPHY.footnote,
     flex: 1,
   },
-  memoryItemList: {
-    gap: spacing.xs,
-  },
-  memoryItemRow: {
-    borderRadius: radius.base,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    gap: 2,
-  },
-  memoryScopeBadge: {
-    ...MOBILE_TYPOGRAPHY.caption,
-    fontWeight: "700",
-    letterSpacing: 0.6,
-  },
-  memoryItemContent: {
-    ...MOBILE_TYPOGRAPHY.footnote,
-  },
-  memoryScanningCard: {
-    borderRadius: radius.xl,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.md,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.sm,
-  },
-  memoryScanningText: {
-    ...MOBILE_TYPOGRAPHY.footnote,
-    flex: 1,
-  },
   answerBody: {
     gap: spacing.md,
-  },
-  executionApprovalPrompt: {
-    ...MOBILE_TYPOGRAPHY.bodySmall,
-    fontWeight: "600",
-  },
-  executionArgsScroll: {
-    maxHeight: 220,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.base,
-  },
-  executionArgsText: {
-    ...MOBILE_TYPOGRAPHY.caption,
-    fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),
-    padding: spacing.md,
   },
   answerInput: {
     minHeight: 72,
