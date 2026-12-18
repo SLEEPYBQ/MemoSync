@@ -69,6 +69,41 @@ const REVISE_STATUS_WORDS = () => [t("memory:thinking"), t("memory:readingThePoo
 
 const DEFAULT_EXPECTED_USE = "Apply this memory while completing the task."
 
+/**
+ * Reconcile incoming server expected-use guidance against locally planned or
+ * revised rows. Stale re-renders carrying an already-seen server value never
+ * clobber local work, while a genuinely newer server value (e.g. a revision
+ * broadcast from another screen) supersedes local tokens and clears pending
+ * planning/failure state for that row.
+ */
+export function reconcileServerExpectedUses(input: {
+  uses: ExpectedMemoryUse[]
+  allowedIds: Pick<ReadonlySet<string>, "has">
+  authoritativeDecision: boolean
+  lastServerUses: Map<string, string>
+  planTokens: Map<string, number>
+}): { toApply: Array<{ id: string; text: string }>; supersededPlans: Set<string> } {
+  const toApply: Array<{ id: string; text: string }> = []
+  const supersededPlans = new Set<string>()
+  for (const use of input.uses) {
+    const trimmed = use.expectedUse.trim()
+    if (!input.allowedIds.has(use.id) || !trimmed) continue
+    if (input.authoritativeDecision) {
+      toApply.push({ id: use.id, text: trimmed })
+      continue
+    }
+    const serverChanged = input.lastServerUses.get(use.id) !== trimmed
+    input.lastServerUses.set(use.id, trimmed)
+    if (!serverChanged && input.planTokens.has(use.id)) continue
+    toApply.push({ id: use.id, text: trimmed })
+    if (serverChanged && input.planTokens.has(use.id)) {
+      input.planTokens.set(use.id, -1)
+      supersededPlans.add(use.id)
+    }
+  }
+  return { toApply, supersededPlans }
+}
+
 export function AutomaticMemoryReceipt({ message }: { message: MemoryPreviewHydratedMessage }) {
   useI18n()
   const ids = message.decisionSelectedIds ?? []
@@ -155,6 +190,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
   const suggestionsMergedRef = useRef(false)
   const nextPlanTokenRef = useRef(0)
   const planTokenByIdRef = useRef(new Map<string, number>())
+  const lastServerExpectedUsesRef = useRef(new Map<string, string>())
   const reviseGenerationRef = useRef(0)
 
   useEffect(() => {
@@ -167,6 +203,7 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
     setPoolExpanded(false)
     setFamiliarExpanded(false)
     planTokenByIdRef.current.clear()
+    lastServerExpectedUsesRef.current.clear()
     // A refreshed or replaced preview owns no in-flight revision reply.
     reviseGenerationRef.current += 1
     setRevising(false)
@@ -181,16 +218,23 @@ export function MemoryPreviewMessage({ message, onRespond, stale = false }: Prop
   useEffect(() => {
     const uses = message.decisionExpectedUses ?? message.expectedUses
     if (!uses?.length) return
+    const { toApply, supersededPlans } = reconcileServerExpectedUses({
+      uses,
+      allowedIds: memoriesById,
+      authoritativeDecision: Boolean(message.decisionExpectedUses),
+      lastServerUses: lastServerExpectedUsesRef.current,
+      planTokens: planTokenByIdRef.current,
+    })
+    if (!toApply.length) return
     setExpectedUsesById((current) => {
       const next = new Map(current)
-      for (const use of uses) {
-        // Guidance planned or revised client-side is newer than a refreshed
-        // snapshot; the decision receipt stays authoritative.
-        if (!message.decisionExpectedUses && planTokenByIdRef.current.has(use.id)) continue
-        if (memoriesById.has(use.id) && use.expectedUse.trim()) next.set(use.id, use.expectedUse.trim())
-      }
+      for (const { id, text } of toApply) next.set(id, text)
       return next
     })
+    if (supersededPlans.size) {
+      setPlanningIds((current) => new Set([...current].filter((id) => !supersededPlans.has(id))))
+      setFailedPlanningIds((current) => new Set([...current].filter((id) => !supersededPlans.has(id))))
+    }
   }, [message.decisionExpectedUses, message.expectedUses, memoriesById])
 
   // Seed / merge the suggestion pass exactly once. No pass on this turn →

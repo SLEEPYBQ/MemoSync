@@ -44,10 +44,18 @@ const analyzed = { ...base, id: "analyzed", previewId: "preview-analyzed",
 const revise = { ...base, id: "revise", previewId: "preview-revise" } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
 const previewResponds: unknown[][] = []
 declare global {
-  interface Window { previewResponds: unknown[][] }
+  interface Window {
+    previewResponds: unknown[][]
+    pushReviseUses?: (expectedUses: Array<{ id: string; expectedUse: string }>) => void
+  }
 }
 window.previewResponds = previewResponds
 const analysis = new URLSearchParams(window.location.search).has("analysis")
+function ReviseFixture() {
+  const [message, setMessage] = useState(revise)
+  window.pushReviseUses = (expectedUses) => setMessage(current => ({ ...current, expectedUses }))
+  return <MemoryPreviewMessage message={message} onRespond={(...args) => { window.previewResponds.push(args) }} />
+}
 function SettingsFixture() {
   const [settings, setSettings] = useState({
     memory: { enabled: true, learn: true, control: "review" },
@@ -81,7 +89,7 @@ createRoot(document.getElementById("root")!).render(
           <MemoryPreviewMessage message={analyzed} onRespond={() => {}} />
         </TranscriptRenderOptionsProvider></section>
         <section id="revise"><TranscriptRenderOptionsProvider value={{}}>
-          <MemoryPreviewMessage message={revise} onRespond={() => {}} />
+          <ReviseFixture />
         </TranscriptRenderOptionsProvider></section>
         </> : null}
         <section id="settings"><SettingsFixture /></section>

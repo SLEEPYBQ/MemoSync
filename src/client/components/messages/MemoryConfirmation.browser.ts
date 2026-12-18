@@ -127,6 +127,32 @@ test("a revise reply refreshes expected uses for kept and re-added rows without 
   await revise.getByText("Refined the synthetic set again.").waitFor()
   expect(await revise.getByText("REVISED AGAIN M-01").count()).toBe(1)
   expect(await revise.getByText("REVISED USE M-01").count()).toBe(0)
+  // A stale re-render carrying the original server guidance does not clobber local revision.
+  await page.evaluate(() => window.pushReviseUses?.([
+    { id: "M-01", expectedUse: "Apply M-01 to this synthetic task." },
+    { id: "M-02", expectedUse: "Apply M-02 to this synthetic task." },
+    { id: "M-03", expectedUse: "Apply M-03 to this synthetic task." },
+  ]))
+  expect(await revise.getByText("REVISED AGAIN M-01").count()).toBe(1)
+  // A genuinely newer server broadcast (e.g. revision from another screen) supersedes the local token.
+  await page.evaluate(() => window.pushReviseUses?.([
+    { id: "M-01", expectedUse: "FROM OTHER SCREEN M-01" },
+    { id: "M-02", expectedUse: "REVISED USE M-02" },
+    { id: "M-03", expectedUse: "REVISED USE M-03" },
+  ]))
+  await revise.getByText("FROM OTHER SCREEN M-01").waitFor()
+  expect(await revise.getByText("REVISED AGAIN M-01").count()).toBe(0)
+  await revise.getByRole("button", { name: "Start (3 injected)" }).click()
+  expect(await page.evaluate(() => window.previewResponds.at(-1))).toEqual([
+    "preview-revise",
+    "go_on",
+    ["M-01", "M-02", "M-03"],
+    [
+      { id: "M-01", expectedUse: "FROM OTHER SCREEN M-01" },
+      { id: "M-02", expectedUse: "REVISED USE M-02" },
+      { id: "M-03", expectedUse: "REVISED USE M-03" },
+    ],
+  ])
   expect(planCalls).toBe(0)
   await page.close()
 })
