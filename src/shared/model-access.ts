@@ -113,12 +113,32 @@ export type EngineAccess =
   | { mode: "account" }
   | { mode: "connection"; connectionId: string; defaultModel?: string }
 
+/** The separate model a local ACP engine may send memory analysis to. Set only by an
+ * explicit user choice; the protocol and base URL pin the consent so a later endpoint
+ * change can't silently retarget it. */
+export interface MemoryAnalysisTarget {
+  connectionId: string
+  model: string
+  protocol: "openai-chat" | "openai-responses"
+  baseUrl: string
+}
+
 export interface EngineSetup {
   access: EngineAccess
   /** Explicit executable path; null/undefined = discover automatically. */
   executablePath?: string | null
   /** Local ACP engines (devin, omp) run only after an explicit opt-in; never persisted implicitly. */
   localAcpEnabled?: boolean
+  /** Local ACP engines only: the isolated, tool-free analysis model the user opted in to. */
+  memoryAnalysis?: MemoryAnalysisTarget
+}
+
+/** Validates a proposed isolated-analysis target against the saved connection.
+ * Shared by the Settings UI (to offer choices) and the service (to authorize them). */
+export function memoryAnalysisTarget(connection: ApiConnection, model: string): MemoryAnalysisTarget | undefined {
+  const endpoint = compatibleEndpointForEngine("pi", connection)
+  if (!endpoint || endpoint.protocol === "anthropic-messages" || !connection.models.some(item => item.id === model)) return
+  return { connectionId: connection.id, model, protocol: endpoint.protocol, baseUrl: endpoint.baseUrl }
 }
 
 export type ExecutableState = "ready" | "missing" | "broken" | "incompatible" | "not-needed"

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { processTranscriptMessages } from "./parseTranscript"
+import { hasOpenMemoryPreparationStep } from "./memoryPreparation"
 
 test("retained Stop text hydrates immediately before the interruption in the transcript", () => {
   const messages = processTranscriptMessages([
@@ -584,5 +585,23 @@ describe("getLatestToolIds", () => {
       ExitPlanMode: null,
       TodoWrite: null,
     })
+  })
+
+  test("a failed decision settles a pending preparation card instead of leaving it running", () => {
+    const proposals = processTranscriptMessages([
+      entry({ kind: "memory_proposals", proposalsId: "p-1", turn: 1, pending: true, candidates: [] }),
+      entry({ kind: "memory_proposals_decision", proposalsId: "p-1", decision: "failed" }),
+    ])
+    expect(proposals[0]).toMatchObject({ kind: "memory_proposals", decision: "failed", pending: false })
+    expect(hasOpenMemoryPreparationStep(proposals)).toBe(false)
+
+    // A Transfer search that was already visible settles the same way: the
+    // shell never remains a permanent scanning skeleton.
+    const transfers = processTranscriptMessages([
+      entry({ kind: "memory_transfer", transferId: "t-1", turn: 1, pending: true, suggestions: [] }),
+      entry({ kind: "memory_transfer_decision", transferId: "t-1", decision: "failed" }),
+    ])
+    expect(transfers[0]).toMatchObject({ kind: "memory_transfer", decision: "failed", pending: false })
+    expect(hasOpenMemoryPreparationStep(transfers)).toBe(false)
   })
 })

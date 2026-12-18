@@ -6,7 +6,26 @@ import * as executables from "./model-access/executables"
 import { ModelAccessService } from "./model-access/service"
 import { fakeExecutableResolver } from "./model-access/test-fixtures"
 import * as processUtils from "./process-utils"
-import { startMemoSyncServer } from "./server"
+import { createAuditAdmission, startMemoSyncServer } from "./server"
+import { AGENT_PROVIDERS, isLocalAcpProvider } from '../shared/types'
+
+test.each([...AGENT_PROVIDERS])('%s admits audit actions only for the visible pool and a current analysis grant', provider => {
+  let granted = false
+  const admit = createAuditAdmission({
+    store: {getChat: id => id === 'chat' ? { provider } : null},
+    hasAnalysisGrant: engine => engine === provider && granted,
+    isMemoryVisible: (chat, id) => chat === 'chat' && id === 'M-1',
+  })!
+  const input = {chatId:'chat',memoryId:'M-1'}
+  expect(admit({...input,chatId:'closed'})).toContain('not an active chat')
+  if (isLocalAcpProvider(provider)) expect(admit(input)).toContain('Enable memory analysis')
+  else expect(admit(input)).toBeNull()
+  granted = true
+  expect(admit(input)).toBeNull()
+  expect(admit({...input,memoryId:'M-2'})).toContain('Visible Memory Pool')
+  granted = false
+  if (isLocalAcpProvider(provider)) expect(admit(input)).not.toBeNull()
+})
 
 test("server awaits login-shell PATH before its first executable resolution and snapshot", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "ma-shell-ready-"))

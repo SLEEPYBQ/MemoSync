@@ -147,6 +147,29 @@ test('native session rules must be confirmed before policy application and promp
   expect(rejected.notices.values.some(n => n.path?.endsWith('/prompt_async'))).toBe(false)
 })
 
+test('OpenCode rechecks the exact session before acknowledging a repeated policy', async () => {
+  const f = lifecycleFixture(), applied: string[] = []
+  const args = { executionPolicy: { engine: 'opencode', permission: 'ask' } as const, onExecutionPolicyApplied: async (id?: string) => { applied.push(id!) } }
+  for (const sessionToken of [undefined, 'ses_created', 'ses_other']) {
+    const turn = await f.start({ ...args, sessionToken })
+    const { done } = collectTurn(turn)
+    await f.post('/test/events', [{ type: 'session.idle', properties: { sessionID: sessionToken ?? 'ses_created' } }])
+    await done
+  }
+  expect(applied).toEqual(['ses_created', 'ses_created', 'ses_other'])
+  expect(f.notices.values.filter(n => n.method === 'PATCH').map(n => n.path)).toEqual(['/session/ses_created', '/session/ses_other'])
+  expect(f.notices.values.filter(n => n.method === 'GET' && n.path === '/session/ses_created')).toHaveLength(2)
+})
+
+test('OpenCode never acknowledges conflicting permission rules despite a matching last rule', async () => {
+  const f = lifecycleFixture()
+  f.runtime.env.FAKE_OC_MIXED_RULES = '1'
+  let applied = false
+  await expect(f.start({ executionPolicy: { engine: 'opencode', permission: 'deny' }, onExecutionPolicyApplied: async () => { applied = true } })).rejects.toThrow('did not confirm')
+  expect(applied).toBe(false)
+  expect(f.notices.values.some(n => n.path?.endsWith('/prompt_async'))).toBe(false)
+})
+
 test('cancellation stops a native plugin startup while the first event stream is still pending', async () => {
   const f = lifecycleFixture(), controller = new AbortController()
   f.runtime.env.FAKE_OC_HOLD_EVENTS = '1'
@@ -440,3 +463,43 @@ test('branch gate validates actual project paths, including siblings and symlink
   expect(isOpencodeBranchRead('glob', { pattern: '../outside.txt', path: project }, project)).toBe(false)
   expect(isOpencodeBranchRead('bash', { command: 'pwd' }, project)).toBe(false)
 })
+
+test.each(['error', 'ok'])('OpenCode prompt_async %s wins over an early user echo and idle', async outcome => {
+  const f = lifecycleFixture()
+  f.runtime.env.FAKE_OC_HOLD_PROMPT = '1'
+  let acks = 0
+  const turn = await f.start({ memoryContext: 'SYNTHETIC_BODY', prepareContext: () => ({ text: 'CTX-MARKER', accepted: () => { acks++ } }) })
+  const { events, done } = collectTurn(turn)
+  const request = await f.notices.waitFor(n => n.path?.endsWith('/prompt_async') === true)
+  expect(f.notices.values.some(n => n.path?.endsWith('/message') && n.method === 'POST' && JSON.stringify(n.body).includes('CTX-MARKER'))).toBe(true)
+  const id = (request.body as { messageID: string }).messageID
+  expect(JSON.stringify(request.body)).toContain('SYNTHETIC_BODY')
+  await f.post('/test/events', [
+    { type: 'message.updated', properties: { info: { id, sessionID: 'ses_created', role: 'user', time: { created: 1 } } } },
+    ...marker('early-output'),
+    { type: 'session.idle', properties: { sessionID: 'ses_created' } },
+  ])
+  await events.waitFor(event => event.delta === 'early-output')
+  expect(acks).toBe(0)
+  expect(events.values.some(event => event.entry?.kind === 'result')).toBe(false)
+  await f.post('/test/dispatch', outcome)
+  await done
+  expect(events.values.at(-1)?.entry).toMatchObject({ kind: 'result', subtype: outcome === 'error' ? 'error' : 'success', isError: outcome === 'error' })
+  expect(acks).toBe(outcome === 'error' ? 0 : 1)
+}, 10_000)
+
+test('OpenCode acknowledges a successful dispatch before session idle only once', async () => {
+  const f = lifecycleFixture()
+  let acks = 0
+  let acknowledge!: () => void
+  const received = new Promise<void>((resolve) => { acknowledge = resolve })
+  const turn = await f.start({ prepareContext: () => ({ text: 'CTX-MARKER', accepted: () => { acks += 1; acknowledge() } }) })
+  const collected = collectTurn(turn)
+  await f.notices.waitFor(n => n.path?.endsWith('/prompt_async') === true)
+  await received
+  expect(acks).toBe(1)
+  await f.post('/test/events', [{ type: 'session.idle', properties: { sessionID: 'ses_created' } }])
+  await collected.done
+  expect(collected.events.values.at(-1)?.entry).toMatchObject({ kind: 'result' })
+  expect(acks).toBe(1)
+}, 10_000)

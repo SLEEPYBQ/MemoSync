@@ -320,6 +320,8 @@ export function processTranscriptMessages(entries: TranscriptEntry[]): HydratedT
           selectionErrorUiText: relevance?.revision === refreshVersion ? relevance.errorUiText : undefined,
           relevancePending: update?.relevancePending ?? entry.relevancePending,
           attentionIds: update?.attentionIds ?? entry.attentionIds,
+          reviewOnly: update?.reviewOnly ?? entry.reviewOnly,
+          analysisModel: update?.analysisModel ?? entry.analysisModel,
           refreshing: previewRefreshing.has(entry.previewId),
           refreshVersion,
           turn: entry.turn,
@@ -340,7 +342,7 @@ export function processTranscriptMessages(entries: TranscriptEntry[]): HydratedT
           proposalsId: entry.proposalsId,
           openingReviewId: entry.openingReviewId,
           candidates,
-          pending: entry.pending && !proposalsResults.has(entry.proposalsId),
+          pending: entry.pending && !proposalsResults.has(entry.proposalsId) && !proposalsDecisions.has(entry.proposalsId),
           turn: entry.turn,
           decision: proposalsDecisions.get(entry.proposalsId),
         })

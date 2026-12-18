@@ -1348,9 +1348,10 @@ export class CodexAppServerManager {
       discover: () => discoverCodexCommands((method, params) => this.sendRequest(context, method, params), context.cwd, version),
       onChanged(listener) { listeners.add(listener); return () => listeners.delete(listener) },
       compactSource: { api: 'thread/compact/start + compaction boundary + matching turn/completed', version, evidence: 'public-api' },
-      // Versioned API evidence: the research baseline and installed alpha.6 loopback compact probe.
+      // Versioned API evidence: the research baseline, the installed alpha.6 loopback
+      // compact probe, and the offline compact verification against codex-cli 0.177.3.
       // Injection or a similar version alone is not evidence of the compact completion boundary.
-      compact: /(?:^|\s)0\.166\.0-alpha\.(?:5\.1|6)(?:$|\s)/.test(version) ? async signal => {
+      compact: /(?:^|\s)(?:0\.166\.0-alpha\.(?:5\.1|6)|0\.177\.3)(?:$|\s)/.test(version) ? async signal => {
         signal.throwIfAborted()
         if (context.pendingTurn || context.contextAppend || context.compactControl) throw new Error('Codex session is busy')
         let resolve!: () => void, reject!: (error: Error) => void

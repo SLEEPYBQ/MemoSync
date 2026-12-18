@@ -724,3 +724,69 @@ test('memory forks pin effective metadata and system prompt, and refresh their t
     expect(await session.agent.beforeToolCall({ toolCall: { name: 'read' }, args: {} })).toMatchObject({ block: true, reason: 'zero reads left' })
   } finally { manager.dispose() }
 })
+
+describe("Pi context delivery acknowledgement", () => {
+  function ingressSession() {
+    const session = fakeSession() as any
+    session.sessionId = 'pi-ingress-session'
+    session.sendCustomMessage = async () => {}
+    session.resourceLoader = { reload: async () => {}, getSkills: () => ({ skills: [] }) }
+    session.promptTemplates = []
+    let listener: ((event: any) => void) | undefined
+    session.subscribe = (cb: any) => { listener = cb; return () => { listener = undefined } }
+    return { session, emit: (event: any) => listener?.(event) }
+  }
+  const ingressArgs = (accepted: () => void) => ({
+    ...startupArgs,
+    prepareContext: () => ({ text: 'CTX', accepted }),
+  })
+
+  test("receipt fires once on the user message_start — never on metadata send, assistant echo, or prompt resolution", async () => {
+    const { session, emit } = ingressSession()
+    const promptGate = deferred()
+    session.prompt = async () => { session.calls.prompts += 1; session.isStreaming = true; await promptGate.promise; session.isStreaming = false }
+    const sdk = fakeSdk({ create: async () => session })
+    const manager = new PiAgentManager({ loadSdk: async () => sdk as never, loadModels: async () => [] })
+    let accepted = 0
+    const turn = await manager.startTurn(ingressArgs(() => { accepted += 1 }))
+    try {
+      expect(session.calls.prompts).toBe(1)
+      expect(accepted).toBe(0)                                    // metadata + dispatch are not ingress
+      emit({ type: 'message_start', message: { role: 'assistant' } })
+      expect(accepted).toBe(0)
+      emit({ type: 'message_start', message: { role: 'user' } })
+      expect(accepted).toBe(1)
+      emit({ type: 'message_start', message: { role: 'user' } })
+      expect(accepted).toBe(1)
+      promptGate.resolve()
+      await collectEvents(turn.stream)
+      expect(accepted).toBe(1)                                    // prompt-resolution fallback must not double-fire
+      expect(turn.provider).toBe('pi')
+    } finally { manager.dispose() }
+  })
+
+  test("rejected prompt never acknowledges", async () => {
+    const { session } = ingressSession()
+    session.prompt = async () => { throw new Error('prompt failed') }
+    const sdk = fakeSdk({ create: async () => session })
+    const manager = new PiAgentManager({ loadSdk: async () => sdk as never, loadModels: async () => [] })
+    let accepted = 0
+    const turn = await manager.startTurn(ingressArgs(() => { accepted += 1 }))
+    try {
+      const events = await collectEvents(turn.stream)
+      expect(accepted).toBe(0)
+      expect(events.at(-1)?.entry).toMatchObject({ kind: 'result', isError: true })
+    } finally { manager.dispose() }
+  })
+
+  test("missing connection with a coordinator prepareContext throws instead of a synthetic failed turn", async () => {
+    const manager = new PiAgentManager({ loadSdk: async () => fakeSdk() as never, loadModels: async () => [] })
+    try {
+      await expect(manager.startTurn({ ...ingressArgs(() => {}), connection: undefined } as never)).rejects.toThrow(MISSING_PI_CONNECTION_MESSAGE)
+      // Without prepareContext the legacy synthetic failed turn is kept.
+      const turn = await manager.startTurn({ ...startupArgs, connection: undefined } as never)
+      const events = await collectEvents(turn.stream)
+      expect(events.at(-1)?.entry).toMatchObject({ kind: 'result', isError: true })
+    } finally { manager.dispose() }
+  })
+})

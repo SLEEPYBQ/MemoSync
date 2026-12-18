@@ -26,6 +26,10 @@ export function engineProblemMessage(status: EngineStatus) {
   if (status.accountIsolated) return t("modelAccess:accountIsolated")
   if (status.problem === "executable-incompatible" && status.executable?.belowMinimum) return t("modelAccess:executableTooOld")
   if (status.engine === "pi" && status.problem === "executable-incompatible") return t("modelAccess:piVersionUnsupported")
+  // 2.x without a verified server adapter: not a version floor, point the user
+  // at a known-good executable instead.
+  if (status.engine === "opencode" && status.problem === "executable-incompatible" && !status.executable?.belowMinimum)
+    return t("modelAccess:opencodeVersionSelect")
   if (status.engine === "antigravity" && status.problem === "account-config-invalid") return t("modelAccess:antigravityAccountInvalid")
   const messages = {
     "executable-missing": "modelAccess:executableMissing",

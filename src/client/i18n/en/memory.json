@@ -235,6 +235,7 @@
   "workingMemoryAdjustedResumed": "working memory adjusted; resumed",
   "correctionSentResumed": "correction sent; resumed",
   "resumeFailed": "resume failed",
+  "interruptFailed": "Could not interrupt this turn",
   "interruptedOver": "Interrupted over",
   "oneRunEnforceApplied": "; one-run enforce applied",
   "youStoppedThisTurnOver": "You stopped this turn over",
@@ -555,5 +556,7 @@
   "teamShareDetailHint": "Only the one-line rule is shared. The detailed form will be removed from this memory.",
   "archiveValue0": "Archive {{v0}}",
   "teamShareSaveFirst": "Save your changes before sharing.",
-  "saveExpiryBeforeScopeOrSensitivity": "Save the expiry change before moving this memory or changing its sensitivity."
+  "saveExpiryBeforeScopeOrSensitivity": "Save the expiry change before moving this memory or changing its sensitivity.",
+  "manualSelectionOnly": "Manual selection only. Choose a memory analysis model in Providers for suggestions and audits.",
+  "analyzedByModel": "Suggestions and audits by {{v0}}"
 }

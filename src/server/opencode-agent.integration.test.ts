@@ -9,6 +9,8 @@ import { createMemoryBranch } from './memory/branch-runtime'
 import { ModelAccessService } from './model-access/service'
 import { resolveEngineRuntime, type EngineRuntime } from './model-access/runtime'
 import { createOpencodeFakeModel } from './fixtures/opencode-fake-model'
+import { installedVersion, proveNativeMemoryDelivery } from './fixtures/native-memory-delivery'
+import { createNativeModelCaller } from './memory/native-refinement-runtime'
 import type { HarnessEvent, HarnessTurn } from './harness-types'
 
 const binary = process.env.MEMOSYNC_OPENCODE_TEST_BIN
@@ -49,11 +51,12 @@ integration('OpenCode real-binary backend with scripted local model', () => {
     writeFileSync(join(hostConfig, 'opencode.json'), '{ "invalid-option": true }')
     fake = createOpencodeFakeModel(project)
     const credentials = new Map<string, string>()
+    const version = await installedVersion(binary!, { HOME: root, PATH: process.env.PATH, OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1' })
     const service = await new ModelAccessService({ keyring: testKeyring, dataDir: join(root, 'memosync'),
       env: { HOME: root, PATH: process.env.PATH, XDG_CONFIG_HOME: join(root, 'host-config'), MEMOSYNC_ISOLATE_CLI: '1' },
       readLegacyPi: async () => null,
       credentials: { get: async id => credentials.get(id), set: async (id, value) => { if (value) credentials.set(id, value); else credentials.delete(id) } },
-      resolveExecutable: async engine => engine === 'opencode' ? { state: 'ready', path: binary!, version: '1.19.5' } : { state: 'missing' },
+      resolveExecutable: async engine => engine === 'opencode' ? { state: 'ready', path: binary!, version } : { state: 'missing' },
     }).initialize()
     const connection = await service.saveConnection({ name: 'Fake', endpoints: [{ protocol: 'openai-chat', baseUrl: fake.baseUrl }], models: [{ id: 'vendor/m', contextWindow: 100_000, maxOutputTokens: 4000 }], apiKey: 'fake-integration-key' })
     runtime = await resolveEngineRuntime({ engine: 'opencode', connectionId: connection.id, service })
@@ -80,8 +83,10 @@ integration('OpenCode real-binary backend with scripted local model', () => {
     const found = await native.discover()
     expect(found.commands.status).toBe('ready')
     expect(found.commands.items.some(c => c.name === 'fixture')).toBe(true)
-    const command = await collect(await start('/fixture local-arguments', { sessionToken }))
+    let receipts = 0
+    const command = await collect(await start('/fixture local-arguments', { sessionToken, prepareContext: () => ({ text: 'SYNTHETIC_COMMAND_CONTEXT', accepted() { receipts++ } }) }))
     expect(entries(command).at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
+    expect(receipts).toBe(1)
     const beforeCompact = fake.requests.length
     await native.compact!(AbortSignal.timeout(15_000))
     expect(fake.requests.length).toBeGreaterThan(beforeCompact)
@@ -91,6 +96,11 @@ integration('OpenCode real-binary backend with scripted local model', () => {
     const after = await collect(await start('TURN_SECOND', { sessionToken }))
     expect(entries(after).at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
     expect(JSON.stringify(fake.requests.slice(afterCompact).map(r => r.body.messages))).toContain('CURRENT_HOST_AND_MEMORY_CONTEXT')
+    if (runtime.executable.version === '2.5.1') {
+      // Only the 2.5.1 transport verifies the completed compaction item readback.
+      fake.invalidSummary = true
+      await expect(native.compact!(AbortSignal.timeout(15_000))).rejects.toThrow('compaction')
+    }
   }, 30_000)
 
   test('streams text, memory and read calls; changing memory preserves the system and native history', async () => {
@@ -157,6 +167,18 @@ integration('OpenCode real-binary backend with scripted local model', () => {
     processId('main')
     expect(token(resumed)).toBe(token(events))
     expect(entries(resumed).at(-1)).toMatchObject({ subtype: 'success' })
+    if (runtime.executable.version === '2.5.1') {
+      // A rejected 2.5.1 command cannot leave its synthetic memory in the next turn.
+      let receipts = 0
+      const bad = await collect(await start('/does-not-exist-memosync', { sessionToken: token(resumed), memoryContext: 'SYNTHETIC_REJECTED_CONTEXT', prepareContext: () => ({ text: 'SYNTHETIC_REJECTED_MANIFEST', accepted() { receipts++ } }) }))
+      expect(entries(bad).at(-1)).toMatchObject({ isError: true })
+      expect(receipts).toBe(0)
+      const before = fake.requests.length
+      const later = await collect(await start('TURN_SECOND', { sessionToken: token(resumed) }))
+      expect(entries(later).at(-1)).toMatchObject({ subtype: 'success' })
+      expect(fake.requests.length).toBeGreaterThan(before)
+      expect(JSON.stringify(fake.requests.slice(before).map(r => r.body))).not.toContain('SYNTHETIC_REJECTED_')
+    }
   }, 35_000)
 
   test('model errors reach the transcript without private response headers', async () => {
@@ -232,4 +254,51 @@ integration('OpenCode real-binary backend with scripted local model', () => {
       expect(response.error).toBeDefined()
     } finally { await branch.dispose() }
   }, 60_000)
+
+  test('permission changes respect native replacement or append-only semantics on the same session', async () => {
+    const policy = { engine: 'opencode', permission: 'deny' } as const
+    const first = await collect(await start('TURN_SECOND', { executionPolicy: policy }))
+    expect(entries(first).at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
+    const sessionToken = token(first)
+    if (runtime.executable.version === '2.5.1') {
+      // The 2.5.1 session PATCH replaces; policy switches succeed on the same session.
+      let applied = false
+      const next = await collect(await start('TURN_SECOND', { sessionToken, executionPolicy: { engine: 'opencode', permission: 'allow' }, onExecutionPolicyApplied: async () => { applied = true } }))
+      expect(entries(next).at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
+      expect(applied).toBe(true)
+      expect(token(next)).toBe(sessionToken)
+      const { data } = await processId('main').client.session.get({ sessionID: sessionToken })
+      expect(data.permissions).toEqual([{ action: '*', resource: '*', effect: 'allow' }])
+      const restricted = await collect(await start('TURN_SECOND', { sessionToken, executionPolicy: policy }))
+      expect(token(restricted)).toBe(sessionToken)
+      expect(entries(restricted).at(-1)).toMatchObject({ subtype: 'success' })
+      const readback = await processId('main').client.session.get({ sessionID: sessionToken })
+      expect(readback.data.permissions).toEqual([{ action: '*', resource: '*', effect: 'deny' }])
+      return
+    }
+    const before = fake.requests.length
+    let applied = false
+    await expect(start('MUST_NOT_DISPATCH', { sessionToken, executionPolicy: { engine: 'opencode', permission: 'allow' }, onExecutionPolicyApplied: async () => { applied = true } })).rejects.toThrow('did not confirm')
+    expect(applied).toBe(false)
+    expect(fake.requests.length).toBe(before)
+    const { client } = processId('main')
+    const { data } = await client.session.get({ sessionID: sessionToken })
+    expect(data.permission).toEqual([{ permission: '*', pattern: '*', action: 'deny' }])
+    const next = await collect(await start('TURN_SECOND', { sessionToken, executionPolicy: policy }))
+    expect(entries(next).at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
+    expect(token(next)).toBe(sessionToken)
+  }, 30_000)
+
+  test('ephemeral native refinement runs in a private session without tools', async () => {
+    const invoke = createNativeModelCaller({ resolve: async () => runtime })
+    const result = await invoke({ model: { provider: 'opencode', model: runtime.model, connectionId: runtime.connectionId }, system: 'SYNTHETIC_REFINEMENT_556', user: 'SYNTHETIC_RETURN_JSON', signal: AbortSignal.timeout(15_000) })
+    expect(result.value).toEqual({ codeword: 'pelican' })
+    const main = fake.requests.filter(r => JSON.stringify(r.body.messages).includes('SYNTHETIC_RETURN_JSON'))
+    expect(main.length).toBeGreaterThan(0)
+    expect(main.every(r => !r.body.tools?.length && JSON.stringify(r.body.messages).includes('SYNTHETIC_REFINEMENT_556'))).toBe(true)
+  }, 30_000)
+
+  test('native OpenCode receives one copy of the admitted memory per turn', async () => {
+    await proveNativeMemoryDelivery(root, runtime, () => fake.requests.map(r => r.body))
+  }, 50_000)
 })

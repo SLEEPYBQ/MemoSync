@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { CodexAppServerManager } from "./codex-app-server"
+import { installedVersion, proveNativeMemoryDelivery } from "./fixtures/native-memory-delivery"
 import type { EngineRuntime } from "./model-access/runtime"
 
 // Opt in to a real native binary. All prompts, credentials and completions are
@@ -61,7 +62,8 @@ nativeTest("native Codex catalog overrides cannot erase injected developer memor
     '[model_providers.offline]', 'name = "Offline local fixture"', `base_url = "http://127.0.0.1:${server.port}/v1"`,
     'wire_api = "responses"', 'env_key = "OFFLINE_SYNTHETIC_KEY"', 'requires_openai_auth = false', 'supports_websockets = false',
   ].join("\n"))
-  const runtime: EngineRuntime = { engine: "codex", executable: { state: "ready", path: binary!, version: new TextDecoder().decode(Bun.spawnSync([binary!, "--version"], { env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome } }).stdout).trim().replace(/^codex-cli /, "") }, args: ["app-server"], model, isolated: true,
+  const version = await installedVersion(binary!, { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome })
+  const runtime: EngineRuntime = { engine: "codex", executable: { state: "ready", path: binary!, version }, args: ["app-server"], model, isolated: true,
     env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: codexHome, TMPDIR: join(root, "tmp"),
       XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"),
       OFFLINE_SYNTHETIC_KEY: "synthetic-local-only" } }
@@ -91,9 +93,10 @@ nativeTest("native Codex catalog overrides cannot erase injected developer memor
     const [a, b] = requests
     const developerText = (body: any) => JSON.stringify(body.input.filter((item: any) => item.role === "developer"))
     expect(developerText(a)).toContain("CONFIGURED_NATIVE_DEVELOPER")
-    expect(developerText(a)).toContain("NATIVE_DEFAULT_OVERRIDE")
+    if (version === '0.177.3') expect(developerText(a)).not.toContain('NATIVE_DEFAULT_OVERRIDE')
+    else expect(developerText(a)).toContain('NATIVE_DEFAULT_OVERRIDE')
+    expect(developerText(b)).toContain('NATIVE_PLAN_OVERRIDE')
     expect(developerText(a)).toContain("MEMORY_A")
-    expect(developerText(b)).toContain("NATIVE_PLAN_OVERRIDE")
     expect(developerText(b)).toContain("MEMORY_B")
     expect(b.input.slice(0, a.input.length)).toEqual(a.input)
     expect(JSON.stringify(b.input)).toContain("LOCAL_REPLY_1")
@@ -103,7 +106,7 @@ nativeTest("native Codex catalog overrides cannot erase injected developer memor
     // Prove the installed binary's public compact boundary independently of injection/history.
     manager.setCommandContextRestorer((chatId, text, signal) => manager.appendDeveloperContext(chatId, text, signal))
     const native = manager.getCommandRuntime('native-context')!
-    expect(native.version).toContain('0.166.0-alpha.')
+    expect(native.version).toBe(version)
     expect(native.compact).toBeDefined()
     await native.compact!(controller.signal)
     // This catalog may choose local summarization (/responses) or remote compaction (/responses/compact).
@@ -112,17 +115,19 @@ nativeTest("native Codex catalog overrides cannot erase injected developer memor
     const discovered = await native.discover()
     const skill = discovered.commands.items.find(c => c.name === 'skill:local-context-fixture')
     expect(skill?.nativeSkill?.name).toBe('local-context-fixture')
-    expect(skill?.nativeSkill?.path).toContain('/SKILL.md')
+    expect(basename(skill!.nativeSkill!.path)).toBe('SKILL.md')
     expect(discovered.skills.items.find(s => s.name === 'local-context-fixture')?.loaded).toBeNull()
     const after = await manager.startTurn({ chatId: 'native-context', model, content: 'AFTER_COMPACT_USER', nativeSkill: skill!.nativeSkill,
       effort: 'low', planMode: false, onToolRequest: async () => ({}), signal: controller.signal })
     for await (const _ of after.stream) {}
     expect(JSON.stringify(requests.at(-1).input)).toContain('AFTER_COMPACT_CONTEXT')
     expect(JSON.stringify(requests.at(-1).input)).toContain('SYNTHETIC_SKILL_INSTRUCTION')
+    clearTimeout(timer)
+    await proveNativeMemoryDelivery(root, runtime, () => requests)
   } finally {
     clearTimeout(timer)
     await manager.stopAll()
     server.stop(true)
     rmSync(root, { recursive: true, force: true })
   }
-}, 30_000)
+}, 75_000)

@@ -1,5 +1,9 @@
 {
   "permissions": "Permissions",
+  "allowToolOnce": "Allow {{name}} once?",
+  "workingDirectory": "Working directory",
+  "fullRequest": "Full request",
+  "clearCustomAnswer": "Clear custom answer",
   "effective": "In effect",
   "requested": "Requested",
   "notApplied": "Not confirmed",

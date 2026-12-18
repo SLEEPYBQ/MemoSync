@@ -11,7 +11,9 @@ const deferred = <T>() => {
   return { promise, resolve }
 }
 const history = deferred<string>()
+const promptDispatch = deferred<string>()
 const answers = new Map<string, ReturnType<typeof deferred<void>>>()
+const rules = new Map<string, unknown[]>()
 const streams = new Set<ReadableStreamDefaultController<Uint8Array>>()
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0,
   async fetch(request) {
@@ -38,6 +40,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0,
       return Response.json(true)
     }
     if (path === '/test/history') { history.resolve(await request.json() as string); return Response.json(true) }
+    if (path === '/test/dispatch') { promptDispatch.resolve(await request.json() as string); return Response.json(true) }
     if (path.startsWith('/test/answer/')) { answers.get(path.split('/').at(-1)!)?.resolve(); return Response.json(true) }
     if (path === '/event') {
       if (process.env.FAKE_OC_HOLD_EVENTS === '1') {
@@ -62,7 +65,14 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0,
       return Response.json(true)
     }
     await notify({ kind: 'request', path, method: request.method, body })
-    if (request.method === 'PATCH' && path === '/session/ses_created') return Response.json({ id: 'ses_created', permission: process.env.FAKE_OC_REJECT_POLICY ? [] : (body as { permission?: unknown })?.permission })
+    const id = /^\/session\/(ses_[^/]+)$/.exec(path)?.[1]
+    if (id && request.method === 'GET') return Response.json({ id, permission: rules.get(id) ?? [] })
+    if (id && request.method === 'PATCH') {
+      const prefix = process.env.FAKE_OC_MIXED_RULES === '1' ? [{ permission: '*', pattern: '*', action: 'allow' }] : []
+      const permission = process.env.FAKE_OC_REJECT_POLICY ? [] : [...prefix, ...(body as { permission: unknown[] }).permission]
+      rules.set(id, permission)
+      return Response.json({ id, permission })
+    }
     if (path === '/session') return Response.json({ id: 'ses_created' })
     if (path.endsWith('/fork')) return Response.json({ id: process.env.FAKE_OC_SAME_PARENT ? 'ses_parent' : 'ses_fork' })
     if (request.method === 'DELETE') {
@@ -74,7 +84,10 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0,
       const outcome = process.env.FAKE_OC_HISTORY === 'hold' ? await history.promise : 'ok'
       return outcome === 'error' ? Response.json({ name: 'FixtureHistoryError' }, { status: 500 }) : Response.json([])
     }
-    if (path.endsWith('/prompt_async')) return new Response(null, { status: 204 })
+    if (path.endsWith('/prompt_async')) {
+      const outcome = process.env.FAKE_OC_HOLD_PROMPT === '1' ? await promptDispatch.promise : 'ok'
+      return new Response(null, { status: outcome === 'error' ? 500 : 204 })
+    }
     return Response.json(true)
   },
 })

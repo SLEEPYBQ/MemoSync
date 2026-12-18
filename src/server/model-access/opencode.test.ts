@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs'
 import { join, delimiter } from 'node:path'
 import { tmpdir } from 'node:os'
-import { whitelistOpencodeProviders, probeOpencodeAccount, cleanOpencodeProblemDetail } from './opencode-account'
+import { whitelistOpencodeProviders, whitelistOpencodeV2Models, probeOpencodeAccount, cleanOpencodeProblemDetail } from './opencode-account'
 import { buildOpencodeProviderConfig, resolveEngineRuntime } from './runtime'
 import { createExecutableResolver } from './resolver'
 import { ModelAccessService } from './service'
@@ -67,15 +67,19 @@ test('OpenAI provider URLs and apiKey mapping retain their existing behavior', (
   }
 })
 test('discovery skips obsolete PATH candidates and finds ~/.opencode/bin at the minimum version', async () => {
-  const home = root(), oldDir = join(home, 'old'), bin = join(home, '.opencode/bin')
-  for (const [dir, version] of [[oldDir, '1.1.35'], [bin, '1.17.4']]) {
+  const home = root(), oldDir = join(home, 'old'), newDir = join(home, 'new'), futureDir = join(home, 'future'), bin = join(home, '.opencode/bin')
+  for (const [dir, version] of [[oldDir, '1.1.35'], [newDir, '2.5.1'], [futureDir, '2.5.2'], [bin, '1.17.4']]) {
     mkdirSync(dir!, { recursive: true }); const file = join(dir!, 'opencode'); writeFileSync(file, `#!/bin/sh\necho ${version}\n`); chmodSync(file, 0o755)
   }
   const resolver = createExecutableResolver()
   const env = { HOME: home, PATH: oldDir }
   expect(await resolver.resolveEngineExecutable('opencode', undefined, env)).toMatchObject({ state: 'ready', path: join(bin, 'opencode'), minimumVersion: '1.17.4' })
   expect(await resolver.resolveEngineExecutable('opencode', { executablePath: join(oldDir, 'opencode') }, env)).toMatchObject({ state: 'incompatible', version: '1.1.35' })
+  expect(await resolver.resolveEngineExecutable('opencode', { executablePath: join(newDir, 'opencode') }, env)).toMatchObject({ state: 'ready', version: '2.5.1' })
+  expect(await resolver.resolveEngineExecutable('opencode', { executablePath: join(futureDir, 'opencode') }, env)).toMatchObject({ state: 'incompatible', version: '2.5.2' })
   expect(await resolver.resolveEngineExecutable('opencode', undefined, { ...env, PATH: [oldDir, bin].join(delimiter) })).toMatchObject({ state: 'ready', source: 'path' })
+  expect(await resolver.resolveEngineExecutable('opencode', undefined, { ...env, PATH: [newDir, bin].join(delimiter) })).toMatchObject({ state: 'ready', version: '2.5.1', source: 'path' })
+  expect(await resolver.resolveEngineExecutable('opencode', undefined, { ...env, PATH: [futureDir, newDir].join(delimiter) })).toMatchObject({ state: 'ready', version: '2.5.1', source: 'path' })
 })
 test('account refresh probes connected models, keeps secrets out of snapshots and re-probes errors', async () => {
   const home = root(), env = { HOME: home, PATH: process.env.PATH, FAKE_OC_CONFIG: '', FAKE_OC_MODEL: 'connected/vendor/m' }
@@ -102,6 +106,10 @@ test('account isolation refuses without consulting an invalid account config', a
   const home = root()
   const service = await new ModelAccessService({ keyring: testKeyring, dataDir: home, env: { HOME: home, MEMOSYNC_ISOLATE_CLI: '1' }, readLegacyPi: async () => null, resolveExecutable: async engine => engine === 'opencode' ? { state: 'ready', path: fixture } : { state: 'missing' } }).initialize()
   expect(service.getSnapshot().engines.opencode).toMatchObject({ problem: 'account-signed-out', accountIsolated: true })
+})
+test('OpenCode 2 projects only enabled account models without private settings', () => {
+  const m = { providerID: 'p', id: 'vendor/model', name: 'Model', enabled: true, limit: { context: 8000, output: 200 }, capabilities: { input: ['text', 'image'] }, headers: { token: 'PRIVATE' }, settings: { apiKey: 'PRIVATE' } }
+  expect(whitelistOpencodeV2Models([m, { ...m, id: 'off', enabled: false }, null], m)).toEqual({ accountModels: [{ id: 'p/vendor/model', label: 'p / Model', contextWindow: 8000, maxOutputTokens: 200, supportsImages: true }], accountDefaultModel: 'p/vendor/model' })
 })
 test('account probe failure never returns raw process stderr', async () => {
   expect(await probeOpencodeAccount('/nonexistent/opencode', { HOME: root() })).toEqual({ accountModels: [], problem: 'account-config-invalid', problemDetail: 'Unable to load OpenCode account configuration.' })

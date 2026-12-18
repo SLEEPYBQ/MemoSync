@@ -57,6 +57,21 @@ describe('memory routes', () => {
     memory = new MemoryService({ dbPath: ':memory:', dataDir: dir });
   });
 
+  it('rejects dismissing an already accepted candidate and saving over an edited memory', async () => {
+    const candidate = (await json(await call('POST', '/api/memories', { content: 'Synthetic unit', scope: 'personal', status: 'candidate' }))).data;
+    const path = `/api/memories/${candidate.id}`;
+    const guarded = (method: string, expected: string, content?: string) => {
+      const req = new Request('http://localhost' + path, { method, headers: { 'X-MemoSync-Review': expected, 'Content-Type': 'application/json' }, body: content ? JSON.stringify({content}) : undefined });
+      return handleMemoryRequest(req, new URL(req.url), memory);
+    };
+    const accepted = (await json(await call('PATCH',path,{status:'active'}))).data;
+    expect((await guarded('DELETE',`${candidate.version}:candidate`))?.status).toBe(409);
+    const review = `${accepted.version}:active`;
+    expect((await guarded('PATCH',review,'New unit'))?.status).toBe(200);
+    expect((await guarded('PATCH',review,'Obsolete unit'))?.status).toBe(409);
+    expect(memory.store.getById(candidate.id)).toMatchObject({content:'New unit',status:'active'});
+  });
+
   it('baselines a new project memory before a later file edit', async () => {
     const project = join(dir, 'baseline-project');
     mkdirSync(project);

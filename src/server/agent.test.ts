@@ -1833,6 +1833,50 @@ describe("AgentCoordinator codex integration", () => {
     expect(store.chat.sessionToken).toBe("thread-2")
   })
 
+  test("a delayed system_init cannot hide a question already awaiting a user", async () => {
+    const store = createFakeStore()
+    const stream = new AsyncEventQueue<HarnessEvent>()
+    let ask!: (request: any) => Promise<unknown>
+    const coordinator = new AgentCoordinator({
+      store: store as never,
+      onStateChange() {},
+      codexManager: {
+        async startSession() {},
+        async startTurn(args: { onToolRequest: typeof ask }): Promise<HarnessTurn> {
+          ask = args.onToolRequest
+          return { provider: "codex", stream, interrupt: async () => stream.close(), close: () => stream.close() }
+        },
+        async stopAll() { stream.close() },
+        stopSession() {},
+      } as never,
+    })
+    try {
+      await coordinator.send({ type: "chat.send", chatId: "chat-1", provider: "codex", content: "Review the sample" })
+      const answer = ask({ tool: {
+        kind: "tool", toolKind: "ask_user_question", toolName: "AskUserQuestion", toolId: "confirm",
+        input: { questions: [{ question: "Proceed?", allowCustomAnswer: false, options: [{ label: "Deny" }] }] },
+      } })
+      await waitFor(() => !!coordinator.getPendingTool("chat-1"))
+      const toolUseId = coordinator.getPendingTool("chat-1")!.toolUseId
+      stream.push({ type: "transcript", entry: timestamped({
+        kind: "system_init", provider: "codex", model: "gpt-5.4", tools: [], agents: [], slashCommands: [], mcpServers: [],
+      }) })
+      // The next frame is a barrier: init has been processed, not just appended.
+      stream.push({ type: "transcript", entry: timestamped({ kind: "assistant_text", text: "Waiting for a decision" }) })
+      await waitFor(() => store.messages.some(entry => entry.kind === "assistant_text"))
+      expect(coordinator.getActiveStatuses().get("chat-1")).toBe("waiting_for_user")
+      expect(coordinator.getActiveStatuses({ forSidebar: true }).get("chat-1")).toBe("waiting_for_user")
+      const result = { answers: { "Proceed?": ["Deny"] } }
+      await coordinator.respondTool({ type: "chat.respondTool", chatId: "chat-1", toolUseId, result })
+      expect(await answer).toEqual(result)
+      expect(coordinator.getPendingTool("chat-1")).toBeNull()
+      expect(coordinator.getActiveStatuses().get("chat-1")).toBe("running")
+    } finally {
+      stream.close()
+      await coordinator.shutdownRuntime()
+    }
+  })
+
   test("cancelling a waiting ask-user-question records a discarded tool result", async () => {
     let releaseInterrupt!: () => void
     const interrupted = new Promise<void>((resolve) => {

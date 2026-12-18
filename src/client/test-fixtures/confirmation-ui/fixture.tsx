@@ -34,6 +34,28 @@ const failure = { ...base, id: "failure", previewId: "preview-3", relevant: [], 
   selectionError: "Working-memory selection failed.", expectedUses: [] } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
 const choosing = { ...base, id: "choosing", previewId: "preview-4", relevant: undefined, expectedUses: undefined,
   confirmationReasons: undefined, relevancePending: true } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
+// Local-engine manual card: no suggestion pass, no expected uses, review only.
+const manual = { ...base, id: "manual", previewId: "preview-manual", reviewOnly: true, relevant: undefined,
+  expectedUses: undefined, confirmationReasons: undefined } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
+// Granted card: the opted-in analysis model is credited next to the title.
+const analyzed = { ...base, id: "analyzed", previewId: "preview-analyzed",
+  analysisModel: "fixture-analysis-model" } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
+// Live (non-demo) card so the ask box reaches the routed revise endpoint.
+const revise = { ...base, id: "revise", previewId: "preview-revise" } as Extract<HydratedTranscriptMessage, { kind: "memory_preview" }>
+const previewResponds: unknown[][] = []
+declare global {
+  interface Window {
+    previewResponds: unknown[][]
+    pushReviseUses?: (expectedUses: Array<{ id: string; expectedUse: string }>) => void
+  }
+}
+window.previewResponds = previewResponds
+const analysis = new URLSearchParams(window.location.search).has("analysis")
+function ReviseFixture() {
+  const [message, setMessage] = useState(revise)
+  window.pushReviseUses = (expectedUses) => setMessage(current => ({ ...current, expectedUses }))
+  return <MemoryPreviewMessage message={message} onRespond={(...args) => { window.previewResponds.push(args) }} />
+}
 function SettingsFixture() {
   const [settings, setSettings] = useState({
     memory: { enabled: true, learn: true, control: "review" },
@@ -56,6 +78,20 @@ createRoot(document.getElementById("root")!).render(
         <section id="readonly-receipt"><TranscriptRenderOptionsProvider value={{ readonly: true }}>
           <MemoryPreviewMessage message={receipt} onRespond={() => {}} />
         </TranscriptRenderOptionsProvider></section>
+        {/* Live cards: an empty provider clears previewDemo so onRespond and
+            the routed revise endpoint actually run. Mounted only under
+            ?analysis=1 so the shared flow keeps exactly one live Start. */}
+        {analysis ? <>
+        <section id="manual"><TranscriptRenderOptionsProvider value={{}}>
+          <MemoryPreviewMessage message={manual} onRespond={(...args) => { window.previewResponds.push(args) }} />
+        </TranscriptRenderOptionsProvider></section>
+        <section id="analyzed"><TranscriptRenderOptionsProvider value={{}}>
+          <MemoryPreviewMessage message={analyzed} onRespond={() => {}} />
+        </TranscriptRenderOptionsProvider></section>
+        <section id="revise"><TranscriptRenderOptionsProvider value={{}}>
+          <ReviseFixture />
+        </TranscriptRenderOptionsProvider></section>
+        </> : null}
         <section id="settings"><SettingsFixture /></section>
       </main>
     </TranscriptRenderOptionsProvider>

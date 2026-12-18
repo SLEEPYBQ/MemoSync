@@ -14,6 +14,7 @@ import { OpencodeAgentManager } from "../opencode-agent"
 import { CodexAppServerManager } from "../codex-app-server"
 import type { HarnessTurn } from "../harness-types"
 import { MISSING_PI_CONNECTION_MESSAGE, PiAgentManager, resolvePiConnection, type PiConnection } from "../pi-agent"
+import type { IsolatedAnalysis, IsolatedAnalysisMessage } from "./isolated-analysis"
 
 export interface MemoryBranchInput {
   parentLaunch?: ParentLaunch
@@ -27,6 +28,9 @@ export interface MemoryBranchInput {
   serviceTier?: ServiceTier
   /** Must be the same provider profile as the main conversation. */
   subprocessEnv?: Record<string, string | undefined>
+  /** Local ACP engines only: the user's explicitly granted isolated, tool-free
+   * analysis transport. Never carries the parent launch, token or env. */
+  isolatedAnalysis?: IsolatedAnalysis
   timeoutMs?: number
   purpose?: string
   /** One analysis attempt, including schema repairs. Count increments at the
@@ -186,11 +190,15 @@ function validateBranchOutput(raw: Record<string, unknown>, schema?: Record<stri
  * UI; this runtime deliberately has no fresh-prompt/sidecar fallback.
  */
 export function createMemoryBranch(input: MemoryBranchInput, dependencies: MemoryBranchDependencies = {}): MemoryBranch {
-  // Review-only providers must fail before any adapter or fallback is chosen.
-  if (isLocalAcpProvider(input.provider)) throw new Error("Local ACP engines do not support memory branches")
+  // Review-only providers fail before any adapter or fallback is chosen; the
+  // only exception is an explicitly granted isolated, tool-free analysis model.
+  if (isLocalAcpProvider(input.provider) && !input.isolatedAnalysis) throw new Error("Local ACP engines do not support memory branches")
   const id = `memory-${input.purpose ?? "branch"}-${randomUUID()}`
-  const mode = input.parentSessionToken && input.provider !== "antigravity" ? "fork" : "empty-history"
-  const instructions = branchInstructions(input.provider)
+  // An isolated branch shares nothing with the engine's session — no fork.
+  const mode = input.parentSessionToken && input.provider !== "antigravity" && !input.isolatedAnalysis ? "fork" : "empty-history"
+  // The tool-free instructions/budget text is the Antigravity wording verbatim.
+  const analysisProvider: AgentProvider = input.isolatedAnalysis ? "antigravity" : input.provider
+  const instructions = branchInstructions(analysisProvider)
   const runClaude = dependencies.claudeQuery ?? query
   const codex = dependencies.codexManager ?? new CodexAppServerManager()
   const ownedOpencode = dependencies.opencodeManager ? undefined : new OpencodeAgentManager()
@@ -228,9 +236,13 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     if (antigravityBranch) void antigravityBranch.stopProcess().catch(() => {})
   }
 
+  // Isolated analysis keeps its own in-memory exchange — never a provider session.
+  const isolatedHistory: IsolatedAnalysisMessage[] = []
+
   const dispose = () => {
     if (disposed) return asyncCleanup
     disposed = true
+    isolatedHistory.length = 0
     activeController?.abort(new Error("Memory branch disposed"))
     if (input.provider === "opencode") {
       asyncCleanup = (async () => {
@@ -576,6 +588,15 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     return parseMemoryBranchJson(text)
   }
 
+  async function askIsolated(text: string, controller: AbortController) {
+    const inputMessage: IsolatedAnalysisMessage = { role: "user", content: text }
+    requestStartedAt = performance.now()
+    const reply = await input.isolatedAnalysis!.complete([...isolatedHistory, inputMessage], controller.signal)
+    controller.signal.throwIfAborted()
+    isolatedHistory.push(inputMessage, { role: "assistant", content: reply })
+    return parseMemoryBranchJson(reply)
+  }
+
   async function run(prompt: string, options: MemoryBranchAskOptions) {
     if (disposed) throw new Error("Memory branch has been disposed")
     if (sessionUnavailable) throw new Error("Memory branch session was not established; reopen memory preparation")
@@ -584,7 +605,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
     const budget = requestBudget(options.budget)
     const requestPrompt = [instructions, "Assess memory only; do not carry out the user task or address its end user from this branch.",
       options.schema ? `Required response JSON Schema:\n${JSON.stringify(options.schema)}` : "Return one JSON object.",
-      budgetInstruction(budget, input.provider), prompt].join("\n\n")
+      budgetInstruction(budget, analysisProvider), prompt].join("\n\n")
     const controller = new AbortController()
     activeController = controller
     const relayAbort = () => controller.abort(options.signal?.reason ?? new Error("Memory branch aborted"))
@@ -602,7 +623,8 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
         let outcome: 'completed' | 'failed' | 'cancelled' = 'failed'
         try {
           const raw = await Promise.race([
-            input.provider === "codex" ? askCodex(text, requestOptions, controller, requestLimits)
+            input.isolatedAnalysis ? askIsolated(text, controller)
+              : input.provider === "codex" ? askCodex(text, requestOptions, controller, requestLimits)
               : input.provider === "pi" ? askPi(text, requestOptions, controller, requestLimits)
               : input.provider === "opencode" ? askOpencode(text, requestOptions, controller, requestLimits)
               : input.provider === "antigravity" ? askAntigravity(text, controller, requestLimits)
@@ -624,14 +646,17 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
       try {
         return await attempt(requestPrompt, options, budget)
       } catch (error) {
-        if (!(error instanceof MemoryBranchOutputError) || !sessionToken || controller.signal.aborted) throw error
+        // The isolated transport has no session token; its retained exchange
+        // history is what lets one format-only correction resume the analysis.
+        const canCorrect = sessionToken || (input.isolatedAnalysis && isolatedHistory.length)
+        if (!(error instanceof MemoryBranchOutputError) || !canCorrect || controller.signal.aborted) throw error
         // One format-only correction resumes this same child, under the original
         // deadline. It cannot restart the analysis with another read allowance.
         activeQuery?.close(); activeQuery = null
         activeTurn?.close(); activeTurn = null
         const correctionBudget = { maxTurns: 2, maxToolCalls: 0 }
         return await attempt([
-          budgetInstruction(correctionBudget, input.provider),
+          budgetInstruction(correctionBudget, analysisProvider),
           `Your previous output was invalid: ${error.message}`,
           "Return only the requested JSON object using the evidence already in this conversation. Do not re-analyze, read files, invent placeholders, or change memory.",
         ].join("\n\n"), { ...options, budget: correctionBudget }, correctionBudget)
@@ -641,7 +666,7 @@ export function createMemoryBranch(input: MemoryBranchInput, dependencies: Memor
         // Timeout ends this request, not the persisted conversation. Stale
         // queued follow-ups are rejected; an explicit retry resumes its child.
         requestGeneration += 1
-        sessionUnavailable = !sessionToken
+        sessionUnavailable = !sessionToken && !input.isolatedAnalysis
         closeTransport()
       } else if (controller.signal.aborted) dispose()
       else if (input.provider === "codex" && !codexConnected) closeTransport()

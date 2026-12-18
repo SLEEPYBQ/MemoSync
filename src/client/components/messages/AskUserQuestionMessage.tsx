@@ -14,6 +14,39 @@ interface Props {
   isLatest: boolean
 }
 
+// Keep the original question as the native answer key, including its exact JSON.
+function approvalPrompt(toolId: string, item: AskUserQuestionItem) {
+  if (!toolId.startsWith("approval:") || item.header !== "Execution approval" || item.allowCustomAnswer !== false) return null
+  const match = /^Allow ([^\r\n]+) once\?\n(\{[\s\S]*\})$/.exec(item.question)
+  if (!match) return null
+  const [, name, raw] = match
+  let input: Record<string, unknown>
+  try { input = JSON.parse(raw) } catch { return null }
+  const command = input.command ?? input.CommandLine
+  const shell = ["commandExecution", "Bash", "bash", "run_command", "shell"].includes(name)
+  const commands = !shell ? [] : typeof command === "string" && command.trim() ? [command]
+    : Array.isArray(input.patterns) && input.patterns.every(p => typeof p === "string" && p.trim()) ? input.patterns as string[] : []
+  const reason = input.reason ?? input.description
+  return {
+    title: t("harness:allowToolOnce", { name }),
+    body: (
+      <div className="min-w-0 space-y-1.5 text-xs font-normal [overflow-wrap:anywhere]">
+        {commands.length > 0 ? (
+          <>
+            <pre dir="ltr" className="whitespace-pre-wrap rounded-lg bg-muted px-3 py-2 font-mono text-foreground">{commands.join("\n")}</pre>
+            {typeof reason === "string" && reason ? <p className="whitespace-pre-wrap">{reason}</p> : null}
+            {typeof input.cwd === "string" && input.cwd ? <p className="text-muted-foreground">{t("harness:workingDirectory")}: <bdi className="font-mono">{input.cwd}</bdi></p> : null}
+          </>
+        ) : null}
+        <details open={commands.length === 0}>
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">{t("harness:fullRequest")}</summary>
+          <pre dir="ltr" className="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-muted p-2 font-mono text-foreground">{raw}</pre>
+        </details>
+      </div>
+    ),
+  }
+}
+
 // Local components for DRY
 
 function QuestionCard({
@@ -21,12 +54,14 @@ function QuestionCard({
   currentIndex,
   totalQuestions,
   onBack,
+  details,
   children
 }: {
   question: string
   currentIndex: number
   totalQuestions: number
   onBack?: () => void
+  details?: React.ReactNode
   children: React.ReactNode
 }) {
   useI18n()
@@ -35,7 +70,7 @@ function QuestionCard({
   return (
     <div className="rounded-2xl border border-border overflow-hidden">
       <div className="relative">
-        <h3 className="font-medium text-foreground text-sm p-3 px-4 bg-card border-b border-border text-foreground flex flex-row items-center gap-2">
+        <h3 className={cn("font-medium text-foreground text-sm p-3 px-4 bg-card border-border text-foreground flex flex-row items-center gap-2 [overflow-wrap:anywhere]", details ? "pb-1.5" : "border-b")}>
           {showBackButton ? (
             <button
               onClick={onBack}
@@ -48,6 +83,7 @@ function QuestionCard({
           ) : null}
           {question}
         </h3>
+        {details ? <div className="border-b border-border bg-card px-4 pb-3">{details}</div> : null}
         {/* Progress bar */}
         {totalQuestions > 1 && (
           <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-border">
@@ -85,22 +121,15 @@ function Checkbox({
   onClick?: () => void
 }) {
   useI18n()
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "flex-shrink-0 w-5 h-5 border-1 flex items-center justify-center",
-        multiSelect ? "rounded" : "rounded-full",
-        selected
-          ? "border-slate-500/0 bg-foreground"
-          : "border-muted-foreground/50 bg-background",
-        onClick && selected && "cursor-pointer"
-      )}
-    >
-      {selected && <Check strokeWidth={3} className="translate-y-[0.5px] h-3 w-3 text-white dark:text-background" />}
-    </button>
+  const className = cn(
+    "inline-flex shrink-0 items-center justify-center size-5 border-1",
+    multiSelect ? "rounded" : "rounded-full",
+    selected ? "border-transparent bg-foreground" : "border-muted-foreground/50 bg-background",
   )
+  const icon = selected && <Check strokeWidth={3} className="size-3 text-background" />
+  return onClick ? (
+    <button type="button" aria-label={t("harness:clearCustomAnswer")} onClick={onClick} className={className}>{icon}</button>
+  ) : <span aria-hidden className={className}>{icon}</span>
 }
 
 function OptionRow({
@@ -123,6 +152,8 @@ function OptionRow({
   if (onClick) {
     return (
       <button
+        type="button"
+        aria-pressed={selected}
         onClick={onClick}
         className={cn(baseClasses, borderClass, "transition-all cursor-pointer")}
       >
@@ -157,6 +188,7 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
   useI18n()
   const renderOptions = useTranscriptRenderOptions()
   const questions = message.input.questions
+  const approval = questions.length === 1 ? approvalPrompt(message.toolId, questions[0]!) : null
   const isComplete = !!message.result
   const savedAnswers = parseAnswersFromResult(message.result)
   const isDiscarded = message.result?.discarded === true
@@ -302,8 +334,8 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
                   !isLast && "border-b border-border"
                 )}
               >
-                <div className="text-sm text-pretty">{question.question}</div>
-                {answerValue.length > 0 && <div className="text-sm font-medium text-right max-w-[50%] text-pretty">{answerValue.join(", ")}</div>}
+                <div className="min-w-0 flex-1 space-y-1.5 text-sm [overflow-wrap:anywhere]">{approval ? <><p className="font-medium">{approval.title}</p>{approval.body}</> : question.question}</div>
+                {answerValue.length > 0 && <div className={cn("text-sm font-medium text-right max-w-[50%] text-pretty", approval && "shrink-0 [overflow-wrap:anywhere]")}>{answerValue.join(", ")}</div>}
                 {answerValue.length === 0 && (
                   <div className="text-sm font-medium text-right italic">
                     {isDiscarded ? t("chat:discarded") : t("chat:noResponse")}
@@ -333,7 +365,7 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
                 index < questions.length - 1 && "border-b border-border",
               )}
             >
-              <div className="text-sm text-pretty">{question.question}</div>
+              <div className="min-w-0 flex-1 space-y-1.5 text-sm [overflow-wrap:anywhere]">{approval ? <><p className="font-medium">{approval.title}</p>{approval.body}</> : question.question}</div>
               <div className="max-w-[50%] text-right text-xs text-muted-foreground text-pretty">
                 {question.options?.map((option) => option.label).join(", ") || t("chat:freeformResponse")}
               </div>
@@ -365,7 +397,8 @@ export function AskUserQuestionMessage({ message, onSubmit, isLatest }: Props) {
   return (
     <fieldset disabled={isSubmitting} className="w-full min-w-0 space-y-3">
       <QuestionCard
-        question={currentQuestion.question}
+        question={approval?.title ?? currentQuestion.question}
+        details={approval?.body}
         currentIndex={currentIndex}
         totalQuestions={questions.length}
         onBack={currentIndex > 0 ? handleBack : undefined}

@@ -47,7 +47,7 @@ export function buildCandidateBranchPrompt(input: CandidateBranchInput): string 
     `NEW TASK:\n${input.task}`,
     `MEMORY STORE:\n${JSON.stringify(input.memories)}`,
     `RECENTLY DISMISSED:\n${JSON.stringify(input.dismissed ?? [])}`,
-    'JSON: {"candidates":[{"proposalId":"C:1","content":"...","type":"constraint","scope":"project","abstractionLevel":"contextual","sensitive":false,"evidenceClass":"user_stated","route":"new"}]}',
+    'JSON: {"candidates":[{"proposalId":"C:1","content":"...","detail":"...","topic":null,"type":"constraint","scope":"project","abstractionLevel":"contextual","sensitive":false,"evidenceClass":"user_stated","retentionDays":null,"route":"new","targetId":null,"targetVersion":null}]}',
   ].join('\n\n');
 }
 
@@ -94,6 +94,7 @@ export interface TransferBranchInput {
 }
 
 export function buildTransferBranchPrompt(input: TransferBranchInput): string {
+  const source = input.sources[0]?.item;
   return [
     BRANCH_INSTRUCTIONS,
     'TRANSFER SUGGESTIONS (T): independently select up to three useful memories from other contexts for this new task. Complete abstraction, task relevance, localization, and landing analysis here.',
@@ -105,7 +106,11 @@ export function buildTransferBranchPrompt(input: TransferBranchInput): string {
     `TARGET PROJECT:\n${JSON.stringify({ projectId: input.projectId, projectTitle: input.projectTitle })}`,
     `TARGET STORE:\n${JSON.stringify(input.memories)}`,
     `SOURCE MEMORIES AND PROFILES:\n${JSON.stringify(input.sources)}`,
-    input.sources.length ? 'JSON: {"suggestions":[{"proposalId":"T:M-3","sourceId":"M-3","sourceVersion":1,"encoding":{"rule":"...","portable":true,"applicability":"...","stripped":[],"note":"..."},"decoding":{"content":"...","detail":"...","abstractionLevel":"contextual","suggestedScope":"project","bound":[],"landing":{"route":"new"},"note":"..."}}]}' : 'There are no source memories. Do not invent sources or carry out the target task. Return exactly {"suggestions":[]}.',
+    source ? `JSON: ${JSON.stringify({ suggestions: [{
+      proposalId: `T:${source.id}`, sourceId: source.id, sourceVersion: source.version,
+      encoding: { rule: '...', portable: true, applicability: '...', stripped: [], note: '...' },
+      decoding: { content: '...', detail: null, abstractionLevel: 'contextual', suggestedScope: input.projectId ? 'project' : 'session', bound: [], landing: { route: 'new', targetId: null, targetVersion: null }, note: '...' },
+    }] })}` : 'There are no source memories. Do not invent sources or carry out the target task. Return exactly {"suggestions":[]}.',
   ].join('\n\n');
 }
 
@@ -179,6 +184,8 @@ export interface WorkingMemoryBranchResult {
 }
 
 export function buildWorkingMemoryBranchPrompt(input: WorkingMemoryBranchInput): string {
+  const mandatory = input.memories.filter(item => input.mandatoryIds?.includes(item.id));
+  const examples = mandatory.length ? mandatory : input.memories.slice(0, 1);
   return [
     BRANCH_INSTRUCTIONS,
     'WORKING MEMORY (W): the approved changes have been persisted. Select useful active items from the updated store for the task below, then write a concrete expected-use instruction for each selected item.',
@@ -187,7 +194,8 @@ export function buildWorkingMemoryBranchPrompt(input: WorkingMemoryBranchInput):
     `NEW TASK:\n${input.task}`,
     `UPDATED STORE:\n${JSON.stringify(input.memories)}`,
     `MANDATORY ITEMS FOR THIS TURN:\n${JSON.stringify(input.mandatoryIds ?? [])}`,
-    'JSON: {"selected":[{"id":"M-07","why":"...","expectedUse":"Compute the total from stored integer-cent prices."}]}',
+    'Include a brief reply to the developer when adjusting a selection; use an empty string for initial selection. The example illustrates structure only, not which items to choose.',
+    `JSON: ${JSON.stringify({ selected: examples.map(({ id }) => ({ id, why: '...', expectedUse: '<one concrete action for this task>' })), reply: '' })}`,
   ].join('\n\n');
 }
 

@@ -1,6 +1,7 @@
 import type { Query } from "@anthropic-ai/claude-agent-sdk"
 import type { AgentSession } from "@earendil-works/pi-coding-agent"
 import type { OpencodeClient } from "@opencode-ai/sdk/v2/client"
+import { usesOpencodeV2, type OpencodeV2Client } from "./opencode-v2"
 import type { CodexReviewTarget, RuntimeCommand, RuntimeConnector, RuntimeDiscovery, RuntimeSkill, RuntimeSourceProof } from "../shared/runtime-commands"
 import { discovery, type NativeCommandDiscovery, type NativeCommandRuntime } from "./command-registry"
 import { contextIdentity, HOST_CONTRACT } from "./context-compiler"
@@ -187,8 +188,9 @@ export function createPiCommandRuntime(session: AgentSession, profile: string, a
   }
 }
 
-export function createOpencodeCommandRuntime(args: { client: OpencodeClient; session: () => string; version: string; alive: () => boolean; model: () => { providerID: string; modelID: string } | undefined }): NativeCommandRuntime {
-  const source = proof("command.list", args.version)
+export function createOpencodeCommandRuntime(args: { client: OpencodeClient | OpencodeV2Client; session: () => string; version: string; alive: () => boolean; model: () => { providerID: string; modelID: string } | undefined }): NativeCommandRuntime {
+  const v2 = usesOpencodeV2(args.version)
+  const source = proof(v2 ? "/api/command" : "command.list", args.version)
   return { instance: crypto.randomUUID(), get session() { return args.session() }, version: args.version, alive: args.alive,
     async discover() {
       const commands = await discover(source, async () => {
@@ -196,14 +198,14 @@ export function createOpencodeCommandRuntime(args: { client: OpencodeClient; ses
         if (response.error) throw new Error("command.list failed")
         return array(response.data).map(value => { const c = record(value); if (typeof c.name !== "string") throw new Error("Invalid command"); return command(c.name, String(c.description ?? ""), source, "session-command", c.source === "skill") })
       })
-      const skillSource = proof("app.skills", args.version)
+      const skillSource = proof(v2 ? "/api/skill" : "app.skills", args.version)
       const skills = await discover<RuntimeSkill>(skillSource, async () => {
         const response = await args.client.app.skills()
         if (response.error) throw new Error("skill API unsupported")
         return array(response.data).map(value => { const s = record(value); if (typeof s.name !== 'string') throw new Error('Invalid skill'); return { id: s.name, name: s.name, description: String(s.description ?? ""), discovered: true,
           loaded: null, enabled: null, instructionVersion: typeof s.content === 'string' ? contextIdentity(s.content) : undefined, source: skillSource } })
       })
-      const mcpSource = proof("mcp.status", args.version)
+      const mcpSource = proof(v2 ? "/api/mcp" : "mcp.status", args.version)
       const connectors = await discover<RuntimeConnector>(mcpSource, async () => {
         const response = await args.client.mcp.status()
         if (response.error) throw new Error("mcp.status failed")
@@ -211,8 +213,9 @@ export function createOpencodeCommandRuntime(args: { client: OpencodeClient; ses
       })
       return { commands, skills, connectors }
     },
-    compactSource: { api: 'session.summarize (await native handler)', version: args.version, evidence: 'public-api' },
-    compact: /(?:^|\s)1\.19\.5(?:$|\s)/.test(args.version) && args.model() ? async signal => {
+    // Only the releases whose compact endpoint was verified admit this command.
+    compactSource: { api: v2 ? 'session.compact + wait + matching completed message' : 'session.summarize (await native handler)', version: args.version, evidence: 'public-api' },
+    compact: (args.version === '1.19.5' || v2) && args.model() ? async signal => {
       const model = args.model()
       if (!model) throw new Error("OpenCode compaction requires an explicit native model")
       const result = await args.client.session.summarize({ sessionID: args.session(), ...model, auto: false }, { signal })

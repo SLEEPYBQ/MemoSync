@@ -69,6 +69,7 @@ describe("read models", () => {
       createdAt: 1,
       kind: "user_prompt",
       content: "Build it",
+      participantContent: "Synthetic unwrapped prompt", debugRaw: "Synthetic debug payload", attachments: []
     }, {
       _id: "preview-1",
       createdAt: 2,
@@ -101,12 +102,29 @@ describe("read models", () => {
       label: "violated",
     }] as TranscriptEntry[]
 
-    expect(deriveMemoryRecordTranscript(entries).map((entry) => entry._id)).toEqual([
+    const record = deriveMemoryRecordTranscript(entries)
+    expect(record[0]).toEqual({ _id: "prompt-1", createdAt: 1, kind: "user_prompt", hidden: true, content: "" })
+    expect(record.map((entry) => entry._id)).toEqual([
+      "prompt-1",
       "preview-1",
       "answer-with-citation",
       "trace-1",
       "correction-1",
     ])
+  })
+
+  test("the compact record keeps prompt boundaries and only cited partial replies", () => {
+    const rows: TranscriptEntry[] = [
+      { _id: "one", kind: "user_prompt", content: "First", createdAt: 1 },
+      { _id: "skip", kind: "interrupted", assistantText: "No citation", createdAt: 2 },
+      { _id: "two", kind: "user_prompt", content: "Next", steered: true, createdAt: 3 },
+      { _id: "partial", kind: "interrupted", assistantText: "Partial [M-02]", createdAt: 4 },
+      { _id: "three", kind: "user_prompt", content: "Resume", createdAt: 5 },
+      { _id: "final", kind: "assistant_text", text: "Corrected [M-03]", createdAt: 6 },
+    ]
+    const record = deriveMemoryRecordTranscript(rows)
+    expect(record.map(entry => entry._id)).toEqual(["one", "two", "partial", "three", "final"])
+    expect(rows[0]).toMatchObject({ content: "First" })
   })
 
   test("include provider data in sidebar rows", () => {

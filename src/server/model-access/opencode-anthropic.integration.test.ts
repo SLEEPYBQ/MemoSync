@@ -1,11 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { createOpencodeClient } from '@opencode-ai/sdk/v2'
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ConnectionEndpoint } from '../../shared/model-access'
-import { startOpencodeServer, type OpencodeServer } from '../opencode-server'
-import { buildOpencodeProviderConfig } from './runtime'
+import { OpencodeAgentManager } from '../opencode-agent'
+import { installedVersion } from '../fixtures/native-memory-delivery'
+import type { HarnessEvent } from '../harness-types'
+import { buildOpencodeProviderConfig, type EngineRuntime } from './runtime'
 
 // Opt in with an absolute binary path. All model traffic stays on loopback;
 // HOME, XDG directories and the child environment contain only test data.
@@ -56,35 +57,29 @@ integration('OpenCode Anthropic wire protocol with a local scripted model', () =
       const project = join(root, 'project')
       mkdirSync(project)
       const fake = createAnthropicFixture()
-      let server: OpencodeServer | undefined
+      const manager = new OpencodeAgentManager()
+      const env: EngineRuntime['env'] = {
+        HOME: root, PATH: process.env.PATH, TMPDIR: root,
+        XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
+        XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),
+        MEMOSYNC_MODEL_API_KEY: apiKey,
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+        OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
+        OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: '1',
+      }
       try {
+        const version = await installedVersion(binary!, env)
         const config = buildOpencodeProviderConfig({ protocol: 'anthropic-messages', baseUrl: fake.baseUrl + scenario.suffix, authHeader: scenario.authHeader }, { id: modelID })
         expect(JSON.stringify(config)).not.toContain(apiKey)
-        server = await startOpencodeServer({
-          executable: binary!, cwd: project,
-          env: {
-            HOME: root, PATH: process.env.PATH, TMPDIR: root,
-            XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
-            XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'),
-            MEMOSYNC_MODEL_API_KEY: apiKey,
-            OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
-            OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
-            OPENCODE_DISABLE_CLAUDE_CODE: '1', OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
-            OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: '1',
-          },
-          config: { ...config, permission: { '*': 'deny' } },
-          signal: AbortSignal.timeout(15_000),
-        })
-        const client = createOpencodeClient({ baseUrl: server.url, directory: project, headers: { Authorization: server.authorization } })
-        const session = await client.session.create({ title: 'Local Anthropic protocol test' }, { throwOnError: true, signal: AbortSignal.timeout(5_000) })
-        const result = await client.session.prompt({
-          sessionID: session.data.id,
-          model: { providerID: 'memosync', modelID },
-          parts: [{ type: 'text', text: 'Reply using the local scripted model.' }],
-        }, { throwOnError: true, signal: AbortSignal.timeout(15_000) })
-        expect(result.data.info.error).toBeUndefined()
-        expect(result.data.info.finish).toBe('stop')
-        expect(result.data.parts.filter(part => part.type === 'text').map(part => part.text).join('')).toBe(reply)
+        const runtime: EngineRuntime = { engine: 'opencode', executable: { state: 'ready', path: binary!, version }, env, args: [], model: modelID, isolated: true, connectionId: 'fixtures', opencodeConfig: config }
+        const events: HarnessEvent[] = []
+        const turn = await manager.startTurn({ chatId: 'main', cwd: project, content: 'Reply using the local scripted model.', model: modelID, runtime,
+          executionPolicy: { engine: 'opencode', permission: 'deny' }, signal: AbortSignal.timeout(25_000) })
+        for await (const event of turn.stream) events.push(event)
+        const entries = events.flatMap(event => event.entry ? [event.entry] : [])
+        expect(entries.at(-1)).toMatchObject({ kind: 'result', subtype: 'success' })
+        expect(entries.filter(entry => entry.kind === 'assistant_text').map(entry => entry.text).join('')).toBe(reply)
         expect(fake.requests.length).toBeGreaterThan(0)
         for (const request of fake.requests) {
           expect(request.path).toBe('/anthropic/v1/messages')
@@ -94,7 +89,7 @@ integration('OpenCode Anthropic wire protocol with a local scripted model', () =
           expect(request.apiKey).toBe(scenario.authHeader === 'x-api-key' ? apiKey : null)
         }
       } finally {
-        await server?.close()
+        await manager.dispose()
         fake.close()
         rmSync(root, { recursive: true, force: true })
       }

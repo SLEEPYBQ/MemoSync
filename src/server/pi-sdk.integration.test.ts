@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
+import { AgentCoordinator } from "./agent"
+import { EventStore } from "./event-store"
 import type { HarnessEvent } from "./harness-types"
+import { MemoryService } from "./memory"
+import { createMemoryBranch, type MemoryBranch } from "./memory/branch-runtime"
+import { createCaptureService } from "./memory/capture"
+import { createCheckupService } from "./memory/checkup"
+import { proveNativeMemoryDelivery } from "./fixtures/native-memory-delivery"
 import { PiAgentManager, type StartPiTurnArgs } from "./pi-agent"
 
 // Drives the real Pi SDK against a local endpoint and asserts on the HTTP it
@@ -19,6 +26,7 @@ let root: string
 let cwd: string
 let requests: Request[]
 let replies: Reply[]
+let route: ((latest: string) => Reply) | undefined
 let server: ReturnType<typeof Bun.serve>
 const managers: PiAgentManager[] = []
 
@@ -50,10 +58,12 @@ beforeEach(async () => {
   await mkdir(cwd)
   requests = []
   replies = []
+  route = undefined
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const path = new URL(request.url).pathname
     requests.push({ path, authorization: request.headers.get("authorization"), body: await request.json() })
-    const reply = replies.shift() ?? { text: "done" }
+    const latest = requests.at(-1)!.body.messages?.at(-1)?.content
+    const reply = route?.(typeof latest === "string" ? latest : (latest ?? []).map((part: { text?: string }) => part.text ?? "").join("\n")) ?? replies.shift() ?? { text: "done" }
     const chunks = path.endsWith("/responses") ? responsesChunks("text" in reply ? reply.text : "done") : chatChunks(reply)
     const payload = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n"
     return new Response(payload, { headers: { "content-type": "text/event-stream" } })
@@ -104,6 +114,30 @@ describe("Pi SDK turns", () => {
     expect(requests[0]).toMatchObject({ path: "/v1/chat/completions", authorization: "Bearer fixture-key" })
     expect(toolNames(requests[0]!.body)).toEqual(["bash", "edit", "find", "grep", "ls", "read", "write"])
     expect(sessionToken?.startsWith(join(root, "data/sessions"))).toBe(true)
+  })
+
+  test("Pi prewarm has no forkable token until a real conversation and streams citations before final text", async () => {
+    const pi = manager()
+    expect(await pi.prepareSession(turnArgs())).toBeNull()
+    expect(requests).toHaveLength(0)
+    replies.push({ text: "Streaming [M-01]" })
+    const events: HarnessEvent[] = []
+    for await (const event of (await pi.startTurn(turnArgs({ toolNames: ["read"] }))).stream) events.push(event)
+    const delta = events.findIndex(e => e.type === "assistant_delta")
+    const final = events.findIndex(e => e.entry?.kind === "assistant_text")
+    expect(delta).toBeGreaterThanOrEqual(0)
+    expect(final).toBeGreaterThan(delta)
+    expect(events[delta]!.itemId).toBeTruthy()
+    expect(events[final]!.itemId).toBe(events[delta]!.itemId)
+    expect(events.filter(e => e.type === "assistant_delta").map(e => e.delta).join("")).toBe("Streaming [M-01]")
+    expect(events.filter(e => e.entry?.kind === "assistant_text")).toHaveLength(1)
+    const token = events.find(e => e.type === "session_token")?.sessionToken
+    expect(token).toBeTruthy()
+    expect(await pi.prepareSession(turnArgs({ toolNames: ["read"] }))).toBe(token ?? null)
+    const fork = await run(pi, turnArgs({ chatId: "child", sessionToken: token!, forkSession: true }))
+    expect(fork.result?.isError).toBe(false)
+    expect(fork.sessionToken).not.toBe(token)
+    expect(JSON.stringify(requests.at(-1)?.body.messages)).toContain("Streaming [M-01]")
   })
 
   test("the connection's protocol decides the API, whatever provider it came from", async () => {
@@ -210,4 +244,118 @@ describe("Pi SDK turns", () => {
     expect(sent).toContain("old question")
     expect(sent).toContain("old reply")
   })
+
+  test("native Pi receives one copy of the admitted memory per turn", async () => {
+    // The SDK under test is bundled unless MEMOSYNC_TEST_PI_SDK points at an
+    // external release — pass the override through rather than mislabeling it.
+    await proveNativeMemoryDelivery(root, {
+      engine: "pi", model: "fixture-model", args: [], isolated: true,
+      env: { HOME: root }, executable: { state: "not-needed" }, piConnection: connection(),
+    }, () => requests.map(r => r.body), loadSdk ? { loadSdk } : undefined)
+  }, 50_000)
+
+  test("Pi review through a real SDK fork keeps private analysis out of the main prompt and audits the approved snapshot", async () => {
+    const store = new EventStore(join(root, "review-events"))
+    await store.initialize()
+    const project = await store.openProject(cwd, "Synthetic review")
+    const chat = await store.createChat(project.id)
+    const memory = new MemoryService({ dbPath: ":memory:", dataDir: join(root, "review-memory") })
+    const excluded = memory.store.create({ content: "SYNTHETIC_PRIVATE_OPTION_823", scope: "project", projectId: project.id, type: "fact" }, { actor: "user" })
+    const pi = manager()
+    const resolvePiConnection = async () => connection()
+    const branches: Array<{ purpose?: string; branch: MemoryBranch; parent: string | null }> = []
+    const forbidden = async (): Promise<Record<string, unknown>> => { throw new Error("Unexpected sidecar in native review") }
+    const coordinator = new AgentCoordinator({ store, memory, piManager: pi, resolvePiConnection, memoryPreview: true, memoryBranches: true, onStateChange() {},
+      generateTitle: async () => ({ title: "Synthetic review", usedFallback: true, failureMessage: null }),
+      getMemoryPreviewSettings: () => ({ enabled: true, autoProceedWhenEmpty: false, confirmationMode: "every_turn" }),
+      capture: createCaptureService({ memory, callJson: forbidden }),
+      memoryCheckup: createCheckupService({ memory, callJson: forbidden, listRecentSessions: () => [] }),
+      createMemoryBranch(input) {
+        const branch = createMemoryBranch(input, { piManager: pi, resolvePiConnection })
+        branches.push({ purpose: input.purpose, branch, parent: input.parentSessionToken })
+        return branch
+      },
+    })
+    const candidateText = "Format sample totals as integer cents."
+    const use = "Show the sample total as 1250 cents."
+    const evidence = "Total: 1250 cents."
+    const main: string[] = [], audits: string[] = [], working: string[] = []
+    let id = ""
+    const empty = { conflicts: [], redundancy: [], staleness: [] }
+    const json = (value: unknown) => ({ text: JSON.stringify(value) })
+    route = latest => {
+      if (latest.includes("CANDIDATE EXTRACTION (C)")) return json({ candidates: [{ proposalId: "C:1", content: candidateText, detail: null, topic: null, type: "constraint", scope: "project", abstractionLevel: "contextual", sensitive: false, evidenceClass: "user_stated", retentionDays: null, route: "new", targetId: null, targetVersion: null }] })
+      if (latest.includes("Return a proposal delta")) return json({ upsert: empty, remove: empty })
+      if (latest.includes("MEMORY CHANGES branch (M)")) return json(empty)
+      if (latest.includes("WORKING MEMORY (W)")) {
+        working.push(latest)
+        const picked = { id, why: "Required format", expectedUse: use }
+        return json({ selected: working.length === 1 ? [picked, { id: excluded.id, why: "Optional", expectedUse: "Mention a private option." }] : [picked], reply: "SYNTHETIC_BRANCH_REPLY_741" })
+      }
+      if (latest.includes("POST-TURN AUDIT (A)")) {
+        audits.push(latest)
+        return json({ labels: [{ id, label: "operational", note: "The reply shows cents.", quote: evidence, toolId: null, cause: null, missing: null, impact: null }], summary: `[${id}] determines the total format.` })
+      }
+      main.push(latest)
+      return { text: `${evidence} [${id}]` }
+    }
+    const messages = () => store.getMessages(chat.id)
+    async function until(stage: string, ready: () => boolean) {
+      const end = Date.now() + 12000
+      while (!ready()) {
+        if (Date.now() > end) throw new Error(`Waiting for ${stage}: ${messages().map(m => m.kind).join(",")}`)
+        await Bun.sleep(10)
+      }
+    }
+    try {
+      await coordinator.send({ type: "chat.send", chatId: chat.id, provider: "pi", model: "fixture-model", content: "Remember to express prices in cents. Report a sample total of $12.50." })
+      await until("candidate", () => coordinator.pendingProposalGates.has(chat.id))
+      const candidate = memory.store.list({ status: "candidate" })[0]!
+      expect(candidate.content).toBe(candidateText)
+      expect(main).toHaveLength(0)
+      id = candidate.id
+      memory.store.acceptRevision(id, { actor: "user" })
+      const gate = coordinator.pendingProposalGates.get(chat.id)!
+      await coordinator.respondMemoryProposals({ chatId: chat.id, proposalsId: gate.proposalsId, decision: "reviewed" })
+      await until("selection", () => messages().some(m => m.kind === "memory_preview_relevance"))
+      const preview = messages().find(m => m.kind === "memory_preview")!
+      if (preview.kind !== "memory_preview") throw Error("Missing preview")
+      expect(preview.memories.some(item => item.id === id)).toBe(true)
+      const revision = await coordinator.reviseMemoryPreview({ chatId: chat.id, previewId: preview.previewId, instruction: "SYNTHETIC_REVIEW_ONLY_719: keep only the price rule.", selectedIds: [id, excluded.id] })
+      expect(revision.selectedIds).toEqual([id])
+      expect(working).toHaveLength(2)
+      expect(branches.filter(b => b.purpose === "working-memory")).toHaveLength(1)
+      expect(main).toHaveLength(0)
+      await coordinator.respondMemoryPreview({ chatId: chat.id, previewId: preview.previewId, decision: "go_on", memoryIds: revision.selectedIds })
+      await until("audit", () => messages().some(m => m.kind === "memory_trace" && m.status !== "pending"))
+      expect(main).toHaveLength(1)
+      const request = requests.find(r => JSON.stringify(r.body.messages).includes("<memosync-context>") && !JSON.stringify(r.body.messages).includes("POST-TURN AUDIT (A)"))
+      expect(request).toBeDefined()
+      const sent = JSON.stringify(request!.body.messages)
+      expect(sent.split(candidateText).length - 1).toBe(1)
+      expect(sent.includes(use)).toBe(true)
+      for (const marker of [excluded.content, "SYNTHETIC_BRANCH_REPLY_741", "SYNTHETIC_REVIEW_ONLY_719", "CANDIDATE EXTRACTION (C)"]) expect(sent.includes(marker)).toBe(false)
+      const audit = branches.find(b => b.purpose === "audit")!
+      expect(audit.branch.mode).toBe("fork")
+      expect(audit.parent).toBe(store.requireChat(chat.id).sessionToken)
+      expect(audit.branch.sessionToken).toBeTruthy()
+      expect(audit.branch.sessionToken).not.toBe(audit.parent)
+      expect(audits).toHaveLength(1)
+      const snapshot = JSON.parse(audits[0]!.split("INJECTED MEMORY SNAPSHOT:\n")[1]!.split("\n")[0]!)
+      expect(snapshot).toMatchObject([{ id, content: candidateText, version: memory.store.getById(id)!.version }])
+      expect(snapshot).toHaveLength(1)
+      expect(messages().filter(m => m.kind === "user_prompt")).toHaveLength(1)
+      expect(messages().filter(m => m.kind === "assistant_text")).toMatchObject([{ text: `${evidence} [${id}]` }])
+      expect(messages().filter(m => m.kind === "memory_trace").at(-1)).toMatchObject({ status: "ok", labels: [{ id, label: "operational", quote: evidence, cited: true }] })
+    } finally { await coordinator.shutdownRuntime(); memory.close() }
+  }, 30_000)
+})
+
+test('a missing persisted Pi file cannot be masked by the live cached session', async () => {
+  const pi = manager()
+  const first = await run(pi, turnArgs())
+  const file = first.sessionToken!
+  await rename(file, file + '.moved')
+  await expect(pi.prepareSession(turnArgs({ sessionToken: file }))).rejects.toThrow('Pi session file not found')
+  expect(requests).toHaveLength(1)
 })

@@ -1306,6 +1306,10 @@ export interface MemoryPreviewEntry extends TranscriptEntryBase {
   /** Redesign 2026-08-07: ids the user marked "pay attention" on a previous
    * audit — they seed the injected list with their own source label. */
   attentionIds?: string[]
+  /** Local ACP engines without an analysis grant: selection is manual only. */
+  reviewOnly?: boolean
+  /** The isolated analysis model granted for this turn's suggestions. */
+  analysisModel?: string
 }
 
 /** A turn-scoped instruction that is both reviewed in the UI and injected. */
@@ -1354,6 +1358,17 @@ export interface MemoryInterruptEntry extends TranscriptEntryBase {
     effort?: string
     serviceTier?: "fast"
     planMode: boolean
+    /** Confirmed guidance for this interrupted turn only, before any recovery removals. */
+    expectedUses?: ExpectedMemoryUse[]
+    /** Local ACP engines only: server-owned evidence that a resume must match —
+     * semantic signatures of the delivered selection, the session identity
+     * digest, and the granted analysis target digest when one was used. */
+    localReview?: {
+      signatures: Record<string, string>
+      sessionHash: string
+      analysisHash?: string
+    }
+    nativeReview?: { signatures: Record<string, string>; sessionHash?: string }
   }
   attachments?: ChatAttachment[]
   /** The interrupted turn's working memory, with per-item cited-so-far state in first-mention order. */
@@ -1406,6 +1421,8 @@ export interface MemoryPreviewUpdateEntry extends TranscriptEntryBase {
   memories: Array<{ id: string; content: string; scope: string }>
   relevancePending?: boolean
   attentionIds?: string[]
+  reviewOnly?: boolean
+  analysisModel?: string
 }
 
 /**
@@ -1444,7 +1461,7 @@ export interface MemoryProposalsResultEntry extends TranscriptEntryBase {
 export interface MemoryProposalsDecisionEntry extends TranscriptEntryBase {
   kind: "memory_proposals_decision"
   proposalsId: string
-  decision: "reviewed" | "skipped" | "cancelled" | "expired" | "empty"
+  decision: "reviewed" | "skipped" | "cancelled" | "expired" | "empty" | "failed"
 }
 
 /** One checkup suggestion as persisted on the transcript (content resolves from the DB at render). */
@@ -1578,7 +1595,7 @@ export interface MemoryTransferResultEntry extends TranscriptEntryBase {
 export interface MemoryTransferDecisionEntry extends TranscriptEntryBase {
   kind: "memory_transfer_decision"
   transferId: string
-  decision: "handled" | "skipped" | "cancelled" | "expired" | "empty"
+  decision: "handled" | "skipped" | "cancelled" | "expired" | "empty" | "failed"
 }
 
 /**
@@ -1756,7 +1773,7 @@ export type HydratedTranscriptMessage =
   | ({ kind: "memory_trace"; labels: Array<MemoryTraceEntry["labels"][number] & { userLabel?: MemoryTraceEntry["labels"][number]["label"]; userNote?: string }>; status?: MemoryTraceEntry["status"]; errorClass?: string; dropped?: number; summary?: string; turn?: number; id: string; messageId?: string; timestamp: string; hidden?: boolean })
   | ({ kind: "memory_expired"; ids: string[]; turn?: number; id: string; messageId?: string; timestamp: string; hidden?: boolean })
   | ({ kind: "memory_team_updated"; added: string[]; changed: string[]; removed: string[]; turn?: number; id: string; messageId?: string; timestamp: string; hidden?: boolean })
-  | ({ kind: "memory_preview"; previewId: string; confirmationMode?: MemoryConfirmationMode; confirmationReasons?: MemoryConfirmationReason[]; task?: string; memories: Array<{ id: string; content: string; scope: string }>; transferredIds?: string[]; attention?: PreviewAttention; attentions?: PreviewAttention[]; relevant?: Array<{ id: string; why: string }>; expectedUses?: ExpectedMemoryUse[]; selectionError?: string; selectionErrorUiText?: UiTextReference; relevancePending?: boolean; attentionIds?: string[]; refreshing?: boolean; refreshVersion?: number; turn?: number; decision?: MemoryPreviewDecision | "expired"; decisionAuto?: boolean; decisionAutoReason?: "confirmed"; decisionSelectedIds?: string[]; decisionExpectedUses?: ExpectedMemoryUse[]; id: string; messageId?: string; timestamp: string; hidden?: boolean })
+  | ({ kind: "memory_preview"; previewId: string; confirmationMode?: MemoryConfirmationMode; confirmationReasons?: MemoryConfirmationReason[]; task?: string; memories: Array<{ id: string; content: string; scope: string }>; transferredIds?: string[]; attention?: PreviewAttention; attentions?: PreviewAttention[]; relevant?: Array<{ id: string; why: string }>; expectedUses?: ExpectedMemoryUse[]; selectionError?: string; selectionErrorUiText?: UiTextReference; relevancePending?: boolean; attentionIds?: string[]; reviewOnly?: boolean; analysisModel?: string; refreshing?: boolean; refreshVersion?: number; turn?: number; decision?: MemoryPreviewDecision | "expired"; decisionAuto?: boolean; decisionAutoReason?: "confirmed"; decisionSelectedIds?: string[]; decisionExpectedUses?: ExpectedMemoryUse[]; id: string; messageId?: string; timestamp: string; hidden?: boolean })
   | ({ kind: "memory_proposals"; proposalsId: string; openingReviewId?: string; candidates: MemoryCandidateSnapshot[]; turn?: number; pending?: boolean; decision?: MemoryProposalsDecisionEntry["decision"]; id: string; messageId?: string; timestamp: string; hidden?: boolean })
   | ({ kind: "memory_interrupt"; interruptId: string; memoryId: string; quote?: string; prompt: string; workingSet: Array<{ id: string; cited: boolean }>; turn?: number; resolution?: { correction?: string; action?: "content_fixed" | "usage_correction" | "removed_only"; selectedIds: string[]; enforced?: boolean }; id: string; messageId?: string; timestamp: string; hidden?: boolean })
   | ({ kind: "memory_checkup"; checkupId: string; openingReviewId?: string; turn?: number; pending?: boolean; waiting?: boolean; suggestions?: MemoryCheckupSuggestionSnapshot[]; failedKinds?: MemoryCheckupKind[]; decision?: MemoryCheckupDecisionEntry["decision"]; id: string; messageId?: string; timestamp: string; hidden?: boolean })

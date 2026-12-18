@@ -163,5 +163,16 @@
   "upgrade": "Upgrade",
   "upgrading": "Upgrading…",
   "upgradeFailed": "The upgrade didn’t finish. You can run the command yourself.",
+  "memoryAnalysis": "Memory analysis",
+  "memoryAnalysisDescription": "Let a separate model review memories and audit replies. Off by default.",
+  "memoryAnalysisManual": "Manual review only",
+  "memoryAnalysisNoConnections": "Add a compatible API connection to enable memory analysis.",
+  "memoryAnalysisMissing": "Previously selected connection is unavailable",
+  "memoryAnalysisModel": "Model",
+  "memoryAnalysisEndpoint": "Endpoint",
+  "memoryAnalysisConfirmTitle": "Enable memory analysis for {{engine}}?",
+  "memoryAnalysisDisclosure": "This separate model receives the task, recent conversation, memory pool (including unselected and cross-project items), replies and tool results for review and audit. It cannot use tools. Only the selection and guidance you approve go to the CLI. Model charges may apply.",
+  "memoryAnalysisEnable": "Enable analysis",
+  "opencodeVersionSelect": "Select a compatible OpenCode 1.x or 2.5.1 executable.",
   "signedOutShort": "Not signed in"
 }

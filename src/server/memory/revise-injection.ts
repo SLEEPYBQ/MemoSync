@@ -1,4 +1,5 @@
 import type { UiTextReference } from "../../shared/ui-copy"
+import type { ExpectedMemoryUse } from "../../shared/types"
 // "Ask agent to revise" on the Step 2 gate (redesign 2026-08-07 §3): the
 // developer adjusts the injected set in natural language without leaving the
 // card. The pass gets the pool, the current selection, and the instruction;
@@ -20,6 +21,9 @@ export interface ReviseInjectionResult {
    * about the pool ("[M-12] and [M-31] cover testing; added [M-12]"). */
   reply: string;
   replyUiText?: UiTextReference;
+  /** Branch-backed revisions also return the planner's expected uses for the
+   * revised selection so the card refreshes them without another plan call. */
+  expectedUses?: ExpectedMemoryUse[];
 }
 
 export interface ReviseInjectionService {

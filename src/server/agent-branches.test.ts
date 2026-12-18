@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TranscriptEntry } from '../shared/types';
+import { processTranscriptMessages } from '../client/lib/parseTranscript';
 import { AgentCoordinator } from './agent';
 import type { PiAgentManager } from './pi-agent';
 import type { CodexAppServerManager } from './codex-app-server';
@@ -17,7 +18,14 @@ import { createTransferService } from './memory/transfer';
 import { createTransferDetectService } from './memory/transfer-detect';
 import { handleMemoryRequest } from './memory/routes';
 
-type MainTurnRequest = { content: string; developerInstructions?: string; onDynamicToolCall?: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }> };
+type MainTurnRequest = {
+  content: string;
+  developerInstructions?: string;
+  onDynamicToolCall?: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+  onToolRequest?: (request: {
+    tool: { kind: 'tool'; toolKind: 'exit_plan_mode'; toolName: string; toolId: string; input: Record<string, unknown> };
+  }) => Promise<unknown>;
+};
 type MainSessionRequest = { sessionToken: string | null; pendingForkSessionToken?: string | null; dynamicTools?: Array<{ name: string }> };
 
 class Events implements AsyncIterable<HarnessEvent> {
@@ -62,6 +70,7 @@ async function setup(options: {
   routeToolProposal?: boolean;
   candidate?: (prompt: string, options?: MemoryBranchAskOptions) => Promise<Record<string, unknown>>;
   audit?: () => Promise<void>;
+  listProjects?: () => Array<{ id: string; title: string }>;
   resolveCaptureRuntime?: ConstructorParameters<typeof AgentCoordinator>[0]['resolveCaptureRuntime'];
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'memosync-agent-branches-'));
@@ -113,7 +122,7 @@ async function setup(options: {
     memoryPreview: true, memoryBranches: true,
     capture: createCaptureService({ memory, callJson }),
     memoryCheckup: createCheckupService({ memory, callJson, listRecentSessions: () => [] }),
-    memoryTransferDetect: createTransferDetectService({ memory, callJson, transfer: createTransferService({ callJson }), listRecentSessions: () => [], listProjects: () => [] }),
+    memoryTransferDetect: createTransferDetectService({ memory, callJson, transfer: createTransferService({ callJson }), listRecentSessions: () => [], listProjects: options.listProjects ?? (() => []) }),
     generateTitle: async () => ({ title: 'Payment test', usedFallback: true, failureMessage: null }),
     createMemoryBranch: (input) => {
       branches.push(input);
@@ -157,6 +166,7 @@ async function setup(options: {
     store, memory, item, chat, coordinator, calls, branches, disposed, sidecarCalls, mainTurns, mainSessions, send, start,
     restart: () => new AgentCoordinator(coordinatorArgs),
     emit: (value: HarnessEvent) => queues.at(-1)!.push(value),
+    closeTurn: () => queues.at(-1)!.close(),
     close: () => { queues.forEach((queue) => queue.close()); memory.close(); rmSync(directory, { recursive: true, force: true }); },
   };
 }
@@ -1220,8 +1230,18 @@ describe('AgentCoordinator persistent Codex memory branches', () => {
       const interruption = h.store.getMessages(h.chat.id).find((message) => message.kind === 'memory_interrupt')!;
       if (interruption.kind !== 'memory_interrupt') throw new Error('Interrupt missing');
       const branchesBeforeResume = h.branches.length;
+      const retry = { chatId: h.chat.id, interruptId: interruption.interruptId, selectedIds: [h.item.id], correction: 'continue' };
+      await expect(h.coordinator.resumeInterrupted({ ...retry, selectedIds: [h.item.id, h.item.id] })).rejects.toThrow(/Duplicate/);
+      await h.store.setSessionToken(h.chat.id, null);
+      await expect(h.coordinator.resumeInterrupted(retry)).rejects.toThrow(/session changed/);
+      await h.store.setSessionToken(h.chat.id, 'other-thread');
+      await expect(h.coordinator.resumeInterrupted({ chatId: h.chat.id, interruptId: interruption.interruptId, correction: 'test', selectedIds: [h.item.id] })).rejects.toThrow(/session changed/);
+      expect(h.mainSessions).toHaveLength(1);
+      expect(h.store.getMessages(h.chat.id).some((message) => message.kind === 'memory_interrupt_resolution')).toBe(false);
+      await h.store.setSessionToken(h.chat.id, 'main-session');
       await h.coordinator.resumeInterrupted({ chatId: h.chat.id, interruptId: interruption.interruptId, correction: 'Charge 1250 integer cents.', selectedIds: [h.item.id], enforce: true });
       await until(() => h.mainTurns.length === 2);
+      expect(h.mainSessions[1]).toMatchObject({ allowResumeFallback: false });
       expect(h.mainSessions.map((session) => session.sessionToken)).toEqual(['main-session', 'main-session']);
       expect(h.mainSessions.every((session) => !session.pendingForkSessionToken)).toBe(true);
       expect(h.mainTurns[1]!.developerInstructions).toContain('Charge 1250 integer cents.');
@@ -1279,7 +1299,7 @@ describe('AgentCoordinator persistent Codex memory branches', () => {
       const preview = h.store.getMessages(h.chat.id).find((message) => message.kind === 'memory_preview')!;
       if (preview.kind !== 'memory_preview') throw new Error('Preview missing');
       const revised = await h.coordinator.reviseMemoryPreview({ chatId: h.chat.id, previewId: preview.previewId, selectedIds: [h.item.id], instruction: 'Keep only what is needed to charge this order.' });
-      expect(revised).toEqual({ selectedIds: [h.item.id], reply: 'Kept the enforced money rule for this charge.' });
+      expect(revised).toEqual({ selectedIds: [h.item.id], reply: 'Kept the enforced money rule for this charge.', expectedUses: [{ id: h.item.id, expectedUse: 'Represent the charge amount as integer cents.' }] });
       expect(h.branches.filter((branch) => branch.purpose === 'working-memory')).toHaveLength(1);
       const workingCalls = h.calls.filter((call) => call.purpose === 'working-memory');
       expect(workingCalls).toHaveLength(2);
@@ -1287,6 +1307,113 @@ describe('AgentCoordinator persistent Codex memory branches', () => {
       await h.start();
       expect(h.mainTurns[0]!.developerInstructions).toContain(`ENFORCED THIS RUN: [${h.item.id}]`);
       await h.coordinator.cancel(h.chat.id, { skipPostTurnMemoryPasses: true });
+    } finally { h.close(); }
+  });
+
+  it('candidate rejection settles the visible gate and never releases transfer or main', async () => {
+    const first = deferred<Record<string, unknown>>();
+    const h = await setup({ candidate: () => first.promise, listProjects: () => [{ id: 'other-project', title: 'Other project' }] });
+    try {
+      // An eligible cross-project source rule keeps the Transfer branch live,
+      // proving its presentation barrier never releases on Step 1 failure.
+      h.memory.store.create({ content: 'Cross-project reusable rule', type: 'preference', scope: 'project', projectId: 'other-project' }, { actor: 'user' });
+      await h.send();
+      await until(() => h.store.getMessages(h.chat.id).some((message) => message.kind === 'memory_proposals'));
+      await until(() => h.calls.some((call) => call.purpose === 'transfer'));
+      first.reject(new Error('synthetic candidate failure'));
+      await until(() => h.store.getMessages(h.chat.id).some((message) => message.kind === 'result' && (message as { isError?: boolean }).isError));
+      const rows = h.store.getMessages(h.chat.id);
+      expect(rows.filter((message) => message.kind === 'memory_proposals_decision')).toMatchObject([{ decision: 'failed' }]);
+      expect(rows.some((message) => message.kind === 'memory_proposals_result' || message.kind === 'memory_transfer' || message.kind === 'memory_preview')).toBe(false);
+      expect(h.coordinator.pendingTransferGates.has(h.chat.id)).toBe(false);
+      expect(h.mainTurns).toHaveLength(0);
+    } finally { h.close(); }
+  });
+
+  it('go_on rejects stale or duplicated working-memory echo and accepts the exact revised guidance', async () => {
+    const longUse = 'x'.repeat(219) + ' extra';
+    let h!: Awaited<ReturnType<typeof setup>>;
+    h = await setup({
+      working: (prompt) => prompt.includes('REVISE_LONG')
+        ? { selected: [{ id: h.item.id, why: 'Revised', expectedUse: longUse }], reply: 'Revised the use.' }
+        : { selected: [{ id: h.item.id, why: 'Original', expectedUse: 'original' }], reply: 'Kept the rule.' },
+    });
+    try {
+      await h.send();
+      await until(() => h.store.getMessages(h.chat.id).some((message) => message.kind === 'memory_preview_relevance'));
+      const preview = h.store.getMessages(h.chat.id).find((message) => message.kind === 'memory_preview')!;
+      if (preview.kind !== 'memory_preview') throw new Error('Preview missing');
+      const revised = await h.coordinator.reviseMemoryPreview({ chatId: h.chat.id, previewId: preview.previewId, selectedIds: [h.item.id], instruction: 'REVISE_LONG' });
+      // Display is capped before render: 219 x's + the cut whitespace is trimmed.
+      expect(revised.expectedUses).toEqual([{ id: h.item.id, expectedUse: 'x'.repeat(219) }]);
+      const respond = (expectedUses: Array<{ id: string; expectedUse: string }>) => h.coordinator.respondMemoryPreview({
+        chatId: h.chat.id, previewId: preview.previewId, decision: 'go_on', memoryIds: [h.item.id], expectedUses,
+      });
+      // Stale pre-revision echo rejects without a decision or a boot.
+      await expect(respond([{ id: h.item.id, expectedUse: 'original' }])).rejects.toThrow(/Working memory/);
+      // Duplicated echo entries reject the same way.
+      await expect(respond([
+        { id: h.item.id, expectedUse: 'x'.repeat(219) },
+        { id: h.item.id, expectedUse: 'x'.repeat(219) },
+      ])).rejects.toThrow(/Working memory/);
+      expect(h.store.getMessages(h.chat.id).some((message) => message.kind === 'memory_preview_decision')).toBe(false);
+      expect(h.mainTurns).toHaveLength(0);
+      // Reopening/rehydrating after revision restores the revised guidance, so Start accepts it.
+      const hydrated = processTranscriptMessages(h.store.getMessages(h.chat.id))
+        .find((message) => message.kind === 'memory_preview' && message.previewId === preview.previewId);
+      if (!hydrated || hydrated.kind !== 'memory_preview') throw new Error('Hydrated preview missing');
+      expect(hydrated.expectedUses).toEqual(revised.expectedUses);
+
+      // The gate stays retryable: the exact revised echo boots exactly once.
+      await respond(hydrated.expectedUses!);
+      await until(() => h.mainTurns.length === 1);
+      expect(h.mainTurns[0]!.developerInstructions).toContain('x'.repeat(219));
+      expect(h.mainTurns[0]!.developerInstructions).not.toContain(longUse);
+      const decision = h.store.getMessages(h.chat.id).find((message) => message.kind === 'memory_preview_decision')!;
+      if (decision.kind !== 'memory_preview_decision') throw new Error('Decision missing');
+      expect(decision.expectedUses).toEqual(revised.expectedUses);
+      await h.coordinator.cancel(h.chat.id, { skipPostTurnMemoryPasses: true });
+    } finally { h.close(); }
+  });
+
+  it('plan-approval continuation with clear context preserves confirmed expected-use guidance and audit context', async () => {
+    const h = await setup();
+    try {
+      await h.coordinator.send({ type: 'chat.send', chatId: h.chat.id, provider: 'codex', model: 'gpt-5.4', content: 'Plan the charge flow', planMode: true });
+      await until(() => h.store.getMessages(h.chat.id).some((message) => message.kind === 'memory_preview_relevance'));
+      await h.start();
+
+      // Emit an exit_plan_mode approval request on the planning turn and approve with Clear Context.
+      const pendingPlan = h.mainTurns[0]!.onToolRequest!({
+        tool: {
+          kind: 'tool',
+          toolKind: 'exit_plan_mode',
+          toolName: 'ExitPlanMode',
+          toolId: 'plan-exit-1',
+          input: { plan: '1. Convert USD to integer cents.', summary: 'Charge plan' },
+        },
+      });
+      await until(() => h.coordinator.getPendingTool(h.chat.id)?.toolKind === 'exit_plan_mode');
+      const toolUseId = h.coordinator.getPendingTool(h.chat.id)!.toolUseId;
+      await h.coordinator.respondTool({
+        type: 'chat.respondTool',
+        chatId: h.chat.id,
+        toolUseId,
+        result: { confirmed: true, clearContext: true },
+      });
+      await pendingPlan;
+      h.closeTurn();
+
+      // The continuation starts a fresh thread and still carries the confirmed guidance.
+      await until(() => h.mainTurns.length === 2);
+      expect(h.mainSessions[1]!.sessionToken).toBeNull();
+      expect(h.mainTurns[1]!.developerInstructions).toContain('Represent the charge amount as integer cents.');
+
+      // Post-turn audit on the continuation also receives the preserved expected-use guidance.
+      await finish(h, 'fresh-exec-session');
+      await until(() => h.calls.some((call) => call.purpose === 'audit'));
+      const auditCall = h.calls.find((call) => call.purpose === 'audit')!;
+      expect(auditCall.prompt).toContain('Represent the charge amount as integer cents.');
     } finally { h.close(); }
   });
 });
