@@ -8,7 +8,7 @@ import { discovery, type NativeCommandRuntime } from "./command-registry"
 import type { HarnessEvent, HarnessToolRequest, HarnessTurn } from "./harness-types"
 import { resolveEngineRuntime, type EngineRuntime } from "./model-access/runtime"
 import { executableLauncher } from "./model-access/launcher"
-import { killProcessTree } from "./process-utils"
+import { AcpConnection, boundedWait, terminateAcpProcess } from "./acp-client"
 import type { NativeExecutionPolicy } from "../shared/harness-capabilities"
 import type { AntigravityParentLaunch } from "./memory/parent-launch"
 
@@ -169,15 +169,8 @@ export function translateAntigravityTool(
   }
 }
 
-interface PendingRequest {
-  method: string
-  resolve: (result: unknown) => void
-  reject: (error: Error) => void
-}
-
 const CANCEL_GRACE_MS = 300
 const CLOSE_REQUEST_TIMEOUT_MS = 300
-const EXIT_GRACE_MS = 200
 
 function isRecoverableAntigravityResumeError(error: unknown): boolean {
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
@@ -198,143 +191,8 @@ function unwrapAcpContentBlocks(blocks: unknown[]): unknown[] {
   })
 }
 
-export class AntigravityAcpConnection {
-  private nextId = 1
-  private buffered = ""
-  private readonly pending = new Map<string, PendingRequest>()
-  private failed: Error | undefined
-  exited = false
-  readonly closedPromise: Promise<void>
-  onNotification?: (method: string, params: JsonObject) => void
-  onServerRequest?: (id: string | number, method: string, params: JsonObject) => void
-  onProtocolError?: (error: Error) => void
-  onClose?: (error: Error) => void
-  constructor(readonly child: ChildProcess) {
-    let resolveClosed!: () => void
-    this.closedPromise = new Promise<void>(resolve => { resolveClosed = resolve })
-    child.stdout?.setEncoding("utf8")
-    child.stdout?.on("data", (chunk: string) => this.read(chunk))
-    child.stdout?.once("end", () => {
-      if (!this.failed && this.buffered.trim()) this.read("\n")
-    })
-    const close = (error: Error) => {
-      this.exited = true
-      resolveClosed()
-      if (this.failed) return
-      this.failed = error
-      this.buffered = ""
-      for (const pending of Array.from(this.pending.values())) pending.reject(error)
-      this.pending.clear()
-      this.onClose?.(error)
-    }
-    child.once("exit", () => { this.exited = true })
-    child.once("error", error => close(error))
-    child.once("close", () => close(new Error("Antigravity ACP process exited")))
-    child.stdin?.on("error", () => {
-      if (!this.failed) {
-        this.failed = new Error("Antigravity ACP stdin closed")
-        this.buffered = ""
-        for (const pending of Array.from(this.pending.values())) pending.reject(this.failed)
-        this.pending.clear()
-        this.onClose?.(this.failed)
-      }
-    })
-  }
-  get isClosed() { return Boolean(this.failed) || this.exited }
-  private read(chunk: string) {
-    if (this.failed) return
-    this.buffered += chunk
-    for (let end = this.buffered.indexOf("\n"); end >= 0; end = this.buffered.indexOf("\n")) {
-      if (this.failed) return
-      const line = this.buffered.slice(0, end).trim()
-      this.buffered = this.buffered.slice(end + 1)
-      if (!line) continue
-      let message: JsonObject
-      try { message = record(JSON.parse(line)) } catch { continue }
-      const method = text(message.method)
-      const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined
-      if (method && id !== undefined) {
-        if (this.onServerRequest) this.onServerRequest(id, method, record(message.params))
-        else try { this.respondError(id, -32601, `Method not found: ${method}`) } catch {}
-      } else if (method && message.id === null) {
-        try { this.respondError(null, -32600, `Invalid Request: ${method}`) } catch {}
-      } else if (method) {
-        this.onNotification?.(method, record(message.params))
-      } else if (id !== undefined) {
-        const pending = this.pending.get(String(id))
-        if (!pending) continue
-        this.pending.delete(String(id))
-        if (message.error != null) {
-          const error = record(message.error)
-          pending.reject(new Error(text(error.message) || `Antigravity ${pending.method} failed`))
-        } else pending.resolve(message.result)
-      } else if (message.error != null) {
-        const error = record(message.error)
-        const protocolError = new Error(text(error.message) || "Antigravity ACP protocol error")
-        if (this.pending.size > 0) {
-          for (const pending of Array.from(this.pending.values())) pending.reject(protocolError)
-          this.pending.clear()
-        } else {
-          this.onProtocolError?.(protocolError)
-        }
-      }
-    }
-    if (this.buffered.length > 4 * 1024 * 1024) {
-      this.fail(new Error("Antigravity ACP message buffer limit"))
-    }
-  }
-  write(message: JsonObject) {
-    if (this.failed) throw this.failed
-    if (!this.child.stdin || this.child.stdin.destroyed) throw new Error("Antigravity ACP stdin closed")
-    this.child.stdin.write(`${JSON.stringify(message)}\n`)
-  }
-  request(method: string, params: JsonObject, timeoutMs = 15_000, signal?: AbortSignal): Promise<JsonObject> {
-    if (this.failed) return Promise.reject(this.failed)
-    if (signal?.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Antigravity request aborted"))
-    const id = this.nextId++
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener("abort", onAbort)
-      }
-      const onAbort = () => {
-        this.pending.delete(String(id))
-        cleanup()
-        reject(signal?.reason instanceof Error ? signal.reason : new Error(`Antigravity ${method} cancelled`))
-      }
-      const timer = setTimeout(() => {
-        this.pending.delete(String(id))
-        cleanup()
-        reject(new Error(`Antigravity ${method} timed out`))
-      }, timeoutMs)
-      signal?.addEventListener("abort", onAbort, { once: true })
-      this.pending.set(String(id), {
-        method,
-        resolve: result => { cleanup(); resolve(record(result)) },
-        reject: error => { cleanup(); reject(error) },
-      })
-      try { this.write({ jsonrpc: "2.0", id, method, params }) }
-      catch (error) { this.pending.delete(String(id)); cleanup(); reject(error) }
-    })
-  }
-  respond(id: string | number, result: JsonObject) {
-    this.write({ jsonrpc: "2.0", id, result })
-  }
-  respondError(id: string | number | null, code: number, message: string) {
-    this.write({ jsonrpc: "2.0", id, error: { code, message } })
-  }
-  notify(method: string, params: JsonObject) {
-    this.write({ jsonrpc: "2.0", method, params })
-  }
-  fail(error: Error) {
-    if (!this.failed) {
-      this.failed = error
-      this.buffered = ""
-      for (const pending of Array.from(this.pending.values())) pending.reject(error)
-      this.pending.clear()
-      this.onClose?.(error)
-    }
-  }
+export class AntigravityAcpConnection extends AcpConnection {
+  constructor(child: ChildProcess) { super(child, "Antigravity") }
 }
 
 interface AdvertisedCommand {
@@ -347,7 +205,6 @@ interface ChatAcp {
   instance: string
   key: string
   cwd: string
-  child: ChildProcess
   connection: AntigravityAcpConnection
   runtime: EngineRuntime
   agentCapabilities?: JsonObject
@@ -396,14 +253,6 @@ const MAX_TRACKED_SESSION_CWDS = 1024
 const sameCwd = (left: string, right: string) =>
   process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right
 
-function boundedWait(promise: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  return Promise.race([
-    promise.then(() => {}, () => {}),
-    new Promise<void>(resolve => { timer = setTimeout(resolve, ms) }),
-  ]).finally(() => { if (timer) clearTimeout(timer) })
-}
-
 export class AntigravityAgentManager {
   private readonly chats = new Map<string, ChatAcp>()
   private readonly pending = new Map<string, { promise: Promise<ChatAcp>; controller: AbortController }>()
@@ -413,52 +262,6 @@ export class AntigravityAgentManager {
   private readonly sessionCwds = new Map<string, string>()
   private disposed = false
   constructor(private readonly spawnProcess: typeof spawn = spawn) {}
-
-  private async terminateProcessTree(child: ChildProcess, connection: AntigravityAcpConnection) {
-    const pid = child.pid
-    const validPid = typeof pid === "number" && Number.isInteger(pid) && pid > 1 && pid !== process.pid
-    if (process.platform === "win32") {
-      // Kill the tree before closing stdin so a parent exiting on EOF cannot
-      // bypass taskkill /T /F (process-utils skips already-exited children).
-      if (!connection.exited && child.exitCode == null && child.signalCode == null) {
-        await killProcessTree(child).catch(() => {})
-      }
-      try { child.stdin?.end() } catch {}
-      await boundedWait(connection.closedPromise, EXIT_GRACE_MS)
-      return
-    }
-    const signalGroup = (signal: NodeJS.Signals | 0) => {
-      if (!validPid) return false
-      try { process.kill(-pid, signal); return true } catch { return false }
-    }
-    try { child.stdin?.end() } catch {}
-    // Signal the detached process group so descendants receive SIGTERM even if
-    // the root CLI already exited during session/close or stdin EOF.
-    const signalledGroup = signalGroup("SIGTERM")
-    if (!signalledGroup && !connection.exited && child.exitCode == null && child.signalCode == null) {
-      try { child.kill("SIGTERM") } catch {}
-    }
-    const graceDeadline = Date.now() + EXIT_GRACE_MS
-    if (!connection.exited && child.exitCode == null && child.signalCode == null) {
-      await boundedWait(connection.closedPromise, EXIT_GRACE_MS)
-    }
-    if (signalledGroup) {
-      while (signalGroup(0) && Date.now() < graceDeadline) {
-        await new Promise(resolve => setTimeout(resolve, 25))
-      }
-    }
-    if (!connection.exited && child.exitCode == null && child.signalCode == null) {
-      await killProcessTree(child).catch(() => {})
-    }
-    if (signalGroup(0)) {
-      signalGroup("SIGKILL")
-      const killDeadline = Date.now() + EXIT_GRACE_MS
-      while (signalGroup(0) && Date.now() < killDeadline) {
-        await new Promise(resolve => setTimeout(resolve, 25))
-      }
-    }
-    await boundedWait(connection.closedPromise, EXIT_GRACE_MS)
-  }
 
   private async stop(chat: ChatAcp) {
     if (chat.closed) return
@@ -480,7 +283,7 @@ export class AntigravityAgentManager {
     }
     chat.connection.fail(new Error("Antigravity session closed"))
     chat.commandListeners.clear()
-    await this.terminateProcessTree(chat.child, chat.connection)
+    await terminateAcpProcess(chat.connection)
   }
   hasSession(chatId: string) { return Boolean(this.chats.get(chatId) && !this.chats.get(chatId)!.closed) }
   getCommandRuntime(chatId: string): NativeCommandRuntime | undefined {
@@ -635,7 +438,6 @@ export class AntigravityAgentManager {
       instance: crypto.randomUUID(),
       key,
       cwd: args.cwd,
-      child,
       connection,
       runtime,
       commands: new Map(),
@@ -666,22 +468,13 @@ export class AntigravityAgentManager {
       else try { connection.respondError(id, -32601, `Method not found: ${method}`) } catch {}
     }
     try {
-      const result = await connection.request("initialize", {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false }, terminal: false,
-          session: { configOptions: { boolean: {} }, notices: {} }, plan: {},
-        },
-        clientInfo: { name: "memosync", title: "MemoSync", version: "0" },
-      }, 10_000, args.signal)
-      if (result.protocolVersion !== 1) throw new Error("Antigravity ACP protocol version unsupported")
-      chat.agentCapabilities = record(result.agentCapabilities)
+      chat.agentCapabilities = (await connection.initialize(args.signal)).agentCapabilities
       args.signal?.throwIfAborted()
       if (this.disposed || generation !== (this.generations.get(args.chatId) ?? 0)) throw new Error("Antigravity start cancelled")
       this.chats.set(args.chatId, chat)
       return chat
     } catch (error) {
-      await this.terminateProcessTree(child, connection).catch(() => {})
+      await terminateAcpProcess(connection).catch(() => {})
       const detail = stderr.trim()
       throw error instanceof Error && detail ? new Error(`${error.message}${error.message.includes(detail) ? "" : `: ${detail}`}`) : error
     }
