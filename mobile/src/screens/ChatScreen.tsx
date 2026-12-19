@@ -215,6 +215,14 @@ function toolInputSummary(input: unknown): string {
       return value.length > 92 ? `${value.slice(0, 91)}…` : value
     }
   }
+  const questions = record.questions
+  if (Array.isArray(questions) && questions[0] && typeof questions[0] === "object") {
+    const question = (questions[0] as { question?: unknown }).question
+    if (typeof question === "string" && question.trim()) {
+      const firstLine = question.trim().split("\n")[0] ?? question.trim()
+      return firstLine.length > 92 ? `${firstLine.slice(0, 91)}…` : firstLine
+    }
+  }
   try {
     const json = JSON.stringify(input)
     return json.length > 92 ? `${json.slice(0, 91)}…` : json
