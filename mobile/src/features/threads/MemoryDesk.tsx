@@ -867,6 +867,8 @@ export function MemoryDesk() {
             borderTopRightRadius: 22,
             backgroundColor: c.background,
             paddingBottom: Math.max(insets.bottom, 12),
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
             flexShrink: 1,
           }}
         >

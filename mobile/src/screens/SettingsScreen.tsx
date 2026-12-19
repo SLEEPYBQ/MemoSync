@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from "react"
 import { Alert, ScrollView, StyleSheet, View } from "react-native"
+import { useNavigation } from "@react-navigation/native"
+import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { spacing, useTheme } from "../theme"
+import { ScreenHeader } from "../components/ScreenHeader"
+import { horizontalContentInset } from "../lib/layout"
+import { paneInsets, useLayoutEdges } from "../lib/layoutEdges"
 import { useHostStore } from "../lib/hostStore"
 import { getSocket, type SocketStatus } from "../lib/socket"
 import { FormSection } from "../components/ui/FormSection"
@@ -21,6 +26,9 @@ function connectionCopy(status: SocketStatus): { label: string; tone: "success" 
  */
 export function SettingsScreen() {
   const { colors } = useTheme()
+  const navigation = useNavigation()
+  const insets = useSafeAreaInsets()
+  const contentInset = horizontalContentInset(paneInsets(insets, useLayoutEdges()), spacing.lg)
   const credentials = useHostStore((s) => s.credentials)
   const forget = useHostStore((s) => s.forget)
   const [socketStatus, setSocketStatus] = useState<SocketStatus>("disconnected")
@@ -51,7 +59,16 @@ export function SettingsScreen() {
   const connection = connectionCopy(socketStatus)
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: colors.background }} contentContainerStyle={styles.content}>
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <ScreenHeader title="Settings" onBack={() => navigation.goBack()} />
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={[
+          styles.content,
+          contentInset,
+          { paddingBottom: Math.max(insets.bottom, spacing.xxl) },
+        ]}
+      >
       <FormSection
         title="Paired host"
         footer="The device token is stored in this device’s keychain and is only ever sent to this host."
@@ -88,13 +105,13 @@ export function SettingsScreen() {
           onPress={confirmForget}
         />
       </FormSection>
-    </ScrollView>
+      </ScrollView>
+    </View>
   )
 }
 
 const styles = StyleSheet.create({
   content: {
-    paddingHorizontal: spacing.lg,
     paddingTop: spacing.lg,
     paddingBottom: spacing.xxl,
     gap: spacing.xl,
