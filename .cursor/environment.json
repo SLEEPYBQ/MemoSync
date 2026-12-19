@@ -1,0 +1,4 @@
+{
+  "platform": "macos",
+  "install": "bash .cursor/install-macos.sh"
+}
