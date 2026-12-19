@@ -17,6 +17,7 @@ import { CameraView, useCameraPermissions } from "expo-camera"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { Ionicons } from "@expo/vector-icons"
 import { cardShadow, colorWithAlpha, radius, spacing, typeScale, useTheme } from "../theme"
+import { horizontalContentInset } from "../lib/layout"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
 import { Button } from "../components/ui/Button"
 import {
@@ -402,7 +403,16 @@ export function PairingScreen() {
           onBarcodeScanned={handleScanned}
         />
         <View style={styles.scannerReticle} pointerEvents="none" />
-        <View style={[styles.scannerOverlay, { bottom: Math.max(insets.bottom, spacing.lg) + spacing.xl }]}>
+        <View
+          style={[
+            styles.scannerOverlay,
+            {
+              bottom: Math.max(insets.bottom, spacing.lg) + spacing.xl,
+              left: insets.left + spacing.xl,
+              right: insets.right + spacing.xl,
+            },
+          ]}
+        >
           <Text style={styles.scannerHint} accessibilityLiveRegion="polite">
             {invalidQr ? "This isn’t a MemoSync pairing QR code." : "Point at the QR code in MemoSync settings"}
           </Text>
@@ -420,6 +430,7 @@ export function PairingScreen() {
         style={[styles.flex, { backgroundColor: colors.background }]}
         contentContainerStyle={[
           styles.content,
+          horizontalContentInset(insets, spacing.xl),
           {
             paddingTop: Math.max(insets.top + spacing.lg, spacing.xxl),
             paddingBottom: Math.max(insets.bottom + spacing.lg, spacing.xxl),
@@ -586,7 +597,6 @@ const styles = StyleSheet.create({
   content: {
     flexGrow: 1,
     justifyContent: "center",
-    paddingHorizontal: spacing.xl,
     paddingVertical: spacing.xxl,
   },
   inner: {
@@ -723,8 +733,6 @@ const styles = StyleSheet.create({
   scannerOverlay: {
     position: "absolute",
     bottom: spacing.xxl * 1.7,
-    left: spacing.xl,
-    right: spacing.xl,
     alignItems: "center",
     gap: spacing.lg,
   },
