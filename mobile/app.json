@@ -3,6 +3,7 @@
     "name": "MemoSync",
     "slug": "memosync-mobile",
     "version": "0.1.0",
+    "icon": "./assets/memosync-icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
@@ -22,6 +23,7 @@
       "softwareKeyboardLayoutMode": "resize"
     },
     "plugins": [
+      "./plugins/withIosSimulatorLaunch",
       [
         "expo-camera",
         {
