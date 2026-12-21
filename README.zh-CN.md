@@ -131,7 +131,7 @@ MemoSync 是一个本地运行的工作台，支持 Claude Code、Codex、Pi 和
 - **Windows x64：**运行按用户安装的 `Setup.exe`，或解压 ZIP 后运行 `MemoSync.exe`。
 - **Linux x64：**Debian/Ubuntu 可安装 `.deb`；其他兼容发行版可给 AppImage 添加执行权限后运行。
 
-应用还没有经过 Apple 公证，第一次打开会被 macOS 拦下。先尝试打开一次，再到**系统设置 → 隐私与安全性**，点**仍要打开**。
+从 v0.50.0 起，两个架构的 macOS 版本均使用 Developer ID 签名，并通过 Apple 公证。
 
 Windows 安装包尚未配置发布者签名。Linux 需要图形会话和 Electron 沙箱支持，Ubuntu 建议使用 `.deb` 包。
 
