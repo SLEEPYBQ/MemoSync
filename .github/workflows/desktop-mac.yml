@@ -40,7 +40,10 @@ jobs:
             platform: linux
             architecture: x64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.platform == 'darwin' && 345 || 90 }}
+    permissions:
+      actions: read
+      contents: read
     env:
       MEMOSYNC_TARGET_PLATFORM: ${{ matrix.platform }}
       MEMOSYNC_TARGET_ARCH: ${{ matrix.architecture }}
@@ -67,7 +70,21 @@ jobs:
       - name: Stage native macOS runtime
         if: runner.os == 'macOS'
         run: bun run desktop/prepare.ts
+      - name: Restore the previous Apple submission from this run
+        if: runner.os == 'macOS' && github.run_attempt > 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prefix="notary-$MEMOSYNC_TARGET_ARCH-"
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+            jq -r --arg prefix "$prefix" '[.artifacts[] | select(.name | startswith($prefix))] | max_by(.id).name // empty')
+          if [[ -n "$previous" ]]; then
+            gh run download "$GITHUB_RUN_ID" --name "$previous" --dir desktop/build/notary
+          fi
       - name: Sign and notarize the app and disk image
+        id: sign
+        timeout-minutes: 300
         if: runner.os == 'macOS'
         env:
           MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
@@ -75,6 +92,15 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: bash desktop/sign-mac.sh
+      - name: Preserve pending submissions for Re-run failed jobs
+        if: failure() && steps.sign.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notary-${{ matrix.architecture }}-${{ github.run_attempt }}
+          path: desktop/build/notary/
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 0
       - name: Test desktop host policies and lifecycle
         run: node --test desktop/policy.test.cjs desktop/window-lifecycle.test.cjs desktop/ui-preferences.test.cjs desktop/updater.test.cjs desktop/update-ipc.test.cjs
       - name: Test release asset validation
