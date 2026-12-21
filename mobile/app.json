@@ -4,7 +4,7 @@
     "slug": "memosync-mobile",
     "version": "0.1.0",
     "icon": "./assets/memosync-icon.png",
-    "orientation": "portrait",
+    "orientation": "default",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "backgroundColor": "#fbfbfa",

@@ -19,8 +19,10 @@ import {
 } from "react-native"
 import type { NativeStackScreenProps } from "@react-navigation/native-stack"
 import { useIsFocused } from "@react-navigation/native"
-import { useHeaderHeight } from "@react-navigation/elements"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
+import { ScreenHeader } from "../components/ScreenHeader"
+import { horizontalContentInset } from "../lib/layout"
+import { paneInsets, useLayoutEdges } from "../lib/layoutEdges"
 import { Ionicons } from "@expo/vector-icons"
 import { cardShadow, colorWithAlpha, radius, spacing, useTheme } from "../theme"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
@@ -734,8 +736,9 @@ export function ChatScreen({ route, navigation }: Props) {
   const { chatId, title } = route.params
   const { colors, dark } = useTheme()
   const insets = useSafeAreaInsets()
-  const headerHeight = useHeaderHeight()
   const focused = useIsFocused()
+  const pane = paneInsets(insets, useLayoutEdges())
+  const contentInset = horizontalContentInset(pane, spacing.lg)
   const credentials = useHostStore((s) => s.credentials)
   const [chatView, setChatView] = useState<CommittedChatView>(EMPTY_CHAT_VIEW)
   const snapshot = chatView.snapshot
@@ -1005,12 +1008,12 @@ export function ChatScreen({ route, navigation }: Props) {
   const streamingText = snapshot?.runtime.streamingText ?? null
   const active = isActiveStatus(status)
 
-  useEffect(() => {
-    navigation.setOptions({
-      // Generated and renamed titles live in the snapshot; the route param is
-      // only the list-row label that opened the screen.
-      title: snapshot?.runtime.title || title || "Chat",
-      headerRight: () => (
+  const chatTitle = snapshot?.runtime.title || title || "Chat"
+  const chatHeader = (
+    <ScreenHeader
+      title={chatTitle}
+      onBack={() => navigation.goBack()}
+      right={
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {active ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1042,18 +1045,9 @@ export function ChatScreen({ route, navigation }: Props) {
             <Ionicons name="library-outline" size={21} color={colors.foreground} />
           </Pressable>
         </View>
-      ),
-    })
-  }, [
-    navigation,
-    snapshot?.runtime.title,
-    title,
-    active,
-    status,
-    colors,
-    openDesk,
-    memoryGateState.hasParkedGate,
-  ])
+      }
+    />
+  )
 
   useEffect(() => {
     const socket = getSocket()
@@ -1690,9 +1684,12 @@ export function ChatScreen({ route, navigation }: Props) {
 
   if (missing) {
     return (
-      <View style={[styles.centered, { backgroundColor: colors.background }]}>
-        <Text style={[styles.missingTitle, { color: colors.foreground }]}>Chat not found</Text>
-        <Text style={[styles.missingBody, { color: colors.mutedForeground }]}>It may have been deleted, archived, or its project hidden on the host.</Text>
+      <View style={[styles.container, { backgroundColor: colors.background }]}>
+        {chatHeader}
+        <View style={styles.centered}>
+          <Text style={[styles.missingTitle, { color: colors.foreground }]}>Chat not found</Text>
+          <Text style={[styles.missingBody, { color: colors.mutedForeground }]}>It may have been deleted, archived, or its project hidden on the host.</Text>
+        </View>
       </View>
     )
   }
@@ -1723,7 +1720,6 @@ export function ChatScreen({ route, navigation }: Props) {
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: colors.background }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
-      keyboardVerticalOffset={headerHeight}
     >
       {socketStatus !== "connected" ? (
         <View style={styles.connectionRow}>
@@ -1770,7 +1766,7 @@ export function ChatScreen({ route, navigation }: Props) {
               editor={editor}
             />
           )}
-          contentContainerStyle={styles.transcriptContent}
+          contentContainerStyle={[styles.transcriptContent, contentInset]}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           maintainVisibleContentPosition={!atEnd || historyLoading ? { minIndexForVisible: 0 } : undefined}
@@ -1873,6 +1869,7 @@ export function ChatScreen({ route, navigation }: Props) {
                 backgroundColor: colors.card,
                 borderColor: colors.border,
                 opacity: pressed ? 0.8 : 1,
+                right: contentInset.paddingRight,
               },
             ]}
           >
@@ -1887,7 +1884,8 @@ export function ChatScreen({ route, navigation }: Props) {
       {reviewing && (!recoveryFocus || recoveryFocus === recovery?.interruptId) && !inlineInputFocused ? (
         <View
           style={{
-            paddingHorizontal: 16,
+            paddingLeft: contentInset.paddingLeft,
+            paddingRight: contentInset.paddingRight,
             borderTopColor: colors.border,
             borderTopWidth: StyleSheet.hairlineWidth,
             backgroundColor: colors.card,
@@ -1949,7 +1947,16 @@ export function ChatScreen({ route, navigation }: Props) {
         </View>
       ) : null}
       {(!reviewing || followUpOpen) && !inlineInputFocused && !recoveryFocus ? (
-        <View style={[styles.composerRegion, { paddingBottom: Math.max(insets.bottom, spacing.sm) }]}>
+        <View
+          style={[
+            styles.composerRegion,
+            {
+              paddingBottom: Math.max(insets.bottom, spacing.sm),
+              paddingLeft: contentInset.paddingLeft,
+              paddingRight: contentInset.paddingRight,
+            },
+          ]}
+        >
           {queuedMessages.length > 0 ? (
             <ScrollView style={styles.queueScroll} nestedScrollEnabled keyboardShouldPersistTaps="handled">
               <View style={styles.queueList}>
@@ -2242,7 +2249,10 @@ export function ChatScreen({ route, navigation }: Props) {
   return (
     <DeskContext.Provider value={desk}>
       <CitationContext.Provider value={desk.citations}>
-        {chat}
+        <View style={[styles.container, { backgroundColor: colors.background }]}>
+          {chatHeader}
+          {chat}
+        </View>
         <MemoryDesk />
       </CitationContext.Provider>
     </DeskContext.Provider>
@@ -2298,7 +2308,6 @@ const styles = StyleSheet.create({
   },
   transcriptContent: {
     flexGrow: 1,
-    paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
     paddingBottom: spacing.lg,
     gap: spacing.md,
@@ -2527,7 +2536,6 @@ const styles = StyleSheet.create({
     textAlignVertical: "top",
   },
   composerRegion: {
-    paddingHorizontal: spacing.md,
     paddingTop: spacing.xs,
     gap: spacing.sm,
   },

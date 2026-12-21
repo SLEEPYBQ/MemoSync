@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react"
 import { Image, Pressable, SectionList, StyleSheet, Text, View } from "react-native"
 import type { NativeStackScreenProps } from "@react-navigation/native-stack"
+import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { Ionicons } from "@expo/vector-icons"
 import { radius, spacing, useTheme } from "../theme"
+import { ScreenHeader } from "../components/ScreenHeader"
+import { horizontalContentInset } from "../lib/layout"
+import { paneInsets, useLayoutEdges } from "../lib/layoutEdges"
 import { MOBILE_TYPOGRAPHY } from "../lib/typography"
 import { getSocket, type SocketStatus } from "../lib/socket"
 import { useHostStore } from "../lib/hostStore"
@@ -18,7 +22,9 @@ import type {
 } from "../types"
 import type { RootStackParamList } from "../navigation"
 
-type Props = NativeStackScreenProps<RootStackParamList, "Projects">
+type Props = {
+  navigation: Pick<NativeStackScreenProps<RootStackParamList, "Projects">["navigation"], "navigate" | "isFocused">
+}
 
 interface ChatListItem {
   chatId: string
@@ -129,6 +135,8 @@ function SectionPath({ path, colors }: { path: string; colors: ReturnType<typeof
  */
 export function ProjectsScreen({ navigation }: Props) {
   const { colors } = useTheme()
+  const insets = useSafeAreaInsets()
+  const contentInset = horizontalContentInset(paneInsets(insets, useLayoutEdges()), spacing.lg)
   const credentials = useHostStore((s) => s.credentials)
   const [sidebar, setSidebar] = useState<SidebarData | null>(null)
   const [localProjects, setLocalProjects] = useState<LocalProjectsSnapshot | null>(null)
@@ -161,23 +169,6 @@ export function ProjectsScreen({ navigation }: Props) {
       setCreating(null)
     }
   }
-
-  useEffect(() => {
-    navigation.setOptions({
-      title: localProjects?.machine.displayName ?? "MemoSync",
-      headerRight: () => (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Settings"
-          onPress={() => navigation.navigate("Settings")}
-          hitSlop={10}
-          style={({ pressed }) => [styles.headerButton, pressed && styles.headerButtonPressed]}
-        >
-          <Ionicons name="settings-outline" size={21} color={colors.mutedForeground} />
-        </Pressable>
-      ),
-    })
-  }, [navigation, localProjects?.machine.displayName, colors.mutedForeground])
 
   useEffect(() => {
     const socket = getSocket()
@@ -255,6 +246,20 @@ export function ProjectsScreen({ navigation }: Props) {
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
+      <ScreenHeader
+        title={localProjects?.machine.displayName ?? "MemoSync"}
+        right={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Settings"
+            onPress={() => navigation.navigate("Settings")}
+            hitSlop={10}
+            style={({ pressed }) => [styles.headerButton, pressed && styles.headerButtonPressed]}
+          >
+            <Ionicons name="settings-outline" size={21} color={colors.mutedForeground} />
+          </Pressable>
+        }
+      />
       {socketStatus !== "connected" ? (
         <View style={styles.connectionRow}>
           <StatusPill
@@ -266,7 +271,7 @@ export function ProjectsScreen({ navigation }: Props) {
       ) : null}
 
       {sidebar ? (
-        <View style={[styles.filterBar, { borderBottomColor: colors.border }]}>
+        <View style={[styles.filterBar, contentInset, { borderBottomColor: colors.border }]}>
           {tabs.map((tab) => {
             const selected = filter === tab.id
             return (
@@ -306,7 +311,11 @@ export function ProjectsScreen({ navigation }: Props) {
         sections={visibleSections}
         keyExtractor={(item) => item.chatId}
         stickySectionHeadersEnabled={false}
-        contentContainerStyle={visibleSections.length === 0 ? styles.emptyContainer : styles.listContent}
+        contentContainerStyle={
+          visibleSections.length === 0
+            ? styles.emptyContainer
+            : [styles.listContent, { paddingBottom: Math.max(insets.bottom, spacing.xxl) }]
+        }
         ListEmptyComponent={
           filter !== "all" && sidebar ? (
             <View style={styles.emptyInner}>
@@ -340,7 +349,7 @@ export function ProjectsScreen({ navigation }: Props) {
           )
         }
         renderSectionHeader={({ section }) => (
-          <View style={styles.sectionHeader}>
+          <View style={[styles.sectionHeader, { marginLeft: contentInset.paddingLeft, marginRight: contentInset.paddingRight }]}>
             <View style={styles.sectionTitleRow}>
               <Ionicons name="folder-outline" size={17} color={colors.sectionTitle} />
               <View style={{ flex: 1, gap: 2 }}>
@@ -368,7 +377,7 @@ export function ProjectsScreen({ navigation }: Props) {
         )}
         renderSectionFooter={({ section }) =>
           section.data.length === 0 ? (
-            <View style={styles.rowOuter}>
+            <View style={[styles.rowOuter, { marginLeft: contentInset.paddingLeft, marginRight: contentInset.paddingRight }]}>
               <Text style={[styles.emptySectionText, { color: colors.mutedForeground }]}>
                 {section.projectId
                   ? "No chats yet."
@@ -381,7 +390,7 @@ export function ProjectsScreen({ navigation }: Props) {
           const first = index === 0
           const last = index === section.data.length - 1
           return (
-            <View style={styles.rowOuter}>
+            <View style={[styles.rowOuter, { marginLeft: contentInset.paddingLeft, marginRight: contentInset.paddingRight }]}>
               <ListRow
                 label={item.title || "Untitled chat"}
                 description={chatDescription(item)}
@@ -455,7 +464,6 @@ const styles = StyleSheet.create({
   filterBar: {
     flexDirection: "row",
     flexWrap: "wrap",
-    marginHorizontal: spacing.lg,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   filterTab: {
@@ -476,7 +484,6 @@ const styles = StyleSheet.create({
   sectionHeader: {
     marginTop: spacing.xl,
     marginBottom: spacing.sm,
-    marginHorizontal: spacing.lg + spacing.xs,
     gap: spacing.xxs,
   },
   sectionTitleRow: {
@@ -487,9 +494,7 @@ const styles = StyleSheet.create({
   sectionPath: {
     ...MOBILE_TYPOGRAPHY.caption,
   },
-  rowOuter: {
-    marginHorizontal: spacing.lg,
-  },
+  rowOuter: {},
   emptySectionText: {
     ...MOBILE_TYPOGRAPHY.footnote,
     paddingVertical: spacing.sm,
