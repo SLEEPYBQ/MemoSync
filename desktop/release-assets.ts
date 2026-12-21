@@ -51,7 +51,7 @@ function verifyUpdateMetadata(value: unknown, name: string, version: string, exp
 
 /** Match the outputs of electron-builder 26: NSIS has a sidecar blockmap;
  * AppImage embeds its map and shares latest-linux.yml with the Debian package.
- * macOS feeds are intentionally excluded until we ship consistently signed apps. */
+ * macOS updates use the verified DMG installer, without a Squirrel feed. */
 export async function verifyReleaseAssets(directory: string, version: string) {
   const packages = releasePackageNames(version)
   const installer = `MemoSync-${version}-windows-x64-Setup.exe`

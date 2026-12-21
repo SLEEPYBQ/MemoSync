@@ -3,8 +3,7 @@ import path from "node:path"
 import type { ReleaseNoticeSnapshot } from "../shared/types"
 import { compareVersions } from "./cli-runtime"
 
-// Notice only: MemoSync ships ad-hoc-signed DMGs, so it points people at the
-// release page and never downloads or installs anything itself.
+// The server only links to the release page. The desktop host handles downloads.
 export const RELEASE_REPO = "SLEEPYBQ/MemoSync"
 export const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`
 const RELEASE_PAGE_PREFIX = `https://github.com/${RELEASE_REPO}/releases/`

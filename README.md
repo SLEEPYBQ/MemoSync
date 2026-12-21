@@ -130,7 +130,7 @@ Download your platform's package from [Releases](https://github.com/SLEEPYBQ/Mem
 - **Windows x64:** run the per-user `Setup.exe`, or extract the ZIP and launch `MemoSync.exe`.
 - **Linux x64:** install the `.deb` on Debian/Ubuntu, or mark the AppImage executable and run it on a compatible distribution.
 
-The app isn't notarized yet, so macOS blocks it the first time. Try to open it, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
+Starting with v0.50.0, both Mac builds are signed with Developer ID and notarized by Apple.
 
 Windows packages are not publisher-signed. Linux requires a graphical session and support for Electron's sandbox; on Ubuntu, prefer the `.deb` package.
 
@@ -288,9 +288,11 @@ bun run desktop:smoke        # staged backend checks
 
 Pull requests run compatibility checks without requiring installers. The manually dispatched **Desktop release** workflow builds all four native targets and exercises each packaged app before it can publish a release.
 
-Desktop releases also include `latest.yml`, `latest-linux.yml` and the Windows installer blockmap for in-app updates. Publication verifies that the metadata version, package sizes and SHA512 hashes match the complete set of built packages, then writes `SHA256SUMS` for every published asset. macOS update feeds are not published while builds use ad-hoc signing; the app downloads the verified DMG instead.
+Desktop releases also include `latest.yml`, `latest-linux.yml` and the Windows installer blockmap for in-app updates. Publication verifies that the metadata version, package sizes and SHA512 hashes match the complete set of built packages, then writes `SHA256SUMS` for every published asset. On macOS, the app downloads the verified DMG for manual installation.
 
-The first release with in-app updates needs a **new stable version** in both package manifests and matching release notes. Do not replace the existing `v0.46.0` packages or backfill feeds on that tag. Users of pre-updater releases install the first updater-enabled version manually.
+For a release, commit a new stable version in both package manifests and add matching notes under `docs/releases/`. Run **Desktop release** on `main` with **publish** checked. Leaving it unchecked rehearses signing and verification without publishing. Local development packages use ad-hoc signing.
+
+Restrict the GitHub environment `macos-signing` to the `main` branch. Its secrets are `MAC_CERTIFICATE_P12` (base64 Developer ID Application identity), `MAC_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_APP_SPECIFIC_PASSWORD`. Each native Mac runner uses a temporary keychain. The final job checks the team, hardened runtime, stapled tickets and Gatekeeper for both architectures before publication.
 
 The packaged smoke test launches an unpacked app; it does not prove that an installed NSIS upgrade succeeds. Before shipping automatic Windows upgrades, rehearse two updater-enabled versions on a disposable Windows machine with synthetic data. Check that the backend stops cleanly, a single updated instance opens, and the fixture data survives. Linux AppImage updates have no automatic restart to hand off.
 

@@ -12,8 +12,17 @@ on:
 permissions:
   contents: read
 
+env:
+  APPLE_TEAM_ID: J3N7QS72M5
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   package:
+    if: github.ref == 'refs/heads/main'
+    environment: ${{ matrix.platform == 'darwin' && 'macos-signing' || 'desktop-build' }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +40,7 @@ jobs:
             platform: linux
             architecture: x64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       MEMOSYNC_TARGET_PLATFORM: ${{ matrix.platform }}
       MEMOSYNC_TARGET_ARCH: ${{ matrix.architecture }}
@@ -53,7 +62,19 @@ jobs:
       - name: Probe real native CLI host actions with a loopback provider
         run: bun run desktop/native-probes.ts
       - name: Package native desktop
+        if: runner.os != 'macOS'
         run: bun run desktop:package
+      - name: Stage native macOS runtime
+        if: runner.os == 'macOS'
+        run: bun run desktop/prepare.ts
+      - name: Sign and notarize the app and disk image
+        if: runner.os == 'macOS'
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: bash desktop/sign-mac.sh
       - name: Test desktop host policies and lifecycle
         run: node --test desktop/policy.test.cjs desktop/window-lifecycle.test.cjs desktop/ui-preferences.test.cjs desktop/updater.test.cjs desktop/update-ipc.test.cjs
       - name: Test release asset validation
@@ -98,9 +119,10 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    if: inputs.publish
+    if: github.ref == 'refs/heads/main'
     needs: package
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -113,7 +135,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      - name: Verify final macOS downloads
+        run: bash desktop/verify-mac.sh release-assets
       - name: Verify all targets and publish
+        if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun run desktop/publish-release.ts
