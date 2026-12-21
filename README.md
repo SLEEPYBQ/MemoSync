@@ -294,7 +294,7 @@ For a release, commit a new stable version in both package manifests and add mat
 
 Restrict the GitHub environment `macos-signing` to the `main` branch. Its secrets are `MAC_CERTIFICATE_P12` (base64 Developer ID Application identity), `MAC_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_APP_SPECIFIC_PASSWORD`. Each native Mac runner uses a temporary keychain. The final job checks the team, hardened runtime, stapled tickets and Gatekeeper for both architectures before publication.
 
-If Apple review times out, check the submission ID in the signing log. When the run has a `notary-<arch>-<attempt>` artifact, use **Re-run failed jobs** on that run within seven days. The runner restores the signed files and checks the original submission again. Starting a new workflow creates new submissions. Only the final verified packages belong on the release page.
+The workflow saves each submitted Mac archive and its Apple submission ID before waiting for review. If a runner disconnects or review times out, check for a `notary-<arch>-<attempt>-app` or `-dmg` artifact and use **Re-run failed jobs** on that run within seven days. The runner restores the signed files and checks the original submission again. Starting a new workflow creates new submissions. Only the final verified packages belong on the release page.
 
 The packaged smoke test launches an unpacked app; it does not prove that an installed NSIS upgrade succeeds. Before shipping automatic Windows upgrades, rehearse two updater-enabled versions on a disposable Windows machine with synthetic data. Check that the backend stops cleanly, a single updated instance opens, and the fixture data survives. Linux AppImage updates have no automatic restart to hand off.
 

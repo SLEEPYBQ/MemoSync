@@ -82,25 +82,51 @@ jobs:
           if [[ -n "$previous" ]]; then
             gh run download "$GITHUB_RUN_ID" --name "$previous" --dir desktop/build/notary
           fi
-      - name: Sign and notarize the app and disk image
-        id: sign
-        timeout-minutes: 300
-        if: runner.os == 'macOS'
+      - name: Sign and submit the app
+        id: submit_app
+        if: runner.os == 'macOS' && hashFiles('desktop/build/notary/*.id') == ''
         env:
           MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
           MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: bash desktop/sign-mac.sh
-      - name: Preserve pending submissions for Re-run failed jobs
-        if: failure() && steps.sign.outcome == 'failure'
+        run: bash desktop/sign-mac.sh submit-app
+      - name: Save the submitted app before waiting for Apple
+        if: steps.submit_app.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: notary-${{ matrix.architecture }}-${{ github.run_attempt }}
+          name: notary-${{ matrix.architecture }}-${{ github.run_attempt }}-app
           path: desktop/build/notary/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Staple the app and submit the signed disk image
+        id: submit_dmg
+        if: runner.os == 'macOS' && hashFiles('desktop/build/notary/dmg.id') == ''
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: bash desktop/sign-mac.sh submit-dmg
+      - name: Save the signed disk image and ZIP before waiting for Apple
+        if: steps.submit_dmg.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notary-${{ matrix.architecture }}-${{ github.run_attempt }}-dmg
+          path: |
+            desktop/build/notary/MemoSync-*.zip
+            desktop/build/notary/MemoSync-*.dmg
+            desktop/build/notary/dmg.id
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Staple and validate the disk image
+        if: runner.os == 'macOS'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: bash desktop/sign-mac.sh finish
       - name: Test desktop host policies and lifecycle
         run: node --test desktop/policy.test.cjs desktop/window-lifecycle.test.cjs desktop/ui-preferences.test.cjs desktop/updater.test.cjs desktop/update-ipc.test.cjs
       - name: Test release asset validation
