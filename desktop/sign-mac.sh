@@ -49,6 +49,28 @@ dir=release/mac
 if [[ $MEMOSYNC_TARGET_ARCH == arm64 ]]; then dir=release/mac-arm64; fi
 app="$dir/MemoSync.app"
 
+# A network timeout while polling does not cancel Apple's submission.
+# Reconnect to the same ID without extending the overall wait budget.
+wait_for_review() {
+  local id=$1 deadline=$((SECONDS + 135 * 60)) remaining delay
+  for delay in 0 15 30 60 120; do
+    if (( SECONDS + delay >= deadline )); then break; fi
+    sleep "$delay"
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then break; fi
+    if xcrun notarytool wait "$id" "${auth[@]}" --output-format json --timeout "${remaining}s" > "$work/result.json"; then
+      cat "$work/result.json"
+      return 0
+    fi
+    # Never retry a terminal decision. The caller still requires Accepted.
+    if jq -se '.[0].status == "Invalid" or .[0].status == "Rejected"' "$work/result.json" >/dev/null; then
+      return 0
+    fi
+    echo "Could not retrieve the final Apple status for $id" >&2
+  done
+  return 1
+}
+
 notarize() {
   local file=$1 target=$2 receipt=$3 id delay
   if [[ ! -f "$receipt" ]]; then
@@ -58,8 +80,8 @@ notarize() {
   fi
   id=$(cat "$receipt")
   echo "Waiting for Apple to review $file ($id)"
-  xcrun notarytool wait "$id" "${auth[@]}" --output-format json --timeout 135m | tee "$work/result.json"
-  if ! jq -e '.status == "Accepted"' "$work/result.json"; then
+  wait_for_review "$id"
+  if ! jq -se 'length == 1 and .[0].status == "Accepted"' "$work/result.json"; then
     xcrun notarytool log "$id" "${auth[@]}" || true
     exit 1
   fi
