@@ -27,7 +27,7 @@ export function initializeDownloads() {
     : linux && /\b(x86_64|amd64|x64)\b/i.test(`${navigator.platform} ${ua}`) ? "linux"
     : null
   let target: Target | null = os === "mac" ? null : os
-  let version = "v0.45.0"
+  let version = "v0.50.0"
   // Keep real installer links usable even if GitHub's API is unavailable or rate limited.
   let urls = Object.fromEntries(Object.entries(SUFFIXES).map(([key, suffix]) =>
     [key, `${RELEASES}/download/${version}/MemoSync-${version.slice(1)}-${suffix}`],
