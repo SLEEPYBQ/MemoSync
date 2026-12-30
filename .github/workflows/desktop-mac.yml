@@ -4,6 +4,10 @@ on:
   # Full native packaging is a release check, not a required PR check.
   workflow_dispatch:
     inputs:
+      local_arm64:
+        description: Build only the three x64 targets for a local Apple silicon release (publish must be off)
+        type: boolean
+        default: false
       publish:
         description: Publish after every native package and smoke test passes
         type: boolean
@@ -26,20 +30,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            platform: darwin
-            architecture: arm64
-          - runner: macos-15-intel
-            platform: darwin
-            architecture: x64
-          - runner: windows-2025
-            platform: win32
-            architecture: x64
-          - runner: ubuntu-24.04
-            platform: linux
-            architecture: x64
-    runs-on: ${{ matrix.runner }}
+        platform: [darwin, win32, linux]
+        architecture: [x64]
+        # Publishing from Actions always requires all four native targets.
+        include: ${{ fromJSON(inputs.local_arm64 && !inputs.publish && '[]' || '[{"platform":"darwin","architecture":"arm64"}]') }}
+    runs-on: >-
+      ${{ matrix.platform == 'darwin' && (matrix.architecture == 'arm64' && 'macos-15' || 'macos-15-intel')
+          || matrix.platform == 'win32' && 'windows-2025' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.platform == 'darwin' && 345 || 90 }}
     permissions:
       actions: read
@@ -171,7 +168,7 @@ jobs:
           if-no-files-found: ignore
 
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (!inputs.local_arm64 || inputs.publish)
     needs: package
     runs-on: macos-15
     timeout-minutes: 30
