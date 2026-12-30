@@ -3,7 +3,7 @@ import { lstat, realpath, stat } from "node:fs/promises"
 import { delimiter, isAbsolute, join, resolve } from "node:path"
 import type { EngineId, EngineSetup, ExecutableStatus } from "../../shared/model-access"
 import { isLocalAcpProvider } from "../../shared/types"
-import { knownInstallDirectories, type ExecutableEnvironment } from "./discovery-paths"
+import { knownEngineDirectories, type ExecutableEnvironment } from "./discovery-paths"
 import { executableLauncher } from "./launcher"
 import { ANTIGRAVITY_MINIMUM_VERSION, meetsMinimumVersion, parseExecutableVersion, runExecutableProbe } from "./probe"
 import { readSdkInstallation, type SdkInstallation } from "./sdk-installation"
@@ -12,7 +12,7 @@ import { PI_SDK_MINIMUM, PiVersionError, readPiInstallation } from "./pi-install
 
 /** Dependency seam for tests: fake SDK and installation roots, never host CLIs. */
 export interface ResolverOptions {
-  knownDirectories?: (env: ExecutableEnvironment) => Promise<readonly string[]>
+  knownDirectories?: (env: ExecutableEnvironment, engine: EngineId) => Promise<readonly string[]>
   sdkInstallation?: () => SdkInstallation
   probeTimeoutMs?: number
 }
@@ -29,7 +29,7 @@ async function fingerprint(file: string) {
 }
 
 export function createExecutableResolver(options: ResolverOptions = {}) {
-  const knownDirectories = options.knownDirectories ?? knownInstallDirectories
+  const knownDirectories = options.knownDirectories ?? knownEngineDirectories
   const sdkInstallation = options.sdkInstallation ?? readSdkInstallation
   const timeoutMs = options.probeTimeoutMs ?? 3000
   const probes = new Map<string, Promise<ProbeStatus>>()
@@ -159,7 +159,7 @@ export function createExecutableResolver(options: ResolverOptions = {}) {
     // server.ts owns shellPathReady; T2 must await it before resolving engines.
     const fromPath = await inDirectories((env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean), "path")
     if (fromPath) return fromPath
-    const fromKnown = await inDirectories(await knownDirectories(env), "known-dir")
+    const fromKnown = await inDirectories(await knownDirectories(env, engine), "known-dir")
     if (fromKnown) return fromKnown
     for (const file of externalAgents ? [] : sdk?.bundledPaths ?? []) {
       const result = await candidate(file, "bundled")

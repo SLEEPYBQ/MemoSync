@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { spawn } from "node:child_process"
 import { createExecutableResolver } from "./resolver"
-import { knownInstallDirectories } from "./discovery-paths"
+import { knownEngineDirectories, knownInstallDirectories } from "./discovery-paths"
 import { readSdkInstallation } from "./sdk-installation"
 import { executableLauncher } from "./launcher"
 import { readPiInstallation } from "./pi-installation"
@@ -31,7 +31,9 @@ async function lines() {
 }
 function resolver(timeoutMs = 1500) {
   return createExecutableResolver({
-    knownDirectories: e => knownInstallDirectories(e, [], join(home, "runtime/bun")),
+    knownDirectories: (e, engine) => knownEngineDirectories(e, engine, {
+      systemDirectories: [], runtimePath: join(home, "runtime/bun"), macApplications: join(home, "System/Applications"),
+    }),
     sdkInstallation: () => readSdkInstallation(sdkEntry),
     probeTimeoutMs: timeoutMs,
   })
@@ -118,6 +120,32 @@ describe("engine executable discovery (isolated HOME, PATH and SDK)", () => {
     expect(await r.resolveEngineExecutable("codex", undefined, env)).toMatchObject({ state: "missing" })
     expect(await r.resolveEngineExecutable("claude", undefined, env)).toMatchObject({ state: "missing", minimumVersion: minimum })
     expect(await r.resolveEngineExecutable("pi", undefined, env)).toEqual({ state: "not-needed" })
+  })
+
+  test.each([
+    "System/Applications/Codex.app/Contents/Resources/codex",
+    "Applications/Codex.app/Contents/Resources/codex",
+    "System/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+  ])("desktop discovers and probes only Codex in %s", async relative => {
+    env.MEMOSYNC_EXTERNAL_AGENTS = "1"
+    const path = await cli(join(home, relative))
+    await cli(join(dirname(path), "claude"), minimum)
+    const r = resolver()
+    expect(await r.resolveEngineExecutable("codex", undefined, env)).toMatchObject({ state: "ready", source: "known-dir", path })
+    expect(await r.resolveEngineExecutable("claude", undefined, env)).toMatchObject({ state: "missing" })
+    expect(await lines()).toEqual(["--version", "app-server --help"])
+  })
+
+  test("the desktop app is a fallback after configured, PATH and known Codex installations", async () => {
+    const r = resolver()
+    await cli(join(home, "Applications/Codex.app/Contents/Resources/codex"))
+    const known = await cli(join(home, ".local/bin/codex"))
+    expect(await r.resolveEngineExecutable("codex", undefined, env)).toMatchObject({ path: known })
+    const path = await cli(join(env.PATH!, "codex"))
+    expect(await r.resolveEngineExecutable("codex", undefined, env)).toMatchObject({ path })
+    const configured = await cli(join(home, "custom/codex"))
+    expect(await r.resolveEngineExecutable("codex", { executablePath: configured }, env)).toMatchObject({ path: configured })
   })
 
   test("configured path wins over environment, PATH, known dirs and bundle", async () => {

@@ -1,4 +1,4 @@
-import { connectionGroups, useModelAccessStore } from "../../model-access/modelAccess"
+import { connectionGroups, engineProblemMessage, useModelAccessStore } from "../../model-access/modelAccess"
 import { effortLabel } from "../../i18n/labels"
 import { Switch } from "../ui/switch"
 import { t, useI18n } from "../../i18n"
@@ -384,6 +384,8 @@ export function ChatPreferenceControls({
   // A remembered model the signed-in account can't run: the server launches the
   // engine's default instead, so that is what the control has to say.
   const accountModels = providerConfig.models.filter(candidate => !candidate.connectionId)
+  const missingCodexList = selectedProvider === "codex" && showAccountModels && !accountModels.length
+    ? accessSnapshot?.engines.codex : undefined
   const accountMatch = accountModels.find(candidate => candidate.id === model || candidate.aliases?.includes(model))
   // A stale local selection keeps its literal id — never silently remapped to
   // another account's default model.
@@ -529,6 +531,11 @@ export function ChatPreferenceControls({
           <>
             {accessSnapshot && !showAccountModels && !groups.length ? <p className="p-2 text-sm text-muted-foreground">{t("modelAccess:noCompatibleModels")}</p> : null}
             {accessSnapshot && showAccountModels ? <p className="px-2 py-1 text-xs text-muted-foreground">{t("modelAccess:accountModels")}</p> : null}
+            {missingCodexList ? (
+              <p role="status" className="max-w-64 px-2 py-1 text-sm text-muted-foreground">
+                {missingCodexList.ready ? t("modelAccess:codexModelsUnavailable") : engineProblemMessage(missingCodexList)}
+              </p>
+            ) : null}
             {selectedProvider === "pi" && !accessSnapshot ? <PiCustomModelItem onSearch={setModelSearch} onSubmit={(modelId) => {
               onModelChange(selectedProvider, modelId)
               close()

@@ -104,6 +104,7 @@
   "firstRun": "先设置好一个模型，就可以开始对话了。",
   "openProviders": "设置模型",
   "accountModels": "自己的登录",
+  "codexModelsUnavailable": "暂未读到 Codex 模型。可在设置 → 模型 → Codex 中点「重新检测」。",
   "noCompatibleModels": "没有可用的模型。请到 设置 → 模型提供方 添加连接。",
   "searchKeywords": "API,密钥,接口,地址,连接,程序,路径,模型,服务商,厂商,Anthropic,OpenAI,Claude,Codex,Pi,OpenCode,Antigravity,agy,Devin,OMP",
   "loadingShort": "读取中",

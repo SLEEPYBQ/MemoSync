@@ -257,6 +257,22 @@ function getEffectiveComposerState(
     }
 }
 
+/** Prepare and submit the same Codex account model the picker displays, even
+ * if the server has to refresh its model list between render and submit. */
+export function codexAccountComposerState(
+  state: ComposerState,
+  catalog: ProviderCatalogEntry | undefined,
+  accessMode: "account" | "connection" | undefined,
+): ComposerState {
+  if (state.provider !== "codex" || catalog?.id !== "codex" || accessMode !== "account"
+    || state.connectionId || state.modelOptions.connectionId) return state
+  const models = catalog.models.filter(candidate => !candidate.connectionId)
+  if (!models.length) return state
+  const match = models.find(candidate => candidate.id === state.model || candidate.aliases?.includes(state.model))
+  const model = match?.id ?? catalog.defaultModel
+  return model && model !== state.model ? { ...state, model } : state
+}
+
 export function composerModelOptions(state: ComposerState): AccessModelOptions {
   let options: AccessModelOptions
   if (state.provider === "claude") options = { claude: { ...state.modelOptions } }
@@ -417,11 +433,11 @@ const ChatInputInner = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const modelAccess = useModelAccessStore(s => s.snapshot)
   const baseProviderPrefs = getEffectiveComposerState(composerState, activeProvider, providerDefaults)
   const engineAccess = modelAccess?.engines[baseProviderPrefs.provider]?.setup.access
-  const providerPrefs = !baseProviderPrefs.connectionId && engineAccess?.mode === "connection"
-    ? { ...baseProviderPrefs, connectionId: engineAccess.connectionId, model: engineAccess.defaultModel ?? modelAccess?.connections.find(c => c.id === engineAccess.connectionId)?.models[0]?.id ?? baseProviderPrefs.model }
-    : baseProviderPrefs
   const selectedProvider = providerLocked ? activeProvider : composerState.provider
   const providerConfig = availableProviders.find((provider) => provider.id === selectedProvider) ?? availableProviders[0]
+  const providerPrefs = !baseProviderPrefs.connectionId && engineAccess?.mode === "connection"
+    ? { ...baseProviderPrefs, connectionId: engineAccess.connectionId, model: engineAccess.defaultModel ?? modelAccess?.connections.find(c => c.id === engineAccess.connectionId)?.models[0]?.id ?? baseProviderPrefs.model }
+    : codexAccountComposerState(baseProviderPrefs, providerConfig, engineAccess?.mode)
   const showPlanMode = providerConfig?.supportsPlanMode ?? false
   // Claude lists Plan among its modes; other engines switch it with /plan, as Codex does.
   const planSlash = showPlanMode && selectedProvider !== "claude"

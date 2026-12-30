@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { TooltipProvider } from "../ui/tooltip"
 import { PROVIDERS, type ChatAttachment } from "../../../shared/types"
-import { bindLandingUpload, ChatInput, composerModelOptions, createUploadFormData, getClipboardImageFiles, trimTrailingPastedNewlines, willExceedAttachmentLimit } from "./ChatInput"
+import { bindLandingUpload, ChatInput, codexAccountComposerState, composerModelOptions, createUploadFormData, getClipboardImageFiles, trimTrailingPastedNewlines, willExceedAttachmentLimit } from "./ChatInput"
 import { SlashCommandMenu } from "./SlashCommandMenu"
 import { isRuntimeCommandSelection, type ChatCommandCatalog } from "../../../shared/runtime-commands"
 import { ListTodo } from "lucide-react"
@@ -22,6 +22,33 @@ function createClipboardItem(args: {
 }
 
 describe("native preparation options", () => {
+  const preference = { provider: "codex", model: "gpt-5.5", modelOptions: { reasoningEffort: "high", fastMode: true }, planMode: true } as const
+  const vendor = { id: "gpt-5.5", label: "Vendor", connectionId: "api", supportsEffort: true }
+  const catalog = {
+    ...PROVIDERS.find(p => p.id === "codex")!,
+    defaultModel: "account-default",
+    models: [
+      vendor,
+      { id: "account-other", label: "Other", aliases: ["alias"], supportsEffort: true },
+      { id: "account-default", label: "Default", supportsEffort: true },
+    ],
+  }
+  test("Codex preparation and submission use the displayed account default for a stale preference", () => {
+    expect(codexAccountComposerState(preference, catalog, "account")).toEqual({ ...preference, model: "account-default" })
+    expect(codexAccountComposerState({ ...preference, model: "alias" }, catalog, "account").model).toBe("account-other")
+    expect(codexAccountComposerState({ ...preference, model: "account-other" }, catalog, "account").model).toBe("account-other")
+  })
+
+  test("Codex API connections and pending account discovery retain the requested model", () => {
+    const api = { ...preference, connectionId: "api" }
+    const nested = { ...preference, modelOptions: { ...preference.modelOptions, connectionId: "api" } }
+    expect(codexAccountComposerState(api, catalog, "account")).toBe(api)
+    expect(codexAccountComposerState(nested, catalog, "account")).toBe(nested)
+    expect(codexAccountComposerState(preference, catalog, "connection")).toBe(preference)
+    expect(codexAccountComposerState(preference, catalog, undefined)).toBe(preference)
+    expect(codexAccountComposerState(preference, { ...catalog, models: [vendor] }, "account")).toBe(preference)
+  })
+
   test("composer options are valid native preparation requests without losing connection or engine flags", () => {
     const choices = [
       { provider: "claude", model: "claude-model", modelOptions: { reasoningEffort: "high", contextWindow: "1m" }, connectionId: "example-connection", planMode: true },
