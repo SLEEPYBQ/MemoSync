@@ -2156,6 +2156,10 @@ export class AgentCoordinator {
     const isolated = Boolean(args.isolatedAnalysis)
     const runtime = isolated ? undefined : args.engineRuntime ?? (completedTurn ? undefined : this.sessionRuntimes.get(args.chatId))
     const parentSessionToken = isolated ? null : parent === undefined ? chat.pendingForkSessionToken ?? chat.sessionToken : parent
+    // A draft can prewarm Claude before the user selects Codex. The chat ID
+    // survives that switch, but the previous engine's launch must not.
+    const chatLaunch = this.parentLaunches.get(args.chatId)
+    const matchingLaunch = chatLaunch?.provider === args.provider ? chatLaunch : undefined
     const branch = this.createMemoryBranchFn({
       provider: args.provider,
       parentSessionToken,
@@ -2170,7 +2174,7 @@ export class AgentCoordinator {
       isolatedAnalysis: args.isolatedAnalysis,
       purpose,
       // A completion snapshot also disambiguates successive models on one token.
-      parentLaunch: isolated ? undefined : parentLaunch ?? (completedTurn ? undefined : this.sessionLaunches.get(`${args.provider}:${parentSessionToken}`) ?? this.parentLaunches.get(args.chatId)),
+      parentLaunch: isolated ? undefined : parentLaunch ?? (completedTurn ? undefined : this.sessionLaunches.get(`${args.provider}:${parentSessionToken}`) ?? matchingLaunch),
       onRequest: observation => {
         this.memory?.logger.event({ type: 'memory.latency', sessionId: args.chatId, turnId,
           stage: purpose, segment: 'branch_request', branchId: observation.branchId, durationMs: observation.durationMs,
