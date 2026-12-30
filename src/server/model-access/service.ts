@@ -174,6 +174,7 @@ export class ModelAccessService {
   /** From the engines themselves; kept on disk so the first paint of a launch already has them. */
   private engineModels: EngineModelCache = {}
   private engineModelsRead = 0
+  private codexRefreshTimer?: ReturnType<typeof setTimeout>
   revision = 0
   private listeners = new Set<() => void>()
   private pending: Promise<unknown> = Promise.resolve()
@@ -218,15 +219,33 @@ export class ModelAccessService {
   accountModels(engine: EngineId): EngineModels | undefined {
     if (engine !== "claude" && engine !== "codex") return
     const cached = this.engineModels[engine]
-    return cached && cached.scope === this.accountModelScope(engine) ? cached.value : undefined
+    if (!cached) return
+    const scope = this.accountModelScope(engine)
+    if (cached.scope === scope) return cached.value
+    if (engine === "codex" && scope) {
+      delete this.engineModels.codex
+      this.scheduleCodexRefresh()
+    }
+  }
+  // Codex Desktop can rewrite config.toml or rotate auth while MemoSync stays open.
+  // Discard the stale list immediately, then coalesce the writes into one fresh read.
+  private scheduleCodexRefresh() {
+    if (!this.readEngineModels || this.codexRefreshTimer) return
+    const run = this.engineModelsRead
+    this.codexRefreshTimer = setTimeout(() => {
+      this.codexRefreshTimer = undefined
+      if (run !== this.engineModelsRead || !accountSignedIn("codex", this.env)) return
+      void this.refreshEngineModels(run, true)
+    }, 200)
   }
   private persistEngineModels() {
     try { atomicJson(join(this.dataDir, "engine-models.json"), { version: ENGINE_MODEL_CACHE_VERSION, engines: this.engineModels }) } catch { /* Optional cache: next launch reads the CLI again. */ }
   }
   /** Each engine publishes independently; failures keep only a matching account's old list. */
-  private async refreshEngineModels(run: number) {
+  private async refreshEngineModels(run: number, retryCodex = false) {
     if (!this.readEngineModels) return
-    await Promise.all(accountEngines.map(async engine => {
+    const targets: readonly AccountEngine[] = retryCodex ? ["codex"] : accountEngines
+    await Promise.all(targets.map(async engine => {
       const scope = this.accountModelScope(engine)
       const path = this.statuses[engine]?.executable.path
       if (!scope || !path) return
@@ -234,8 +253,13 @@ export class ModelAccessService {
         const env = cleanConnectionEnv(this.env)
         if (this.env.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = this.env.CLAUDE_CONFIG_DIR
         if (this.env.CODEX_HOME) env.CODEX_HOME = this.env.CODEX_HOME
-        const value = validatedEngineModels(await this.readEngineModels!(engine, path, executableEnvironment(env)))
-        if (!value || run !== this.engineModelsRead || scope !== this.accountModelScope(engine)) return
+        const value = validatedEngineModels(await this.readEngineModels!(engine, path, executableEnvironment(env)).catch(() => null))
+        if (run !== this.engineModelsRead) return
+        if (scope !== this.accountModelScope(engine)) {
+          if (engine === "codex" && !retryCodex) this.scheduleCodexRefresh()
+          return
+        }
+        if (!value) return
         const entry = { scope, value }
         if (JSON.stringify(entry) === JSON.stringify(this.engineModels[engine])) return
         this.engineModels[engine] = entry
@@ -439,6 +463,8 @@ export class ModelAccessService {
   /** `reprobe` is for when the installation may have changed: an upgrade, or the user asking to look again. */
   async refreshExecutables(options: { reprobe?: boolean } = {}) {
     const run = ++this.engineModelsRead
+    clearTimeout(this.codexRefreshTimer)
+    this.codexRefreshTimer = undefined
     if (options.reprobe) { this.invalidateExecutables(); this.localAcpProbes.clear() }
     this.legacyPi = await this.readLegacyPi().catch(() => null)
     // A failure stays on screen until the next look at the installation.

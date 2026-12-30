@@ -66,19 +66,17 @@ export function deployedProviders(env: Readonly<Record<string, string | undefine
       connectionId: c.id, vendor: c.name,
       ...(provider.id === "claude" && (m.contextWindow ?? 0) >= 1_000_000 ? { contextWindowOptions: [{ id: "1m" as const, label: "1M" }] } : {}),
     })))
+    const live = access.accountModels(provider.id)
     if (setup.access.mode === "account") {
-      // What the engine itself reports; these fixed lists only cover the time before that.
-      const live = access.accountModels(provider.id)
+      // Codex account models come only from model/list. Keep API connections separate.
       if (live) models.unshift(...live.models)
       else if (provider.id === "claude") models.unshift(...[["sonnet", "Sonnet"], ["opus", "Opus"], ["haiku", "Haiku"]].map(([id, label]) => ({ id: id!, label: label!, supportsEffort: true })))
-      else if (provider.id === "codex") models.unshift(...HARD_CODED_CODEX_MODELS)
       else if (provider.id === "opencode") models.unshift(...(access.getSnapshot().engines.opencode?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
       else if (provider.id === "antigravity") models.unshift(...(access.getSnapshot().engines.antigravity?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
       else if (isLocalAcpProvider(provider.id)) models.unshift(...(access.getSnapshot().engines[provider.id]?.accountModels ?? []).map(m => ({ id: m.id, label: m.label || m.id, supportsEffort: false })))
     }
     const connectionId = setup.access.mode === "connection" ? setup.access.connectionId : undefined
     const selected = connections.find(c => c.id === connectionId)
-    const live = access.accountModels(provider.id)
     const defaultModel = setup.access.mode === "connection"
       ? setup.access.defaultModel || selected?.models[0]?.id || ""
       : provider.id === "opencode"
@@ -189,6 +187,13 @@ export function normalizeServerModel(provider: AgentProvider, model?: string): s
   // explicit choice, old chats still pick their vendor from the model name in resolveEngineRuntime.
   const access = getModelAccessService()
   const accountModels = catalog.models.filter(candidate => !candidate.connectionId)
+  // An unavailable list cannot tell us that the selected Codex model is obsolete.
+  // Never reroute a connection's model to the signed-in account.
+  if (provider === "codex" && access?.setup(provider).access.mode === "account" && !accountModels.length) {
+    const requested = model?.trim()
+    if (requested && !catalog.models.some(candidate => candidate.id === requested)) return requested
+    if (access.hasExplicitSetup(provider)) return catalog.defaultModel
+  }
   const runnable = access?.hasExplicitSetup(provider) && access.setup(provider).access.mode === "account" && accountModels.length ? accountModels : catalog.models
   const match = model && runnable.find((candidate) => candidate.id === model || candidate.aliases?.includes(model))
   if (match) return match.id

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 LBEILC. See THIRD_PARTY_NOTICES.md.
 import { readdir, readFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import type { EngineId } from "../../shared/model-access"
 
 export type ExecutableEnvironment = Readonly<Record<string, string | undefined>>
 
@@ -104,4 +105,24 @@ export async function knownInstallDirectories(
   }
   for (const dir of systemDirectories) add(dir)
   return [...new Set(dirs)]
+}
+
+/** App-private binaries are a last resort, and only for their own engine. */
+export async function knownEngineDirectories(
+  env: ExecutableEnvironment,
+  engine: EngineId,
+  roots: { systemDirectories?: readonly string[]; runtimePath?: string; macApplications?: string } = {},
+): Promise<string[]> {
+  const dirs = await knownInstallDirectories(env, roots.systemDirectories, roots.runtimePath)
+  const applications = roots.macApplications ?? (process.platform === "darwin" ? "/Applications" : undefined)
+  if (engine !== "codex" || !applications) return dirs
+
+  const home = env.HOME || env.USERPROFILE
+  const locations = [applications]
+  if (home && isAbsolute(home)) locations.push(join(home, "Applications"))
+  for (const location of locations) {
+    dirs.push(join(location, "Codex.app/Contents/Resources"))
+    dirs.push(join(location, "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS"))
+  }
+  return dirs
 }

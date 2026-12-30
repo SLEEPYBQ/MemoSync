@@ -104,6 +104,7 @@
   "firstRun": "Set up an engine to start chatting.",
   "openProviders": "Set up a model",
   "accountModels": "Your sign-in",
+  "codexModelsUnavailable": "No Codex models yet. Choose Detect again in Settings → Models → Codex.",
   "noCompatibleModels": "No compatible connection models. Add a connection in Settings → Providers.",
   "searchKeywords": "API,key,endpoint,connection,executable,path,Anthropic,OpenAI,Claude,Codex,Pi,OpenCode,Antigravity,agy,Devin,OMP,provider",
   "loadingShort": "Loading",

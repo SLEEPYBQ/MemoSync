@@ -593,6 +593,69 @@ describe("scoped account-model cache", () => {
     utimesSync(file, before.atime, new Date(before.mtimeMs + 60_000))
   }
 
+  test("a missing Codex list keeps the requested id and shows only actual connection models", async () => {
+    const service = await accountFixture().open()
+    const connection = await service.saveConnection({ name: "Local", endpoints: [{ protocol: "openai-responses", baseUrl: "http://localhost:1234/v1" }], models: [{ id: "vendor-model" }] })
+    await service.setEngine("codex", { access: { mode: "account" } })
+    setModelAccessService(service)
+    try {
+      const codex = deployedProviders({}).find(p => p.id === "codex")!
+      expect(codex.models.map(m => [m.id, m.connectionId])).toEqual([["vendor-model", connection.id]])
+      expect(normalizeServerModel("codex", "codex-reasoning")).toBe("codex-reasoning")
+      expect(normalizeServerModel("codex", "vendor-model")).not.toBe("vendor-model")
+    } finally { setModelAccessService(undefined) }
+  })
+
+  for (const timing of ["during", "after"] as const) {
+    test(`Codex refreshes once when its files change ${timing} model discovery`, async () => {
+      const f = accountFixture()
+      const first = deferred<EngineModels>()
+      const retried = deferred<void>()
+      let reads = 0
+      const service = await f.open(async engine => {
+        if (engine !== "codex") return null
+        if (++reads === 1) return first.promise
+        retried.resolve()
+        return catalog(engine)
+      })
+      const touch = () => touchMetadata(join(f.home, ".codex", timing === "during" ? "auth.json" : "config.toml"))
+      if (timing === "during") touch()
+      first.resolve({ ...catalog("codex"), defaultModel: "codex-reasoning" })
+      await settleReads()
+      if (timing === "after") {
+        expect(service.accountModels("codex")?.defaultModel).toBe("codex-reasoning")
+        touch()
+      }
+      for (let i = 0; i < 5; i++) expect(service.accountModels("codex")).toBeUndefined()
+      await Promise.race([retried.promise, Bun.sleep(1000)])
+      await settleReads()
+      expect(reads).toBe(2)
+      expect(service.accountModels("codex")).toEqual(catalog("codex"))
+      expect(JSON.parse(readFileSync(f.cacheFile, "utf8")).engines.codex.value).toEqual(catalog("codex"))
+    })
+  }
+
+  for (const scenario of ["sign-out", "failure"] as const) {
+    test(`a queued Codex model refresh stops after ${scenario}`, async () => {
+      const f = accountFixture()
+      let reads = 0
+      const service = await f.open(async engine => {
+        if (engine !== "codex") return null
+        if (++reads === 1) return catalog(engine)
+        throw new Error("synthetic offline discovery")
+      })
+      await settleReads()
+      expect(service.accountModels("codex")).toEqual(catalog("codex"))
+      touchMetadata(join(f.home, ".codex", "config.toml"))
+      expect(service.accountModels("codex")).toBeUndefined()
+      if (scenario === "sign-out") rmSync(join(f.home, ".codex", "auth.json"))
+      await Bun.sleep(350)
+      expect(service.accountModels("codex")).toBeUndefined()
+      if (scenario === "failure") await Bun.sleep(350)
+      expect(reads).toBe(scenario === "sign-out" ? 1 : 2)
+    })
+  }
+
   test("Claude Code rewriting .claude.json keeps the model list until the account changes", async () => {
     const f = accountFixture()
     const account = (accountUuid: string, numStartups: number) => writeFileSync(join(f.home, ".claude.json"), JSON.stringify({ numStartups, oauthAccount: { accountUuid } }))

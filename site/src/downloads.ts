@@ -27,11 +27,11 @@ export function initializeDownloads() {
     : linux && /\b(x86_64|amd64|x64)\b/i.test(`${navigator.platform} ${ua}`) ? "linux"
     : null
   let target: Target | null = os === "mac" ? null : os
-  let version = "v0.50.0"
-  // Keep real installer links usable even if GitHub's API is unavailable or rate limited.
-  let urls = Object.fromEntries(Object.entries(SUFFIXES).map(([key, suffix]) =>
-    [key, `${RELEASES}/download/${version}/MemoSync-${version.slice(1)}-${suffix}`],
-  )) as Record<Target, string>
+  // A release may ship for only one platform. Keep a verified fallback for each target.
+  const targets = Object.keys(SUFFIXES) as Target[]
+  const versions = Object.fromEntries(targets.map(key => [key, "v0.50.0"])) as Record<Target, string>
+  const filename = (key: Target, version: string) => `MemoSync-${version.slice(1)}-${SUFFIXES[key]}`
+  const url = (key: Target, version = versions[key]) => `${RELEASES}/download/${version}/${filename(key, version)}`
 
   const controls = [...document.querySelectorAll<HTMLElement>("[data-download]")].map((root, index) => {
     const link = root.querySelector<HTMLAnchorElement>("a")!
@@ -47,7 +47,6 @@ export function initializeDownloads() {
     choices.append(caption)
     const macLinks = (["mac-arm64", "mac-x64"] as const).map((key) => {
       const option = document.createElement("a")
-      option.textContent = key === "mac-arm64" ? "Apple silicon · DMG" : "Intel · DMG"
       option.addEventListener("click", () => setExpanded(false))
       choices.append(option)
       return { key, option }
@@ -87,9 +86,12 @@ export function initializeDownloads() {
 
   function render() {
     for (const { link, label, choices, macLinks, setExpanded } of controls) {
-      link.href = target ? urls[target] : `${RELEASES}/latest`
+      link.href = target ? url(target) : `${RELEASES}/latest`
       label.textContent = os ? `Download for ${{ mac: "Mac", windows: "Windows", linux: "Linux" }[os]}` : "Download MemoSync"
-      for (const { key, option } of macLinks) option.href = urls[key]
+      for (const { key, option } of macLinks) {
+        option.href = url(key)
+        option.textContent = `${key === "mac-arm64" ? "Apple silicon" : "Intel"} · DMG · ${versions[key]}`
+      }
       if (os === "mac" && !target) {
         link.setAttribute("role", "button")
         link.setAttribute("aria-controls", choices.id)
@@ -105,7 +107,9 @@ export function initializeDownloads() {
       : os === "linux" ? "Linux x64 · AppImage"
       : "For macOS, Windows & Linux"
     for (const element of document.querySelectorAll("[data-download-detail]")) element.textContent = detail
-    for (const element of document.querySelectorAll("[data-version]")) element.textContent = os ? ` · ${version}` : ""
+    const version = target ? versions[target]
+      : os === "mac" && versions["mac-arm64"] === versions["mac-x64"] ? versions["mac-arm64"] : null
+    for (const element of document.querySelectorAll("[data-version]")) element.textContent = version ? ` · ${version}` : ""
     for (const element of document.querySelectorAll<HTMLElement>("[data-mac-install]")) element.hidden = os !== "mac"
   }
   render()
@@ -130,16 +134,12 @@ export function initializeDownloads() {
   fetch("https://api.github.com/repos/SLEEPYBQ/MemoSync/releases/latest")
     .then((response) => response.ok ? response.json() : null)
     .then((release) => {
-      if (typeof release?.tag_name !== "string" || !Array.isArray(release.assets)) return
-      const next = {} as Record<Target, string>
-      for (const [key, suffix] of Object.entries(SUFFIXES)) {
-        const asset = release.assets.find((item: { name?: string }) => item.name?.endsWith(`-${suffix}`))
-        if (typeof asset?.browser_download_url !== "string" || !asset.browser_download_url.startsWith(`${RELEASES}/download/`)) return
-        next[key as Target] = asset.browser_download_url
+      const version = release?.tag_name
+      if (typeof version !== "string" || !/^v\d+\.\d+\.\d+$/.test(version) || release.draft || release.prerelease || !Array.isArray(release.assets)) return
+      for (const key of targets) {
+        const asset = release.assets.find((item: { name?: string }) => item?.name === filename(key, version))
+        if (asset?.browser_download_url === url(key, version)) versions[key] = version
       }
-      // Switch the complete set together, so the version always matches the offered installers.
-      urls = next
-      version = release.tag_name
       render()
     })
     .catch(() => {})
