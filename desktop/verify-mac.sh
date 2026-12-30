@@ -35,7 +35,12 @@ verify_app() {
   spctl --assess --type execute -vv "$app"
 }
 
-for arch in arm64 x64; do
+case "${2:-both}" in
+  both) architectures=(arm64 x64) ;;
+  arm64|x64) architectures=("$2") ;;
+  *) exit 2 ;;
+esac
+for arch in "${architectures[@]}"; do
   cpu=$arch
   if [[ $arch == x64 ]]; then cpu=x86_64; fi
   base="$directory/MemoSync-$version-macos-$arch"

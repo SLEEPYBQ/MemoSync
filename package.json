@@ -38,6 +38,7 @@
     "desktop:install": "bun install --cwd desktop --frozen-lockfile",
     "desktop:package": "bun run desktop/package.ts",
     "desktop:package:mac": "bun run desktop/package.ts darwin",
+    "desktop:package:mac:local": "bash desktop/package-local-mac.sh",
     "desktop:package:win": "bun run desktop/package.ts win32",
     "desktop:package:linux": "bun run desktop/package.ts linux",
     "desktop:smoke": "bun run desktop/prepare.ts && bun test desktop/runtime.test.ts --timeout 30000",
