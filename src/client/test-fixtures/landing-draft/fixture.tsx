@@ -35,6 +35,18 @@ function fixtureSocket(connection: number) {
       if (command.type === "chat.ensureDraft" && "localPath" in command) {
         return new Promise<LandingDraft>((resolve, reject) => requests.push({ localPath: command.localPath, resolve, reject }))
       }
+      if (command.type === "chat.readHarness" && command.engine === "codex") {
+        const ask = { engine: "codex", approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" }
+        const auto = { ...ask, approvalsReviewer: "auto_review" }
+        const id = command.chatId
+        const last = commands.findLast(({ command: c }) => c.type === "chat.setExecutionPolicy" && c.chatId === id)?.command
+        const changed = last?.type === "chat.setExecutionPolicy"
+        return Promise.resolve({
+          nativeRuntime: "absent",
+          capabilities: { engine: "codex", executionPolicies: [{ policy: ask }, { policy: auto }] },
+          policy: { desired: changed ? last.policy : ask, desiredRevision: changed ? 2 : 1, effective: null, status: "pending", boundaries: [] },
+        })
+      }
       if (command.type === "chat.discardDraft") {
         const id = projectByChat.get(command.chatId)
         if (id && id !== "project-saved") projects.delete(id)

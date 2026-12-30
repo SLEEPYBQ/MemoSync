@@ -310,9 +310,10 @@ export function LocalDevContent({
     return () => { landingVisit.current = false }
   }, [landingVisit])
   const selectedName = selectedPath ? getPathBasename(selectedPath) : null
-  const { draft, runtime, pending } = useLandingDraft(socket, selectedPath, isConnected)
+  const { draft, runtime, pending, restoring, changePolicy, clearReviewer, error: policyError } = useLandingDraft(socket, selectedPath, isConnected)
+  const landingError = policyError || commandError
   const projectId = selectedPath ? draft?.projectId ?? projectIdByPath[selectedPath] ?? null : null
-  const waitingForProject = !projectId && pending
+  const waitingForProject = restoring || (!projectId && pending)
   const draftChatId = draft?.chatId ?? null
   const commands = useRuntimeCommands(socket, draftChatId, runtime?.provider ?? null, isConnected, runtime?.commandCatalog)
   const machineName = snapshot?.machine.displayName ?? t("chat:thisMachine")
@@ -431,6 +432,7 @@ export function LocalDevContent({
                 key={selectedPath ?? "landing"}
                 onSubmit={(value, options) => {
                   if (!selectedPath) return Promise.reject(new Error(t("chat:openAProjectFirst")))
+                  clearReviewer()
                   return onSend(value, { ...options, projectLocalPath: selectedPath, draft: draft ?? undefined }, () => landingVisit.current)
                 }}
                 disabled={!selectedPath || waitingForProject}
@@ -445,6 +447,7 @@ export function LocalDevContent({
                 onReadCommands={commands.refresh}
                 onExecuteCommand={draftChatId ? async (command, args) => {
                   await commands.execute(command, args)
+                  clearReviewer()
                   const preferences = useChatPreferencesStore.getState()
                   preferences.initializeComposerForChat(draftChatId, { sourceState: preferences.getComposerState(NEW_CHAT_COMPOSER_ID) })
                   if (landingVisit.current) navigate(`/chat/${draftChatId}`)
@@ -452,7 +455,7 @@ export function LocalDevContent({
                 onCancelCommand={commands.cancel}
                 harness={runtime?.harness}
                 onReadHarness={draftChatId ? engine => socket.command<ChatHarnessSnapshot>({ type: "chat.readHarness", chatId: draftChatId, engine }) : undefined}
-                onExecutionPolicyChange={draftChatId ? (policy, expectedRevision) => socket.command({ type: "chat.setExecutionPolicy", chatId: draftChatId, policy, expectedRevision }) : undefined}
+                onExecutionPolicyChange={changePolicy}
                 projectId={projectId}
                 inputElementRef={composerElementRef}
                 activeProvider={null}
@@ -497,9 +500,9 @@ export function LocalDevContent({
               />
             </div>
 
-            {commandError ? (
+            {landingError ? (
               <div className="mt-4 w-full max-w-[800px] rounded-xl border border-destructive/20 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-                {translateUiText(commandError)}
+                {translateUiText(landingError)}
               </div>
             ) : null}
 

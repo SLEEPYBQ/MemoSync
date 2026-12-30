@@ -315,3 +315,26 @@ test("an upload resolving after discard cannot write into the reacquired folder'
   expect(await page.getByText("abandoned.txt", { exact: true }).count()).toBe(0)
   expect(await page.evaluate(key => localStorage.getItem(key), DELETED_UPLOAD_NOTIFICATION)).toBeNull()
 })
+
+test("Codex keeps the chosen reviewer across a replacement draft only until first send", async () => {
+  await resolveActive(0, "before")
+  await page.getByText("Claude Code", { exact: true }).first().click()
+  await page.getByText("Codex", { exact: true }).first().click()
+  await page.getByText("Ask for approval", { exact: true }).click()
+  await page.getByText("Approve for me", { exact: true }).click()
+  const reviewer = page.getByRole("button", { name: "Permissions" }).getByText("Approve for me")
+  await reviewer.waitFor()
+  await page.reload()
+  await page.waitForFunction(() => window.landingFixture?.paths().length === 1)
+  await resolveActive(0, "after")
+  await reviewer.waitFor()
+  await page.getByRole("textbox").fill("Synthetic checkout task")
+  await sendAndWaitForDispatch()
+  expect(await page.evaluate(() => window.landingFixture.sends[0]?.[1])).toMatchObject({
+    provider: "codex", draft: { chatId: "chat-after" },
+  })
+  await page.reload()
+  await page.waitForFunction(() => window.landingFixture?.paths().length === 1)
+  await resolveActive(0, "next")
+  await page.getByText("Ask for approval", { exact: true }).waitFor()
+})

@@ -1417,3 +1417,16 @@ describe('AgentCoordinator persistent Codex memory branches', () => {
     } finally { h.close(); }
   });
 });
+
+it('does not inherit Claude prewarm configuration on the first Codex memory check', async () => {
+  const h = await setup();
+  try {
+    await h.store.setSessionToken(h.chat.id, null);
+    const coordinator = h.coordinator as any;
+    coordinator.parentLaunches.set(h.chat.id, { provider: 'claude', options: { model: 'sonnet' }, memorySpecs: [] });
+    const branch = coordinator.newMemoryBranch({ chatId: h.chat.id, provider: 'codex', model: 'gpt-6.3-astra' }, 'candidate');
+    expect(h.branches.at(-1)?.parentLaunch).toBeUndefined();
+    expect(h.branches.at(-1)?.model).toBe('gpt-6.3-astra');
+    branch.dispose();
+  } finally { await h.coordinator.shutdownRuntime(); h.close(); }
+});

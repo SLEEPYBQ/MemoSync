@@ -286,6 +286,8 @@ bun run desktop:package      # native packages in desktop/release/
 bun run desktop:smoke        # staged backend checks
 ```
 
+For signed Mac packages, run `bun run desktop:package:mac:local` on a Mac of the target architecture after installing dependencies and committing the release changes. This uses your local Developer ID identity and the `Firefly` notary profile (override with `APPLE_TEAM_ID` and `APPLE_KEYCHAIN_PROFILE`). Rerun the same command on the same commit to resume. The verified ZIP and DMG appear in `desktop/release/`. This command does not publish.
+
 Pull requests run compatibility checks without requiring installers. The manually dispatched **Desktop release** workflow builds all four native targets and exercises each packaged app before it can publish a release.
 
 Desktop releases also include `latest.yml`, `latest-linux.yml` and the Windows installer blockmap for in-app updates. Publication verifies that the metadata version, package sizes and SHA512 hashes match the complete set of built packages, then writes `SHA256SUMS` for every published asset. On macOS, the app downloads the verified DMG for manual installation.
