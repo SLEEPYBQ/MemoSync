@@ -1659,9 +1659,10 @@ export function createWsRouter({
           const result = await store.ensureDraft(command, id =>
             !Array.from(draftHolders.get(id) ?? []).some(holder => typeof holder === "symbol"))
           const holders = draftHolders.get(result.chatId) ?? new Set()
+          const shared = holders.size > 0
           holders.add(ws)
           draftHolders.set(result.chatId, holders)
-          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result })
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: shared ? { ...result, shared } : result })
           return
         }
         case "chat.discardDraft": {
