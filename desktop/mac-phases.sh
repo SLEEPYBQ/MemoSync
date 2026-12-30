@@ -68,7 +68,7 @@ case "${1:?missing signing phase}" in
     if [[ ! -d "$app" ]]; then ditto -x -k "$state/application.zip" "$dir"; fi
     codesign --verify --deep --strict "$app"
     staple "$app" "$state/app.id"
-    "${builder[@]}" --prepackaged "$PWD/$app"
+    "${builder[@]}" --prepackaged "$(cd "$dir" && pwd)/MemoSync.app"
     codesign --force --timestamp --sign "$identity" "release/$name.dmg"
     cp "release/$name.zip" "release/$name.dmg" "$state/"
     submit "$state/$name.dmg" "$state/dmg.id"
